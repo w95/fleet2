@@ -2,11 +2,15 @@
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.db.engine import engine
@@ -122,3 +126,17 @@ app.include_router(analytics.router)
 async def health():
     """Health check endpoint."""
     return HealthResponse(status="ok", version="1.0.0")
+
+
+# Serve frontend static files (SPA)
+_static_dir = Path(__file__).parent.parent / "static"
+if _static_dir.is_dir():
+    app.mount("/assets", StaticFiles(directory=_static_dir / "assets"), name="static")
+
+    @app.get("/{path:path}")
+    async def serve_spa(request: Request, path: str):
+        """Serve the SPA index.html for all non-API routes."""
+        file_path = _static_dir / path
+        if file_path.is_file():
+            return FileResponse(file_path)
+        return FileResponse(_static_dir / "index.html")
