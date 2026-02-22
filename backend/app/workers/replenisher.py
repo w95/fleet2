@@ -1,0 +1,139 @@
+"""Replenisher — maintains pool size on a 10s interval."""
+
+import asyncio
+import logging
+import uuid
+
+from app.config import settings
+from app.db.engine import async_session_factory
+from app.db.operations import (
+    count_machines_by_pool,
+    create_machine_record,
+    get_pool_config,
+    record_pool_event,
+    record_state_transition,
+    update_machine_pool,
+)
+from app.services.machine_service import MachineService
+
+logger = logging.getLogger(__name__)
+
+
+async def replenisher_loop(machine_svc: MachineService) -> None:
+    """Background loop that maintains pool size."""
+    while True:
+        try:
+            async with async_session_factory() as db:
+                # Check if pool is paused
+                config = await get_pool_config(db)
+                if config and config.paused:
+                    await asyncio.sleep(10)
+                    continue
+
+                desired_size = (
+                    config.desired_pool_size if config else settings.desired_pool_size
+                )
+                warm_min = config.warm_pool_min if config else settings.warm_pool_min
+                max_burst = config.max_burst_size if config else settings.max_burst_size
+                image = config.browser_image if config and config.browser_image else settings.browser_image
+                region = config.default_region if config else settings.default_region
+
+                counts = await count_machines_by_pool(db)
+                total = sum(counts.values())
+                hot_count = counts.get("hot", 0)
+                cold_count = counts.get("cold", 0)
+
+                # Create new machines if below desired pool size
+                machines_needed = desired_size - total
+                if machines_needed > 0:
+                    to_create = min(machines_needed, max_burst)
+                    for _ in range(to_create):
+                        try:
+                            short_id = uuid.uuid4().hex[:8]
+                            result = await machine_svc.create_machine(
+                                region=region,
+                                image=image,
+                                name=f"browser-{short_id}",
+                            )
+                            fly_id = result["id"]
+                            ip = (
+                                result.get("private_ip")
+                                or result.get("privateIp")
+                                or ""
+                            )
+
+                            await create_machine_record(
+                                db,
+                                machine_id=fly_id,
+                                fly_app=settings.fly_app_name,
+                                region=region,
+                                size=settings.machine_size,
+                                image=image,
+                                ip=ip,
+                                pool="cold",
+                            )
+                            await record_state_transition(
+                                db, fly_id, "created", "cold", "replenisher"
+                            )
+
+                            # Stop the machine immediately (pool as cold)
+                            try:
+                                await machine_svc.stop_machine(fly_id)
+                            except Exception:
+                                pass  # Machine may already be stopped
+
+                            await record_pool_event(
+                                db,
+                                event_type="machine_created",
+                                machine_id=fly_id,
+                                details=f"region={region}",
+                            )
+                            logger.info(f"Created machine {fly_id} in {region}")
+
+                            # Rate limit: 1 create/s
+                            await asyncio.sleep(1)
+                        except Exception as e:
+                            logger.error(f"Failed to create machine: {e}")
+                            break
+
+                # Start cold machines to maintain warm pool
+                warm_needed = warm_min - hot_count
+                if warm_needed > 0 and cold_count > 0:
+                    to_start = min(warm_needed, cold_count, max_burst)
+                    for _ in range(to_start):
+                        try:
+                            from app.db.operations import claim_cold_machine
+
+                            machine = await claim_cold_machine(db)
+                            if not machine:
+                                break
+
+                            await machine_svc.start_machine(machine.id)
+                            started = await machine_svc.wait_for_state(
+                                machine.id, "started", timeout=30
+                            )
+
+                            if started:
+                                await update_machine_pool(
+                                    db, machine.id, "hot", "replenisher_warm"
+                                )
+                                logger.info(f"Started cold machine {machine.id} -> hot")
+                            else:
+                                await update_machine_pool(
+                                    db, machine.id, "cold", "start_timeout"
+                                )
+                                logger.warning(
+                                    f"Machine {machine.id} failed to start"
+                                )
+
+                            # Rate limit
+                            await asyncio.sleep(1)
+                        except Exception as e:
+                            logger.error(f"Failed to start cold machine: {e}")
+                            break
+
+                await db.commit()
+        except Exception as e:
+            logger.error(f"Replenisher error: {e}")
+
+        await asyncio.sleep(10)
