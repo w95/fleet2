@@ -19,6 +19,10 @@ async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!resp.ok) {
     const text = await resp.text();
+    if (resp.status === 401 || resp.status === 403) {
+      localStorage.removeItem("admin_token");
+      window.location.reload();
+    }
     throw new Error(`API error ${resp.status}: ${text}`);
   }
   return resp.json();
