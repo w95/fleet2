@@ -97,7 +97,7 @@ async def update_machine_pool(
         old_pool = machine.pool
         machine.pool = new_pool
         if new_pool == "destroyed":
-            machine.destroyed_at = datetime.now(timezone.utc)
+            machine.destroyed_at = datetime.utcnow()
         await record_state_transition(db, machine_id, old_pool, new_pool, reason)
         await db.flush()
     return machine
@@ -113,7 +113,7 @@ async def pop_destroy_queue(db: AsyncSession) -> Machine | None:
     machine = result.scalar_one_or_none()
     if machine:
         machine.pool = "destroyed"
-        machine.destroyed_at = datetime.now(timezone.utc)
+        machine.destroyed_at = datetime.utcnow()
     return machine
 
 
@@ -166,7 +166,7 @@ async def list_sessions(
 
 
 async def get_expired_sessions(db: AsyncSession) -> list[Session]:
-    now = datetime.now(timezone.utc)
+    now = datetime.utcnow()
     stmt = select(Session).where(
         Session.status == "live",
         Session.expires_at <= now,
@@ -185,7 +185,7 @@ async def update_session_status(
     if session:
         session.status = status
         if status == "released" or status == "expired" or status == "lost":
-            session.released_at = datetime.now(timezone.utc)
+            session.released_at = datetime.utcnow()
         if release_reason:
             session.release_reason = release_reason
         await db.flush()

@@ -65,7 +65,7 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                             await create_machine_record(
                                 db,
                                 machine_id=fly_id,
-                                fly_app=settings.fly_app_name,
+                                fly_app=settings.fly_browser_app,
                                 region=region,
                                 size=settings.machine_size,
                                 image=image,

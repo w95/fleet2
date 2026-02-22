@@ -15,7 +15,7 @@ class MachineService:
     def __init__(self, http_client: httpx.AsyncClient | None = None):
         self._client = http_client
         self._base_url = settings.fly_api_base_url
-        self._app = settings.fly_app_name
+        self._app = settings.fly_browser_app
         self._token = settings.fly_api_token
 
     @property

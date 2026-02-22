@@ -7,7 +7,7 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     # Fly.io
     fly_api_token: str = ""
-    fly_app_name: str = "fleet-browsers"
+    fly_browser_app: str = "fleet-browsers"
     fly_org: str = ""
     browser_image: str = "registry.fly.io/fleet/steel-browser:latest"
 

@@ -43,4 +43,4 @@ class ProxyService:
 
     def get_proxy_url(self, machine_id: str) -> str:
         """Return the Fly Proxy URL for a machine."""
-        return f"https://{settings.fly_app_name}.fly.dev"
+        return f"https://{settings.fly_browser_app}.fly.dev"
