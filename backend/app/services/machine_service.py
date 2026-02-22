@@ -1,0 +1,202 @@
+"""Fly.io Machines API client service."""
+
+import logging
+
+import httpx
+
+from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+class MachineService:
+    """Manages Fly.io machine lifecycle via Machines API."""
+
+    def __init__(self, http_client: httpx.AsyncClient | None = None):
+        self._client = http_client
+        self._base_url = settings.fly_api_base_url
+        self._app = settings.fly_browser_app
+        self._token = settings.fly_api_token
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            raise RuntimeError("HTTP client not initialized")
+        return self._client
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+        }
+
+    def _url(self, path: str) -> str:
+        return f"{self._base_url}/apps/{self._app}/{path}"
+
+    async def create_machine(
+        self,
+        region: str | None = None,
+        image: str | None = None,
+        name: str | None = None,
+        size: str | None = None,
+        memory_mb: int | None = None,
+    ) -> dict:
+        """Create a new Fly machine."""
+        region = region or settings.default_region
+        image = image or settings.browser_image
+        size = size or settings.machine_size
+        memory_mb = memory_mb or settings.machine_memory_mb
+
+        # Parse cpu_kind and cpus from size string like "shared-cpu-2x"
+        cpu_kind = "shared"
+        cpus = 2
+        if size:
+            parts = size.split("-")
+            if len(parts) >= 3:
+                cpu_kind = parts[0]
+                cpus_str = parts[2].rstrip("x")
+                try:
+                    cpus = int(cpus_str)
+                except ValueError:
+                    cpus = 2
+
+        payload = {
+            "region": region,
+            "config": {
+                "image": image,
+                "auto_destroy": False,
+                "restart": {"policy": "no"},
+                "guest": {
+                    "cpu_kind": cpu_kind,
+                    "cpus": cpus,
+                    "memory_mb": memory_mb,
+                },
+                "services": [
+                    {
+                        "ports": [
+                            {"port": 443, "handlers": ["tls", "http"]},
+                            {"port": 80, "handlers": ["http"]},
+                        ],
+                        "protocol": "tcp",
+                        "internal_port": settings.steel_port,
+                    }
+                ],
+                "checks": {
+                    "steel_health": {
+                        "type": "http",
+                        "port": settings.steel_port,
+                        "method": "GET",
+                        "path": "/health",
+                        "interval": "10s",
+                        "timeout": "5s",
+                        "grace_period": "15s",
+                    }
+                },
+            },
+        }
+
+        if name:
+            payload["name"] = name
+
+        resp = await self.client.post(
+            self._url("machines"),
+            json=payload,
+            headers=self._headers(),
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def start_machine(self, machine_id: str) -> None:
+        """Start a stopped machine."""
+        resp = await self.client.post(
+            self._url(f"machines/{machine_id}/start"),
+            headers=self._headers(),
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+
+    async def stop_machine(self, machine_id: str) -> None:
+        """Stop a running machine."""
+        resp = await self.client.post(
+            self._url(f"machines/{machine_id}/stop"),
+            headers=self._headers(),
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+
+    async def destroy_machine(self, machine_id: str) -> None:
+        """Delete/destroy a machine permanently."""
+        resp = await self.client.delete(
+            self._url(f"machines/{machine_id}"),
+            headers=self._headers(),
+            params={"force": "true"},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+
+    async def get_machine(self, machine_id: str) -> dict:
+        """Get machine details and state."""
+        resp = await self.client.get(
+            self._url(f"machines/{machine_id}"),
+            headers=self._headers(),
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_machines(self) -> list[dict]:
+        """List all machines in the app."""
+        resp = await self.client.get(
+            self._url("machines"),
+            headers=self._headers(),
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def wait_for_state(
+        self, machine_id: str, state: str, timeout: int = 60
+    ) -> bool:
+        """Wait for a machine to reach a specific state."""
+        try:
+            resp = await self.client.get(
+                self._url(f"machines/{machine_id}/wait"),
+                params={"state": state, "timeout": timeout},
+                headers=self._headers(),
+                timeout=float(timeout + 5),
+            )
+            resp.raise_for_status()
+            return True
+        except (httpx.TimeoutException, httpx.HTTPStatusError):
+            return False
+
+    async def set_metadata(
+        self, machine_id: str, key: str, value: str
+    ) -> None:
+        """Set metadata on a machine."""
+        resp = await self.client.post(
+            self._url(f"machines/{machine_id}/metadata/{key}"),
+            json={"value": value},
+            headers=self._headers(),
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+
+    async def cordon(self, machine_id: str) -> None:
+        """Stop routing traffic to a machine."""
+        resp = await self.client.post(
+            self._url(f"machines/{machine_id}/cordon"),
+            headers=self._headers(),
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+
+    async def uncordon(self, machine_id: str) -> None:
+        """Resume routing traffic to a machine."""
+        resp = await self.client.post(
+            self._url(f"machines/{machine_id}/uncordon"),
+            headers=self._headers(),
+            timeout=10.0,
+        )
+        resp.raise_for_status()

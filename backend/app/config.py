@@ -1,0 +1,57 @@
+"""Application configuration via pydantic-settings."""
+
+import os
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    # Fly.io
+    fly_api_token: str = ""
+    fly_browser_app: str = "fleet-browsers"
+    fly_org: str = ""
+    browser_image: str = "registry.fly.io/fleet/steel-browser:latest"
+
+    # Database
+    database_url: str = "postgresql+asyncpg://localhost/fleet"
+
+    # Pool
+    warm_pool_min: int = 5
+    desired_pool_size: int = 20
+    max_burst_size: int = 5
+    machine_size: str = "shared-cpu-2x"
+    machine_memory_mb: int = 2048
+    default_region: str = "iad"
+
+    # Sessions
+    default_session_ttl: int = 600
+    max_session_ttl: int = 3600
+    steel_port: int = 3000
+
+    # Auth
+    api_keys: str = ""
+    admin_token: str = ""
+
+    # App
+    api_port: int = 8080
+
+    # Cost
+    hourly_rate: float = 0.0092
+
+    model_config = {"env_prefix": "", "case_sensitive": False}
+
+    @property
+    def fly_api_base_url(self) -> str:
+        """Use internal API when running on Fly, external otherwise."""
+        if os.environ.get("FLY_APP_NAME"):
+            return "http://_api.internal:4280/v1"
+        return "https://api.machines.dev/v1"
+
+    @property
+    def api_key_list(self) -> list[str]:
+        """Parse comma-separated API keys."""
+        if not self.api_keys:
+            return []
+        return [k.strip() for k in self.api_keys.split(",") if k.strip()]
+
+
+settings = Settings()
