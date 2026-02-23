@@ -2,6 +2,9 @@
 
 import asyncio
 import logging
+from datetime import datetime, timezone
+
+ORPHAN_GRACE_SECONDS = 60  # ignore Fly machines younger than this before destroying
 
 from app.db.engine import async_session_factory
 from app.db.operations import (
@@ -37,6 +40,34 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
 
                 fly_states = {m["id"]: m for m in fly_machines}
 
+                # Destroy Fly machines that have no DB record (orphans from
+                # previous runs or manual creation). Only touch machines whose
+                # name starts with "browser-" so we don't nuke unrelated apps.
+                db_ids = {m.id for m in db_machines}
+                for fly_machine in fly_machines:
+                    mid = fly_machine["id"]
+                    name = fly_machine.get("name", "")
+                    if mid not in db_ids and name.startswith("browser-"):
+                        # Grace period: skip machines that may still be mid-registration
+                        created_at_str = fly_machine.get("created_at", "")
+                        if created_at_str:
+                            try:
+                                created_at = datetime.fromisoformat(
+                                    created_at_str.replace("Z", "+00:00")
+                                )
+                                age = (datetime.now(timezone.utc) - created_at).total_seconds()
+                                if age < ORPHAN_GRACE_SECONDS:
+                                    continue
+                            except (ValueError, TypeError):
+                                pass
+                        logger.warning(
+                            f"Orphan machine {mid} ({name}) found on Fly, destroying"
+                        )
+                        try:
+                            await machine_svc.destroy_machine(mid)
+                        except Exception as e:
+                            logger.error(f"Failed to destroy orphan {mid}: {e}")
+
                 for db_machine in db_machines:
                     fly_data = fly_states.get(db_machine.id)
 
@@ -70,6 +101,27 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                         continue
 
                     fly_state = fly_data.get("state", "")
+
+                    # Reconcile machines stuck in "starting" — happens when the
+                    # backend reloads mid-warmup and leaves the DB stale.
+                    if db_machine.pool == "starting":
+                        if fly_state == "started":
+                            logger.info(
+                                f"Machine {db_machine.id} stuck in starting, "
+                                f"Fly says started → promoting to hot"
+                            )
+                            await update_machine_pool(
+                                db, db_machine.id, "hot", "dead_watcher_reconcile"
+                            )
+                        elif fly_state in ("stopped", "stopping"):
+                            logger.info(
+                                f"Machine {db_machine.id} stuck in starting, "
+                                f"Fly says {fly_state} → resetting to cold"
+                            )
+                            await update_machine_pool(
+                                db, db_machine.id, "cold", "dead_watcher_reconcile"
+                            )
+                        continue
 
                     # Check for unexpected stops (assigned machine stopped)
                     if db_machine.pool == "assigned" and fly_state in (

@@ -86,10 +86,10 @@ class MachineService:
                         "type": "http",
                         "port": settings.steel_port,
                         "method": "GET",
-                        "path": "/health",
+                        "path": "/v1/health",
                         "interval": "10s",
                         "timeout": "5s",
-                        "grace_period": "15s",
+                        "grace_period": "30s",
                     }
                 },
             },

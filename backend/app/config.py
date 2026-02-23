@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     # Cost
     hourly_rate: float = 0.0092
 
-    model_config = {"env_prefix": "", "case_sensitive": False}
+    model_config = {"env_prefix": "", "case_sensitive": False, "env_file": ".env", "env_file_encoding": "utf-8"}
 
     @property
     def fly_api_base_url(self) -> str:

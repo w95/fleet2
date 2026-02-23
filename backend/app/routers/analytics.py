@@ -21,7 +21,7 @@ async def cost_analytics(
     db: AsyncSession = Depends(get_db),
 ):
     """Get cost analytics for the given period."""
-    since = datetime.now(timezone.utc) - timedelta(days=days)
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
 
     # Total cost
     total_stmt = select(
@@ -73,7 +73,7 @@ async def session_analytics(
     db: AsyncSession = Depends(get_db),
 ):
     """Get session analytics for the given period."""
-    since = datetime.now(timezone.utc) - timedelta(days=days)
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
 
     # Total sessions
     total_stmt = select(func.count(Session.id)).where(

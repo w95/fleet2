@@ -61,7 +61,7 @@ async def dashboard(
 
     # Today's sessions
     today_start = datetime.now(timezone.utc).replace(
-        hour=0, minute=0, second=0, microsecond=0
+        hour=0, minute=0, second=0, microsecond=0, tzinfo=None
     )
     today_stmt = select(func.count(Session.id)).where(
         Session.created_at >= today_start
