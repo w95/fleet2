@@ -56,10 +56,18 @@ async def get_machine(db: AsyncSession, machine_id: str) -> Machine | None:
     return result.scalar_one_or_none()
 
 
-async def list_machines(db: AsyncSession, pool: str | None = None) -> list[Machine]:
-    stmt = select(Machine).where(Machine.pool != "destroyed")
+async def list_machines(
+    db: AsyncSession,
+    pool: str | None = None,
+    include_destroying: bool = False,
+) -> list[Machine]:
     if pool:
         stmt = select(Machine).where(Machine.pool == pool)
+    else:
+        excluded = ["destroyed"]
+        if not include_destroying:
+            excluded.append("destroying")
+        stmt = select(Machine).where(Machine.pool.notin_(excluded))
     stmt = stmt.order_by(Machine.created_at.desc())
     result = await db.execute(stmt)
     return list(result.scalars().all())
@@ -95,32 +103,57 @@ async def update_machine_pool(
     machine = await get_machine(db, machine_id)
     if machine:
         old_pool = machine.pool
+        now = datetime.utcnow()
+
+        # Track hot-time: accumulate seconds when leaving a running state
+        running_states = ("hot", "assigned")
+        if old_pool in running_states and new_pool not in running_states:
+            if machine.hot_since:
+                elapsed = int((now - machine.hot_since).total_seconds())
+                machine.total_hot_seconds = (machine.total_hot_seconds or 0) + elapsed
+                machine.hot_since = None
+        # Start tracking when entering a running state
+        elif new_pool in running_states and old_pool not in running_states:
+            machine.hot_since = now
+
         machine.pool = new_pool
         if new_pool == "destroyed":
-            machine.destroyed_at = datetime.utcnow()
+            machine.destroyed_at = now
+            # Final hot-time accumulation if destroyed while running
+            if machine.hot_since:
+                elapsed = int((now - machine.hot_since).total_seconds())
+                machine.total_hot_seconds = (machine.total_hot_seconds or 0) + elapsed
+                machine.hot_since = None
+
         await record_state_transition(db, machine_id, old_pool, new_pool, reason)
         await db.flush()
     return machine
 
 
 async def pop_destroy_queue(db: AsyncSession) -> Machine | None:
-    """Pop one machine from destroy queue atomically."""
-    stmt = select(Machine).where(Machine.pool == "destroy_queue").limit(1)
+    """Claim one machine from destroy queue atomically.
+
+    Sets pool to 'destroying' (in-flight) so the caller can mark it
+    'destroyed' only after the Fly API confirms deletion.  If the API
+    call fails, dead_watcher will re-queue the machine.
+    """
+    stmt = select(Machine).where(
+        Machine.pool.in_(["destroy_queue", "destroying"])
+    ).limit(1)
     try:
         result = await db.execute(stmt.with_for_update(skip_locked=True))
     except Exception:
         result = await db.execute(stmt)
     machine = result.scalar_one_or_none()
     if machine:
-        machine.pool = "destroyed"
-        machine.destroyed_at = datetime.utcnow()
+        machine.pool = "destroying"
     return machine
 
 
 async def count_machines_by_pool(db: AsyncSession) -> dict[str, int]:
     stmt = (
         select(Machine.pool, func.count(Machine.id))
-        .where(Machine.pool.notin_(["destroyed"]))
+        .where(Machine.pool.notin_(["destroyed", "destroying"]))
         .group_by(Machine.pool)
     )
     result = await db.execute(stmt)
@@ -298,7 +331,11 @@ async def get_boot_metrics(
 
 
 async def get_pool_config(db: AsyncSession) -> PoolConfig | None:
-    result = await db.execute(select(PoolConfig).where(PoolConfig.id == 1))
+    result = await db.execute(
+        select(PoolConfig)
+        .where(PoolConfig.id == 1)
+        .execution_options(populate_existing=True)
+    )
     return result.scalar_one_or_none()
 
 

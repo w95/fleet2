@@ -49,6 +49,7 @@ class MachineResponse(BaseModel):
     destroyed_at: datetime | None = None
     session_id: str | None = None
     cost_cents: int | None = None
+    total_hot_seconds: int = 0
 
     model_config = {"from_attributes": True}
 
@@ -64,6 +65,7 @@ class PoolStatusResponse(BaseModel):
     assigned: int = 0
     stopping: int = 0
     destroy_queue: int = 0
+    destroying: int = 0
     paused: bool = False
 
 
@@ -111,6 +113,10 @@ class CostAnalyticsResponse(BaseModel):
     total_cost_cents: int = 0
     machine_count: int = 0
     avg_cost_cents: float = 0
+    total_hot_seconds: int = 0
+    total_session_seconds: int = 0
+    utilization_pct: float = 0  # session_seconds / hot_seconds
+    cost_per_session_cents: float = 0
     costs_by_day: list[dict] = []
 
 

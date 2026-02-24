@@ -23,9 +23,11 @@ async def cost_analytics(
     """Get cost analytics for the given period."""
     since = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
 
-    # Total cost
+    # Total cost and hot-time
     total_stmt = select(
-        func.sum(Machine.cost_cents), func.count(Machine.id)
+        func.sum(Machine.cost_cents),
+        func.count(Machine.id),
+        func.sum(Machine.total_hot_seconds),
     ).where(
         Machine.destroyed_at.isnot(None),
         Machine.destroyed_at >= since,
@@ -35,7 +37,36 @@ async def cost_analytics(
     row = result.one()
     total_cost = row[0] or 0
     machine_count = row[1] or 0
+    total_hot_seconds = row[2] or 0
     avg_cost = total_cost / machine_count if machine_count > 0 else 0
+
+    # Total session seconds (for utilization calculation)
+    session_duration_stmt = select(
+        func.sum(
+            func.extract("epoch", Session.released_at)
+            - func.extract("epoch", Session.started_at)
+        )
+    ).where(
+        Session.released_at.isnot(None),
+        Session.started_at.isnot(None),
+        Session.created_at >= since,
+    )
+    session_result = await db.execute(session_duration_stmt)
+    total_session_seconds = int(session_result.scalar() or 0)
+
+    # Session count for per-session cost
+    session_count_stmt = select(func.count(Session.id)).where(
+        Session.created_at >= since
+    )
+    session_count_result = await db.execute(session_count_stmt)
+    session_count = session_count_result.scalar() or 0
+
+    utilization_pct = (
+        (total_session_seconds / total_hot_seconds * 100)
+        if total_hot_seconds > 0
+        else 0
+    )
+    cost_per_session = total_cost / session_count if session_count > 0 else 0
 
     # Costs by day (using date truncation)
     daily_stmt = (
@@ -62,6 +93,10 @@ async def cost_analytics(
         total_cost_cents=total_cost,
         machine_count=machine_count,
         avg_cost_cents=avg_cost,
+        total_hot_seconds=total_hot_seconds,
+        total_session_seconds=total_session_seconds,
+        utilization_pct=round(utilization_pct, 1),
+        cost_per_session_cents=round(cost_per_session, 2),
         costs_by_day=costs_by_day,
     )
 

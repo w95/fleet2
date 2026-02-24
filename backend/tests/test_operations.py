@@ -106,8 +106,7 @@ async def test_pop_destroy_queue(db_session):
     machine = await pop_destroy_queue(db_session)
     assert machine is not None
     assert machine.id == "m_destroy"
-    assert machine.pool == "destroyed"
-    assert machine.destroyed_at is not None
+    assert machine.pool == "destroying"
 
 
 @pytest.mark.asyncio

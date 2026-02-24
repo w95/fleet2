@@ -43,7 +43,7 @@ class Machine(Base):
     id = Column(String(50), primary_key=True)  # Fly machine ID
     pool = Column(
         String(20), nullable=False, default="cold", index=True
-    )  # cold, starting, hot, assigned, stopping, destroy_queue, destroyed
+    )  # cold, starting, hot, assigned, stopping, destroy_queue, destroying, destroyed
     fly_app = Column(String(100), nullable=False)
     region = Column(String(10), nullable=False)
     size = Column(String(50), nullable=False)
@@ -53,6 +53,9 @@ class Machine(Base):
     destroyed_at = Column(DateTime, nullable=True)
     session_id = Column(String(50), nullable=True)  # Plain column, no FK (avoids circular ref)
     cost_cents = Column(Integer, nullable=True)
+    # Hot-time tracking for unit economics
+    hot_since = Column(DateTime, nullable=True)  # When machine last became hot/assigned (running)
+    total_hot_seconds = Column(Integer, nullable=False, default=0)  # Accumulated running time
 
     state_transitions = relationship(
         "MachineStateTransition", back_populates="machine", lazy="dynamic"
