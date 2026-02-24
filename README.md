@@ -78,9 +78,10 @@ The key value proposition: **sub-second browser session startup** by maintaining
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**Two Fly.io apps:**
-1. **`fleet2-control`** — The control plane (FastAPI + React dashboard). Always running.
+**Three Fly.io apps:**
+1. **`fleet-control`** — The control plane (FastAPI + React dashboard). Always running.
 2. **`fleet-browsers`** — The browser machines app. Machines are created/managed via API, not `fly deploy`.
+3. **`fleet-proxy`** — Lightweight Go reverse proxy. Routes `{session_id}.{proxy_domain}` requests to the correct browser machine via Flycast, validating session status against the control plane before forwarding.
 
 ---
 
@@ -126,11 +127,15 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
          │
          │  (scale-down or failure)
          ▼
-┌──────────────────────┐         ┌──────────────────────┐
-│    destroy_queue      │────────►│     destroyed         │
-│                       │  API    │   (soft-deleted)      │
-└──────────────────────┘ DELETE  └──────────────────────┘
+┌──────────────────────┐   ┌──────────────────────┐   ┌──────────────────┐
+│    destroy_queue      │──►│     destroying        │──►│   destroyed       │
+│  (queued for delete)  │   │  (Fly API in-flight)  │   │  (soft-deleted)   │
+└──────────────────────┘   └──────────────────────┘   └──────────────────┘
+                                     │ on failure
+                                     └──► back to destroy_queue (retry)
 ```
+
+**Hot-time tracking:** Every transition into/out of a running state (`hot` or `assigned`) is tracked. The `hot_since` timestamp records when a machine started running, and `total_hot_seconds` accumulates total running time. This enables accurate cost calculation based on actual compute usage and utilization metrics (session time vs. hot time).
 
 ### Session Flow
 
@@ -138,10 +143,11 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
 2. **Pool Manager** atomically claims a `hot` machine (or starts a `cold` one)
 3. **Session Service** creates a Steel Browser session on the machine (`POST http://{ip}:3000/v1/sessions`)
 4. **Proxy Service** uncordons the machine (allows Fly Proxy traffic routing)
-5. **Response** returns `session_id`, `websocket_url`, `viewer_url`, `proxy_url`
-6. Consumer connects via WebSocket/CDP to the browser
-7. Session expires (TTL) or consumer calls `DELETE /sessions/{id}`
-8. Machine is stopped and returned to the cold pool for reuse
+5. **Response** returns `session_id`, `websocket_url`, `viewer_url`, `proxy_url` — all URLs use `{session_id}.{proxy_domain}` subdomains (machine IDs are not exposed)
+6. Consumer connects via WebSocket/CDP to the browser through the proxy
+7. **Proxy** validates session on each new connection — resolves `session_id` → `machine_id` via the control plane's internal API, caches the result, and rejects requests for released/expired sessions with HTTP 410
+8. Session expires (TTL) or consumer calls `DELETE /sessions/{id}`
+9. Machine is stopped and returned to the cold pool for reuse
 
 ### Background Workers
 
@@ -149,8 +155,8 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
 |--------|----------|---------------|
 | **replenisher** | 10s | Maintains pool size. Creates new machines if total < `desired_pool_size`. Starts cold machines if hot count < `warm_pool_min`. Respects Fly rate limits (1 mutation/s). |
 | **ttl_enforcer** | 5s | Finds sessions past their `expires_at` and releases them (stops machine, cordons, updates DB). |
-| **destroy_processor** | 1s | Pops machines from `destroy_queue`, calls Fly DELETE API, calculates cost, marks as `destroyed`. |
-| **dead_watcher** | 15s | Polls Fly Machines API to detect state drift. Handles: machines missing from Fly (mark destroyed), assigned machines unexpectedly stopped (mark session as lost), health check failures (queue for destruction). |
+| **destroy_processor** | 1s | Pops machines from `destroy_queue`, calls Fly DELETE API. Uses a `destroying` intermediate state — only marks `destroyed` after Fly confirms deletion. On API failure, returns the machine to `destroy_queue` for retry. Calculates cost based on actual hot seconds (not total lifetime). |
+| **dead_watcher** | 15s | Polls Fly Machines API to detect and fix state drift. Handles: (1) machines missing from Fly → mark destroyed, (2) cold-in-DB but running-on-Fly → **stop** to prevent billing leaks, (3) hot-in-DB but stopped-on-Fly → demote to cold, (4) assigned machines unexpectedly stopped → mark session lost + clear session link, (5) health check failures → queue for destruction, (6) orphan machines on Fly with no DB record → destroy after 60s grace, (7) machines stuck in `starting`/`stopping`/`destroying` → reconcile against actual Fly state with retries. |
 
 ### Pool Strategy
 
@@ -161,7 +167,7 @@ Unlike traditional cloud VMs where idle instances cost full price, Fly.io stoppe
 - **Reuse** — After a session ends, machines are stopped (not destroyed) and returned to the cold pool
 - **Scale** — The replenisher only creates/destroys machines when the total pool size needs adjustment
 
-**Cost model:** `shared-cpu-2x` (2 shared vCPUs, 2GB RAM) = ~$0.0092/hr running, ~$0.15/GB/month stopped.
+**Cost model:** `shared-cpu-2x` (2 shared vCPUs, 2GB RAM) = ~$0.0092/hr running, ~$0.15/GB/month stopped. Costs are calculated from actual running time (`total_hot_seconds`), not machine lifetime. The analytics API provides utilization rate (session time / hot time) so you can see how efficiently the pool is being used.
 
 ---
 
@@ -195,6 +201,7 @@ Unlike traditional cloud VMs where idle instances cost full price, Fly.io stoppe
 |-----------|-----------|
 | Platform | Fly.io (Machines API) |
 | Container | Docker (python:3.11-slim) |
+| Reverse Proxy | Go proxy app (`fleet-proxy`) with session validation + in-memory cache |
 | TLS/Routing | Fly Proxy (built-in) |
 | Database | Fly Managed Postgres |
 | DNS | Fly.io `.fly.dev` domains |
@@ -217,7 +224,8 @@ fleet2/
 │   │   │   ├── sessions.py       # Public session CRUD (API key auth)
 │   │   │   ├── pool.py           # Pool status endpoint (API key auth)
 │   │   │   ├── ui.py             # Admin dashboard API (admin token auth)
-│   │   │   └── analytics.py      # Cost + session analytics (admin token auth)
+│   │   │   ├── analytics.py      # Cost + session analytics (admin token auth)
+│   │   │   └── internal.py       # Internal API for proxy (session resolve, no auth)
 │   │   ├── services/
 │   │   │   ├── machine_service.py  # Fly Machines API client
 │   │   │   ├── pool_manager.py     # Core: session claiming, machine lifecycle
@@ -236,10 +244,16 @@ fleet2/
 │   │       └── api.py             # Pydantic request/response models
 │   ├── tests/
 │   │   ├── conftest.py            # Fixtures (in-memory SQLite, mocks)
-│   │   ├── test_operations.py     # DB operation tests
+│   │   ├── test_operations.py     # DB operation tests (15 tests)
 │   │   ├── test_pool_manager.py   # Pool manager logic tests
 │   │   ├── test_api.py            # API endpoint tests
-│   │   └── test_machine_service.py # Machine service tests
+│   │   ├── test_machine_service.py # Machine service tests
+│   │   ├── test_dead_watcher.py   # Dead watcher reconciliation stress tests (20 tests)
+│   │   ├── test_destroy_processor.py # Destroy processor retry stress tests (9 tests)
+│   │   ├── test_pool_stop.py      # Pool stop reliability stress tests (7 tests)
+│   │   ├── test_hot_time.py       # Hot-time tracking accuracy stress tests (10 tests)
+│   │   ├── test_replenisher.py    # Replenisher pause guard stress tests (6 tests)
+│   │   └── test_integration.py   # Real Fly.io machine deployment integration tests (4 tests)
 │   ├── Dockerfile                 # Production container
 │   └── requirements.txt           # Python dependencies
 ├── frontend/                      # React admin dashboard
@@ -261,7 +275,13 @@ fleet2/
 │   │       └── api.ts             # API client (fetch + Bearer auth)
 │   ├── package.json
 │   └── dist/                      # Pre-built production bundle
-├── fly.toml                       # Fly.io deployment config
+├── proxy/                        # Go reverse proxy (session-aware)
+│   ├── main.go                   # HTTP proxy: session validation, caching, Flycast routing
+│   ├── Dockerfile                # Multi-stage Go build
+│   ├── fly.toml                  # Fly.io deployment config (fleet-proxy)
+│   └── go.mod                    # Go module (stdlib only, no external deps)
+├── docker-compose.yml             # Local PostgreSQL for development
+├── fly.toml                       # Fly.io deployment config (fleet-control)
 ├── Makefile                       # Dev/test/build shortcuts
 ├── .dockerignore
 └── README.md                      # This file
@@ -291,9 +311,9 @@ Response 200:
   "id": "sess_a1b2c3d4e5f6",
   "status": "live",
   "machine_id": "d8901234abcd",
-  "websocket_url": "ws://...",
-  "viewer_url": "http://...",
-  "proxy_url": "https://fleet-browsers.fly.dev",
+  "websocket_url": "wss://sess_a1b2c3d4e5f6.vibesite.app/...",
+  "viewer_url": "https://sess_a1b2c3d4e5f6.vibesite.app/...",
+  "proxy_url": "https://sess_a1b2c3d4e5f6.vibesite.app",
   "ttl": 600,
   "created_at": "2026-02-22T10:00:00Z",
   "expires_at": "2026-02-22T10:10:00Z"
@@ -345,6 +365,7 @@ Response 200:
   "assigned": 3,
   "stopping": 0,
   "destroy_queue": 0,
+  "destroying": 0,
   "paused": false
 }
 ```
@@ -366,11 +387,19 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | DELETE | `/api/ui/sessions/{id}` | Admin-release a session |
 | GET | `/api/ui/metrics` | Boot time metrics |
 | GET | `/api/ui/events` | Pool event log |
-| POST | `/api/ui/pool/stop` | Pause the pool (replenisher stops) |
+| POST | `/api/ui/pool/stop` | Pause pool, release all sessions, queue all machines for destruction, destroy all Fly orphans |
 | POST | `/api/ui/pool/start` | Resume the pool |
-| GET | `/api/ui/analytics/costs` | Cost analytics (`?days=30`) |
+| GET | `/api/ui/analytics/costs` | Cost analytics: total cost, hot seconds, utilization %, cost/session (`?days=30`) |
 | GET | `/api/ui/analytics/sessions` | Session analytics (`?days=30`) |
 | GET | `/health` | Health check (no auth) |
+
+### Internal API (No Auth — Fly Internal Network Only)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/internal/resolve/{session_id}` | Resolve session to machine_id (used by Go proxy) |
+
+The resolve endpoint returns `{"machine_id": "...", "status": "live"}` for active sessions, or 404 for unknown/inactive sessions. It is only reachable on Fly's private network.
 
 ---
 
@@ -382,7 +411,7 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | Column | Type | Description |
 |--------|------|-------------|
 | id | String(50) PK | Fly Machine ID |
-| pool | String(20) | State: `cold`, `starting`, `hot`, `assigned`, `stopping`, `destroy_queue`, `destroyed` |
+| pool | String(20) | State: `cold`, `starting`, `hot`, `assigned`, `stopping`, `destroy_queue`, `destroying`, `destroyed` |
 | fly_app | String(100) | Fly app name |
 | region | String(10) | Fly region (e.g., `iad`) |
 | size | String(50) | Machine preset (e.g., `shared-cpu-2x`) |
@@ -391,7 +420,9 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | created_at | DateTime | Creation timestamp |
 | destroyed_at | DateTime | Destruction timestamp |
 | session_id | String(50) | Currently assigned session |
-| cost_cents | Integer | Calculated cost at destruction |
+| cost_cents | Integer | Calculated cost at destruction (based on hot seconds) |
+| hot_since | DateTime | When machine last entered a running state (hot/assigned) |
+| total_hot_seconds | Integer | Accumulated total running time in seconds |
 
 ### `sessions`
 | Column | Type | Description |
@@ -443,7 +474,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `FLY_APP_NAME` | _(set by Fly)_ | Used to detect internal API URL |
 | `FLY_BROWSER_APP` | `fleet-browsers` | Fly app name for browser machines |
 | `FLY_ORG` | _(empty)_ | Fly organization slug |
-| `BROWSER_IMAGE` | `registry.fly.io/fleet/steel-browser:latest` | Docker image for browsers |
+| `BROWSER_IMAGE` | `ghcr.io/steel-dev/steel-browser-api:latest` | Docker image for browsers |
 | `WARM_POOL_MIN` | `5` | Machines kept running (hot) at all times |
 | `DESIRED_POOL_SIZE` | `20` | Total machines (hot + cold) to maintain |
 | `MAX_BURST_SIZE` | `5` | Max machines to create/start per cycle |
@@ -454,6 +485,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `MAX_SESSION_TTL` | `3600` | Maximum session TTL (1 hour) |
 | `STEEL_PORT` | `3000` | Port Steel Browser listens on |
 | `API_PORT` | `8080` | Control plane listen port |
+| `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. |
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
 
 ---
@@ -463,7 +495,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 ### Prerequisites
 - [Fly.io account](https://fly.io)
 - `flyctl` CLI installed
-- A Steel Browser Docker image pushed to Fly registry
+- Steel Browser API image (`ghcr.io/steel-dev/steel-browser-api:latest`) accessible from Fly
 
 ### First-Time Setup
 
@@ -474,40 +506,71 @@ fly launch --name fleet2-control --region iad --no-deploy
 # 2. Create browser machines app (empty — machines created via API)
 fly apps create fleet-browsers --org <your-org>
 
-# 3. Provision PostgreSQL
-fly postgres create --name fleet-db --region iad --vm-size shared-cpu-2x
-fly postgres attach fleet-db --app fleet2-control
+# 3. Deploy the Go proxy
+cd proxy
+fly launch --name fleet-proxy --region iad --no-deploy
+fly secrets set --app fleet-proxy \
+  PROXY_DOMAIN=vibesite.app \
+  FLY_BROWSER_APP=fleet-browsers \
+  FLYCAST_ADDR="[fdaa:...]:80" \
+  BACKEND_URL=http://fleet-control.internal:8080
+fly deploy --app fleet-proxy
+cd ..
 
-# 4. Set secrets
-fly secrets set --app fleet2-control \
+# 5. Provision PostgreSQL
+fly postgres create --name fleet-db --region iad --vm-size shared-cpu-2x
+fly postgres attach fleet-db --app fleet-control
+
+# 6. Set secrets
+fly secrets set --app fleet-control \
   FLY_API_TOKEN=$(fly tokens create deploy --app fleet-browsers) \
   FLY_BROWSER_APP=fleet-browsers \
   API_KEYS=your-api-key-here \
   ADMIN_TOKEN=your-admin-token \
-  BROWSER_IMAGE=registry.fly.io/<org>/steel-browser:latest
+  BROWSER_IMAGE=ghcr.io/steel-dev/steel-browser-api:latest \
+  BROWSER_PROXY_DOMAIN=vibesite.app
 
-# 5. Build frontend and deploy
+# 7. Build frontend and deploy
 cd frontend && npm run build && cd ..
-fly deploy --app fleet2-control
+fly deploy --app fleet-control
 ```
 
 ### Subsequent Deploys
 ```bash
+# Control plane
 cd frontend && npm run build && cd ..
-fly deploy --app fleet2-control
+fly deploy --app fleet-control
+
+# Proxy (only if proxy code changed)
+cd proxy && fly deploy --app fleet-proxy && cd ..
 ```
 
 ### Local Development
 ```bash
-# Backend (requires PostgreSQL)
+# 1. Start PostgreSQL via Docker Compose
+make db-up
+
+# 2. Install Python + frontend dependencies
+make install
+make install-frontend
+
+# 3. Start backend (http://localhost:8080)
 make dev
 
-# Frontend (Vite dev server with HMR)
+# 4. Start frontend dev server with HMR (http://localhost:5173)
 make dev-frontend
 
-# Run tests
+# Run unit + stress tests (fast, no credentials)
 make test
+
+# Run integration tests (requires FLY_API_TOKEN, costs ~$0.001)
+cd backend && pytest -m integration -v
+
+# Stop PostgreSQL
+make db-down
 ```
+
+Copy `backend/.env` and fill in your `FLY_API_TOKEN` before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance.
 
 ---
 
@@ -520,16 +583,18 @@ make test
 - [x] **Fly Machines API client** — Full CRUD: create, start, stop, destroy, get, list, wait_for_state, set_metadata, cordon, uncordon (`machine_service.py`)
 - [x] **Pool Manager** — Atomic machine claiming with `FOR UPDATE SKIP LOCKED`, cold machine fallback start, Steel session creation, proxy registration, session recording (`pool_manager.py`)
 - [x] **Session Service** — Steel Browser session create/delete/get via HTTP (`session_service.py`)
-- [x] **Proxy Service** — Traffic routing via Fly cordon/uncordon + metadata tagging (`proxy_service.py`)
+- [x] **Proxy Service** — Traffic routing via Fly cordon/uncordon + metadata tagging. Session-based URLs (`{session_id}.{domain}`) hide machine IDs from consumers (`proxy_service.py`)
+- [x] **Internal API router** — `GET /internal/resolve/{session_id}` for proxy→backend session validation (no auth, Fly internal network) (`routers/internal.py`)
 - [x] **Public API router** — `POST /sessions`, `DELETE /sessions/{id}`, `PATCH /sessions/{id}/extend`, `GET /sessions/{id}` (`routers/sessions.py`)
 - [x] **Pool status router** — `GET /pool/status` (`routers/pool.py`)
 - [x] **Admin UI router** — Full dashboard API: machines CRUD, sessions CRUD, metrics, events, pool pause/resume (`routers/ui.py`)
-- [x] **Analytics router** — Cost analytics and session analytics with daily breakdowns (`routers/analytics.py`)
+- [x] **Analytics router** — Cost analytics (total cost, cost/session, hot time, utilization %), session analytics with daily breakdowns (`routers/analytics.py`)
 - [x] **Database layer** — SQLAlchemy 2.0 async ORM with 7 tables, all CRUD operations, atomic claiming (`db/`)
 - [x] **Replenisher worker** — Creates machines to maintain desired pool size, starts cold machines to maintain warm pool minimum
 - [x] **TTL enforcer worker** — Detects and releases expired sessions
-- [x] **Destroy processor worker** — Processes destroy queue, calls Fly API, calculates costs
-- [x] **Dead watcher worker** — Polls Fly API to detect state drift, handles missing machines and health check failures
+- [x] **Destroy processor worker** — Processes destroy queue with `destroying` intermediate state. Only marks `destroyed` after Fly API confirms deletion. Retries on failure. Calculates cost from actual `total_hot_seconds`.
+- [x] **Dead watcher worker** — Comprehensive state drift reconciliation against Fly Machines API. Handles: orphan cleanup (60s grace), billing leak prevention (stops machines that are cold-in-DB but running-on-Fly), `starting`/`stopping`/`destroying` state recovery, assigned-machine failure detection (marks sessions as `lost` and clears bidirectional links), and health check failures.
+- [x] **Hot-time tracking** — `hot_since` and `total_hot_seconds` columns on machines with automatic accumulation on every state transition. Enables utilization analytics (session time / hot time).
 - [x] **Pydantic API models** — Full request/response models for all endpoints
 - [x] **Health check endpoint** — `GET /health` (unauthenticated)
 - [x] **Static file serving** — SPA served from `/static/` directory with catch-all route
@@ -542,24 +607,60 @@ make test
 - [x] **Machines page** — Machine list table with status badges, start/stop/destroy actions per machine
 - [x] **Sessions page** — Session list with status filtering, admin create/delete actions
 - [x] **Metrics page** — Boot time metrics table
-- [x] **Analytics page** — Cost and session charts using Recharts (daily breakdowns, totals, averages)
+- [x] **Analytics page** — Cost and session charts using Recharts (daily breakdowns, totals, averages, utilization %, cost per session)
 - [x] **Reusable components** — `Card`, `StatusBadge`, polling hook
 - [x] **API client** — Typed fetch wrapper with Bearer auth from localStorage, auto-logout on 401/403
 - [x] **Polling data fetching** — `usePolling` hook with 5-second refresh interval
 - [x] **Production build** — Pre-built and bundled in `frontend/dist/`
 
+### Proxy — Complete
+- [x] **Go reverse proxy** — Lightweight HTTP proxy deployed as `fleet-proxy` on Fly.io (`proxy/main.go`)
+- [x] **Session-based routing** — URLs use `{session_id}.{proxy_domain}` subdomains. The proxy validates sessions against the control plane's `/internal/resolve` endpoint before forwarding to the target machine via Flycast.
+- [x] **In-memory caching** — Resolved sessions cached for 60s (positive) / 30s (negative) to minimize backend calls. No external dependencies (stdlib only).
+- [x] **Stale URL protection** — Requests for released/expired sessions return HTTP 410 Gone, preventing Fly.io from auto-starting stopped machines.
+
 ### Infrastructure — Complete
 - [x] **Dockerfile** — Vendored pip packages + pre-built frontend as static files
 - [x] **fly.toml** — Control plane deployment config (always-on, health checks, concurrency limits)
-- [x] **Makefile** — Dev/test/build/lint shortcuts
+- [x] **docker-compose.yml** — Local PostgreSQL 16 for development (`make db-up`)
+- [x] **Makefile** — Dev/test/build/deploy shortcuts including `db-up`, `db-down`, `install`, `install-frontend`
 - [x] **.dockerignore** — Proper exclusions
+- [x] **backend/.env** — Local development environment file (FLY_API_TOKEN, DATABASE_URL, pool sizing)
 
-### Testing — Complete
+### Testing — 95 Tests, All Passing
 - [x] **Test fixtures** — In-memory SQLite, seeded machines/sessions, mocked services (`conftest.py`)
 - [x] **DB operation tests** — Machine claiming, session CRUD, pool operations (`test_operations.py`)
 - [x] **Pool manager tests** — Session creation flow, release flow, extension (`test_pool_manager.py`)
 - [x] **API endpoint tests** — Router-level testing (`test_api.py`)
 - [x] **Machine service tests** — Fly API client tests with httpx mocks (`test_machine_service.py`)
+
+#### Stress Tests (52 tests)
+Each stress test simulates a specific real-world scenario with an in-memory SQLite database and mocked Fly API services, then verifies every case individually:
+
+- [x] **Dead watcher reconciliation** (`test_dead_watcher.py` — 20 tests) — Tests every DB vs Fly state mismatch: machine missing from Fly, cold-but-running billing leak, hot-but-stopped demotion, assigned machine failures (session lost + link cleared), stuck `starting`/`stopping`/`destroying` states, health check failures, orphan detection with grace period, and multi-machine reconciliation in a single pass.
+- [x] **Destroy processor retry** (`test_destroy_processor.py` — 9 tests) — Tests the `destroying` intermediate state, Fly API failure → return to `destroy_queue` for retry, cost calculation from `total_hot_seconds`, zero-cost machines, `hot_since` accumulation on destroy, and one-at-a-time processing.
+- [x] **Pool stop reliability** (`test_pool_stop.py` — 7 tests) — Tests the full pool/stop HTTP endpoint: sets paused flag, releases live sessions (`pool_stopped` reason), queues all machines for destruction, destroys Fly orphans, clears session links on assigned machines, reports API failures, and pool resume (unpause).
+- [x] **Hot-time tracking** (`test_hot_time.py` — 10 tests) — Tests every state transition's effect on `hot_since` and `total_hot_seconds`: cold→hot (starts timer), hot→cold (accumulates), hot→assigned (no change — both running), assigned→cold (accumulates), hot→destroyed (final accumulation), cold→cold (no change), full lifecycle accumulation across multiple transitions, and legacy data with null `hot_since`.
+- [x] **Replenisher pause guard** (`test_replenisher.py` — 6 tests) — Tests that the replenisher respects the pause flag: paused pool → no creation/starts, pause set mid-creation → stops creating immediately, pause set mid-warmup → stops starting immediately, normal creation when below desired size, normal warm-up of cold machines, and fallback to settings defaults when no pool config exists.
+
+#### Integration Tests (4 tests — real Fly.io deployments)
+These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run.
+
+```bash
+# Run only integration tests
+cd backend && pytest -m integration -v
+
+# Run only unit/stress tests (fast, no credentials needed)
+cd backend && pytest -m "not integration" -v
+
+# Run everything
+cd backend && pytest -v
+```
+
+- [x] **Create and destroy** (`test_create_and_destroy`) — Creates a machine and immediately force-destroys it. Verifies the machine is gone (404 or state=destroyed). Never starts the machine, so it's nearly free.
+- [x] **Full machine lifecycle** (`test_fly_machine_lifecycle`) — Create → wait for auto-start → verify state=started → stop (with 10s kill grace) → start from cold → verify restarted → stop again → destroy. Tests the complete hot/cold cycle.
+- [x] **Steel Browser health check** (`test_steel_health_check`) — Create → wait for auto-start → poll `/v1/health` via proxy domain until 200 → destroy. Validates that Steel Browser boots and becomes healthy.
+- [x] **Full session lifecycle** (`test_full_session_lifecycle`) — End-to-end: create machine → record in DB → wait for start + health → create Steel Browser session (with retry on transient errors) → verify websocket URL → register proxy (uncordon + metadata) → verify session retrievable → delete session → unregister proxy → stop → destroy. Exercises every service layer against real infrastructure.
 
 ---
 
@@ -568,10 +669,10 @@ make test
 ### High Priority — Required for Production
 
 - [ ] **Successful Fly.io deployment** — `fly deploy` has been failing due to Depot remote builder connectivity issues. The app needs a clean deploy (try `fly deploy --local-only` or wait for Fly builder infra to stabilize).
-- [ ] **Steel Browser image** — A Steel Browser Docker image needs to be built and pushed to the Fly registry (`registry.fly.io/<org>/steel-browser:latest`). This is the actual browser that runs on each machine.
+- [ ] **Steel Browser image on Fly** — The public image `ghcr.io/steel-dev/steel-browser-api:latest` is configured as the default. Verify it is accessible from your Fly org or push a copy to your Fly registry if needed.
 - [ ] **Database migrations (Alembic)** — The `alembic/` directory is referenced but not yet created. Currently tables are auto-created via `Base.metadata.create_all`. For production, set up proper Alembic migrations.
-- [ ] **End-to-end testing with real Fly Machines** — All tests use mocks. Need to validate the full flow (create machine -> start -> create Steel session -> assign -> release -> stop) against the real Fly Machines API.
-- [ ] **Browser app setup** — The `fleet-browsers` Fly app needs to be created. The Steel Browser image needs to expose a health check at `/health` on port 3000.
+- [x] **~~End-to-end testing with real Fly Machines~~** — 4 integration tests validate the full flow (create machine → start → health check → Steel session → proxy → release → stop → destroy) against the real Fly Machines API. Run with `pytest -m integration -v`.
+- [ ] **Browser app setup** — The `fleet-browsers` Fly app needs to be created. The Steel Browser image (`ghcr.io/steel-dev/steel-browser-api:latest`) exposes a health check at `/v1/health` on port 3000.
 
 ### Medium Priority — Production Hardening
 
@@ -581,7 +682,6 @@ make test
 - [ ] **Multi-region routing** — The architecture supports multi-region but session creation doesn't intelligently route to the nearest region. Add geo-aware machine selection.
 - [ ] **Pool config admin UI** — The `pool_config` table exists and the backend reads from it, but the dashboard has no UI to edit pool settings (desired size, warm min, burst size, region, image).
 - [ ] **Webhook notifications** — No webhook/callback support when sessions start, expire, or encounter errors. Consumers must poll.
-- [ ] **Session-specific proxy URLs** — The `proxy_url` currently returns a generic `fleet-browsers.fly.dev`. For session-specific routing, need machine-specific URLs or Fly Proxy replay headers.
 
 ### Low Priority — Nice to Have
 
@@ -591,6 +691,4 @@ make test
 - [ ] **Session viewer embedding** — Embed the Steel Browser `viewer_url` in an iframe for live session viewing in the dashboard.
 - [ ] **Cost alerting** — Configurable alerts when daily/monthly costs exceed thresholds.
 - [ ] **API key management UI** — API keys are env-var only. Add admin UI for creating/revoking keys with usage tracking.
-- [ ] **Docker Compose for local dev** — No `docker-compose.yml` for local PostgreSQL + backend + frontend.
 - [ ] **CI/CD pipeline** — No GitHub Actions. Should add: lint, test, build frontend, deploy to Fly.
-- [ ] **`.env.example`** — No example environment file for local development reference.
