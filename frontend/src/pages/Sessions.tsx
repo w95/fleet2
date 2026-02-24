@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useState, useEffect } from "react";
 import { usePolling } from "../hooks/usePolling";
 import {
   fetchSessions,
@@ -7,6 +7,31 @@ import {
   type SessionData,
 } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
+
+function parseUTC(dt: string): number {
+  return new Date(dt.endsWith("Z") ? dt : dt + "Z").getTime();
+}
+
+function formatCountdown(expiresAt: string): string {
+  const diff = parseUTC(expiresAt) - Date.now();
+  if (diff <= 0) return "expired";
+  const h = Math.floor(diff / 3_600_000);
+  const m = Math.floor((diff % 3_600_000) / 60_000);
+  const s = Math.floor((diff % 60_000) / 1_000);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function Countdown({ expiresAt }: { expiresAt: string }) {
+  const [label, setLabel] = useState(() => formatCountdown(expiresAt));
+  useEffect(() => {
+    const id = setInterval(() => setLabel(formatCountdown(expiresAt)), 1000);
+    return () => clearInterval(id);
+  }, [expiresAt]);
+  const isLow = parseUTC(expiresAt) - Date.now() < 60_000;
+  return <span className={isLow ? "text-red-400" : "text-gray-400"}>{label}</span>;
+}
 
 export default function Sessions() {
   const [filter, setFilter] = useState<string>("");
@@ -70,6 +95,7 @@ export default function Sessions() {
                 <th className="text-left py-2 px-3">TTL</th>
                 <th className="text-left py-2 px-3">Created</th>
                 <th className="text-left py-2 px-3">Expires</th>
+                <th className="text-left py-2 px-3">Proxy</th>
                 <th className="text-left py-2 px-3">Actions</th>
               </tr>
             </thead>
@@ -85,8 +111,28 @@ export default function Sessions() {
                   <td className="py-2 px-3 text-gray-400">
                     {new Date(s.created_at).toLocaleString()}
                   </td>
-                  <td className="py-2 px-3 text-gray-400">
-                    {s.expires_at ? new Date(s.expires_at).toLocaleString() : "-"}
+                  <td className="py-2 px-3">
+                    {s.expires_at ? (
+                      parseUTC(s.expires_at) > Date.now() ? (
+                        <Countdown expiresAt={s.expires_at} />
+                      ) : (
+                        <span className="text-gray-400">{new Date(parseUTC(s.expires_at)).toLocaleString()}</span>
+                      )
+                    ) : <span className="text-gray-600">-</span>}
+                  </td>
+                  <td className="py-2 px-3">
+                    {s.proxy_url ? (
+                      <a
+                        href={s.proxy_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-400 hover:text-blue-300 text-xs underline"
+                      >
+                        Open
+                      </a>
+                    ) : (
+                      <span className="text-gray-600">-</span>
+                    )}
                   </td>
                   <td className="py-2 px-3">
                     {s.status === "live" && (
