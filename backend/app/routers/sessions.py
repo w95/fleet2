@@ -45,6 +45,8 @@ async def create_session(
         return result
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Failed to create session: {e}")
 
 
 @router.delete("/{session_id}")

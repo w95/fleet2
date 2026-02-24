@@ -48,6 +48,11 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                 if machines_needed > 0:
                     to_create = min(machines_needed, max_burst)
                     for _ in range(to_create):
+                        # Re-check pause flag before each machine creation
+                        # to handle pool/stop racing with replenisher
+                        config = await get_pool_config(db)
+                        if config and config.paused:
+                            break
                         try:
                             short_id = uuid.uuid4().hex[:8]
                             result = await machine_svc.create_machine(
@@ -82,6 +87,18 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                             except Exception:
                                 pass  # Machine may already be stopped
 
+                            # Set DOMAIN so Steel generates correct URLs
+                            # (must be done after stopping — Fly requires stopped state for updates)
+                            if settings.use_browser_proxy:
+                                try:
+                                    config = result.get("config", {})
+                                    env = config.get("env", {})
+                                    env["DOMAIN"] = f"{fly_id}.{settings.browser_proxy_domain}"
+                                    config["env"] = env
+                                    await machine_svc.update_machine(fly_id, config)
+                                except Exception as e:
+                                    logger.warning(f"Failed to set DOMAIN on {fly_id}: {e}")
+
                             await record_pool_event(
                                 db,
                                 event_type="machine_created",
@@ -101,6 +118,10 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                 if warm_needed > 0 and cold_count > 0:
                     to_start = min(warm_needed, cold_count, max_burst)
                     for _ in range(to_start):
+                        # Re-check pause flag before each start
+                        config = await get_pool_config(db)
+                        if config and config.paused:
+                            break
                         try:
                             from app.db.operations import claim_cold_machine
 

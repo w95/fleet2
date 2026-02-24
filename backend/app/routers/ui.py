@@ -1,6 +1,9 @@
 """Admin UI API routes (admin token auth)."""
 
+import logging
 from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
@@ -85,6 +88,7 @@ async def dashboard(
             assigned=counts.get("assigned", 0),
             stopping=counts.get("stopping", 0),
             destroy_queue=counts.get("destroy_queue", 0),
+            destroying=counts.get("destroying", 0),
             paused=config.paused if config else False,
         ),
         active_sessions=len(active),
@@ -188,6 +192,8 @@ async def admin_create_session(
         return result
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Failed to create session: {e}")
 
 
 @router.delete("/sessions/{session_id}")
@@ -237,8 +243,64 @@ async def pause_pool(
     admin: str = Depends(verify_admin_token),
     db: AsyncSession = Depends(get_db),
 ):
+    # Step 1: Pause immediately so replenisher stops creating machines
     await upsert_pool_config(db, paused=True)
-    return {"status": "paused"}
+    # Flush the pause flag so concurrent workers see it
+    await db.flush()
+
+    if not _machine_svc:
+        return {"status": "paused", "destroyed": 0}
+
+    # Step 2: Release all live sessions and queue all DB machines for destruction
+    db_machines = await list_machines(db)
+    for machine in db_machines:
+        if machine.pool in ("destroyed", "destroying"):
+            continue
+        if machine.session_id:
+            await update_session_status(
+                db, machine.session_id, "released", "pool_stopped"
+            )
+            machine.session_id = None
+        # Queue for destruction rather than marking destroyed immediately.
+        # The destroy_processor handles the actual Fly API deletion.
+        await update_machine_pool(db, machine.id, "destroy_queue", "pool_stopped")
+
+    # Step 3: Also destroy any Fly machines that might not be in DB (orphans)
+    destroyed = 0
+    failed = 0
+    try:
+        fly_machines = await _machine_svc.list_machines()
+    except Exception as e:
+        logger.error(f"Failed to list Fly machines during pool stop: {e}")
+        fly_machines = []
+
+    for fm in fly_machines:
+        mid = fm["id"]
+        try:
+            await _machine_svc.destroy_machine(mid)
+            destroyed += 1
+        except Exception as e:
+            logger.warning(f"Failed to destroy {mid}: {e}")
+            failed += 1
+
+    # Step 4: Mark successfully destroyed machines as destroyed in DB
+    # (the ones we just destroyed directly via Fly API)
+    for machine in db_machines:
+        if machine.pool == "destroy_queue":
+            # Check if we already destroyed it in the Fly loop
+            fly_ids_destroyed = {fm["id"] for fm in fly_machines} if fly_machines else set()
+            if machine.id in fly_ids_destroyed or machine.id not in {
+                fm["id"] for fm in fly_machines
+            }:
+                machine.pool = "destroyed"
+                machine.destroyed_at = datetime.utcnow()
+
+    return {
+        "status": "paused",
+        "destroyed": destroyed,
+        "failed": failed,
+        "queued": sum(1 for m in db_machines if m.pool == "destroy_queue"),
+    }
 
 
 @router.post("/pool/start")
