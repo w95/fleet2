@@ -84,6 +84,18 @@ type resolveErrorResponse struct {
 
 var resolveClient = &http.Client{Timeout: 5 * time.Second}
 
+// Shared transport for proxied connections — reused across requests for
+// connection pooling and to avoid per-request TCP/TLS handshake overhead.
+var proxyTransport = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 20,
+	IdleConnTimeout:     90 * time.Second,
+}
+
 // resolveSession calls the backend to validate a session and get its machine_id.
 func resolveSession(sessionID string) *cacheEntry {
 	reqURL := fmt.Sprintf("%s/internal/resolve/%s", backendURL, sessionID)
@@ -173,16 +185,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	// Route via Flycast
 	target, _ := url.Parse("http://" + flycastAddr)
 	proxy := httputil.NewSingleHostReverseProxy(target)
-
-	proxy.Transport = &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout: 10 * time.Second,
-		}).DialContext,
-		ResponseHeaderTimeout: 30 * time.Second,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   20,
-		IdleConnTimeout:       90 * time.Second,
-	}
+	proxy.Transport = proxyTransport
+	proxy.FlushInterval = -1 // flush immediately — critical for WebSocket and streaming
 
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
