@@ -16,7 +16,7 @@ from app.config import settings
 from app.db.engine import engine
 from app.db.models import Base
 from app.models.api import HealthResponse
-from app.routers import analytics, pool, sessions, ui
+from app.routers import analytics, internal, pool, sessions, ui
 from app.services.machine_service import MachineService
 from app.services.pool_manager import PoolManager
 from app.services.proxy_service import ProxyService
@@ -120,6 +120,7 @@ app.include_router(sessions.router)
 app.include_router(pool.router)
 app.include_router(ui.router)
 app.include_router(analytics.router)
+app.include_router(internal.router)
 
 
 @app.get("/health", response_model=HealthResponse)

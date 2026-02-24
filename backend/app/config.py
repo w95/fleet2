@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     api_keys: str = ""
     admin_token: str = ""
 
+    # Browser proxy (routes through Fly proxy app for local dev)
+    browser_proxy_domain: str = ""  # e.g., "vibesite.app"
+
     # App
     api_port: int = 8080
 
@@ -45,6 +48,11 @@ class Settings(BaseSettings):
         if os.environ.get("FLY_APP_NAME"):
             return "http://_api.internal:4280/v1"
         return "https://api.machines.dev/v1"
+
+    @property
+    def use_browser_proxy(self) -> bool:
+        """Whether to route browser requests through the proxy app."""
+        return bool(self.browser_proxy_domain)
 
     @property
     def api_key_list(self) -> list[str]:

@@ -9,6 +9,13 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 
+def _bracket_ipv6(ip: str) -> str:
+    """Wrap IPv6 addresses in brackets for URL construction."""
+    if ":" in ip and not ip.startswith("["):
+        return f"[{ip}]"
+    return ip
+
+
 class SessionService:
     """Manages Steel Browser sessions on individual machines."""
 
@@ -21,28 +28,37 @@ class SessionService:
             raise RuntimeError("HTTP client not initialized")
         return self._client
 
-    async def create_steel_session(
-        self, machine_ip: str, session_id: str
-    ) -> dict:
-        """Create a Steel Browser session on a machine.
+    def _base_url(self, machine_ip: str, machine_id: str | None = None) -> str:
+        """Build base URL for a browser machine.
 
-        POST http://{machine_ip}:{steel_port}/v1/sessions
+        Uses the proxy domain when configured (local dev), otherwise
+        connects directly via private IP (production on Fly).
         """
-        url = f"http://{machine_ip}:{settings.steel_port}/v1/sessions"
-        payload = {"sessionId": session_id}
+        if settings.use_browser_proxy and machine_id:
+            return f"https://{machine_id}.{settings.browser_proxy_domain}"
+        return f"http://{_bracket_ipv6(machine_ip)}:{settings.steel_port}"
 
-        resp = await self.client.post(url, json=payload, timeout=15.0)
+    async def create_steel_session(
+        self,
+        machine_ip: str,
+        session_id: str,
+        machine_id: str | None = None,
+    ) -> dict:
+        """Create a Steel Browser session on a machine."""
+        url = f"{self._base_url(machine_ip, machine_id)}/v1/sessions"
+
+        resp = await self.client.post(url, json={}, timeout=15.0)
         resp.raise_for_status()
         return resp.json()
 
     async def delete_steel_session(
-        self, machine_ip: str, steel_session_id: str
+        self,
+        machine_ip: str,
+        steel_session_id: str,
+        machine_id: str | None = None,
     ) -> None:
-        """Delete a Steel Browser session.
-
-        DELETE http://{machine_ip}:{steel_port}/v1/sessions/{id}
-        """
-        url = f"http://{machine_ip}:{settings.steel_port}/v1/sessions/{steel_session_id}"
+        """Delete a Steel Browser session."""
+        url = f"{self._base_url(machine_ip, machine_id)}/v1/sessions/{steel_session_id}"
 
         try:
             resp = await self.client.delete(url, timeout=10.0)
@@ -51,10 +67,13 @@ class SessionService:
             logger.warning(f"Failed to delete steel session {steel_session_id}: {e}")
 
     async def get_steel_session(
-        self, machine_ip: str, steel_session_id: str
+        self,
+        machine_ip: str,
+        steel_session_id: str,
+        machine_id: str | None = None,
     ) -> dict | None:
         """Get Steel Browser session details."""
-        url = f"http://{machine_ip}:{settings.steel_port}/v1/sessions/{steel_session_id}"
+        url = f"{self._base_url(machine_ip, machine_id)}/v1/sessions/{steel_session_id}"
 
         try:
             resp = await self.client.get(url, timeout=10.0)

@@ -41,6 +41,8 @@ class ProxyService:
         except Exception as e:
             logger.warning(f"Failed to clear metadata on {machine_id}: {e}")
 
-    def get_proxy_url(self, machine_id: str) -> str:
-        """Return the Fly Proxy URL for a machine."""
+    def get_proxy_url(self, session_id: str) -> str:
+        """Return the proxy URL for a session."""
+        if settings.use_browser_proxy:
+            return f"https://{session_id}.{settings.browser_proxy_domain}"
         return f"https://{settings.fly_browser_app}.fly.dev"

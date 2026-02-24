@@ -2,7 +2,8 @@
 
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from urllib.parse import urlparse
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,7 +45,7 @@ class PoolManager:
         5. Return connection URLs
         """
         ttl = ttl or settings.default_session_ttl
-        session_id = f"sess_{uuid.uuid4().hex[:12]}"
+        session_id = uuid.uuid4().hex[:12]
 
         # Step 1: Try hot machine
         machine = await ops.claim_hot_machine(db)
@@ -53,7 +54,7 @@ class PoolManager:
         if not machine:
             machine = await ops.claim_cold_machine(db)
             if machine:
-                start_time = datetime.now(timezone.utc)
+                start_time = datetime.utcnow()
                 try:
                     await self.machine_svc.start_machine(machine.id)
                     started = await self.machine_svc.wait_for_state(
@@ -71,7 +72,7 @@ class PoolManager:
                     )
 
                     # Record boot metric
-                    end_time = datetime.now(timezone.utc)
+                    end_time = datetime.utcnow()
                     total_ms = int((end_time - start_time).total_seconds() * 1000)
                     await ops.record_boot_metric(
                         db,
@@ -96,6 +97,7 @@ class PoolManager:
             steel_session = await self.session_svc.create_steel_session(
                 machine_ip=machine.ip or "",
                 session_id=session_id,
+                machine_id=machine.id,
             )
         except Exception as e:
             logger.error(f"Failed to create steel session on {machine.id}: {e}")
@@ -110,8 +112,22 @@ class PoolManager:
         except Exception as e:
             logger.warning(f"Failed to uncordon machine {machine.id}: {e}")
 
+        # Rewrite all URLs from Steel response to use session-based proxy
+        if settings.use_browser_proxy:
+            proxy_base = f"https://{session_id}.{settings.browser_proxy_domain}"
+            ws_base = f"wss://{session_id}.{settings.browser_proxy_domain}"
+            for key, val in steel_session.items():
+                if not isinstance(val, str) or not val:
+                    continue
+                if val.startswith(("ws://", "wss://")):
+                    parsed = urlparse(val)
+                    steel_session[key] = f"{ws_base}{parsed.path}"
+                elif val.startswith(("http://", "https://")):
+                    parsed = urlparse(val)
+                    steel_session[key] = f"{proxy_base}{parsed.path}"
+
         # Step 5: Record session
-        now = datetime.now(timezone.utc)
+        now = datetime.utcnow()
         session = await ops.create_session_record(
             db,
             session_id=session_id,
@@ -124,8 +140,8 @@ class PoolManager:
         session.expires_at = now + timedelta(seconds=ttl)
         session.steel_session_id = steel_session.get("id")
         session.websocket_url = steel_session.get("websocketUrl")
-        session.viewer_url = steel_session.get("viewerUrl")
-        session.proxy_url = self.proxy_svc.get_proxy_url(machine.id)
+        session.viewer_url = steel_session.get("sessionViewerUrl")
+        session.proxy_url = self.proxy_svc.get_proxy_url(session_id)
 
         machine.session_id = session_id
         await db.flush()
@@ -166,7 +182,9 @@ class PoolManager:
             if machine and machine.ip:
                 try:
                     await self.session_svc.delete_steel_session(
-                        machine.ip, session.steel_session_id or ""
+                        machine.ip,
+                        session.steel_session_id or "",
+                        machine_id=machine.id,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to delete steel session: {e}")

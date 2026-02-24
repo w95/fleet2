@@ -60,12 +60,17 @@ class MachineService:
                 except ValueError:
                     cpus = 2
 
+        env = {}
+        if settings.use_browser_proxy:
+            env["USE_SSL"] = "true"
+
         payload = {
             "region": region,
             "config": {
                 "image": image,
                 "auto_destroy": False,
                 "restart": {"policy": "no"},
+                "env": env,
                 "guest": {
                     "cpu_kind": cpu_kind,
                     "cpus": cpus,
@@ -101,6 +106,17 @@ class MachineService:
         resp = await self.client.post(
             self._url("machines"),
             json=payload,
+            headers=self._headers(),
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def update_machine(self, machine_id: str, config: dict) -> dict:
+        """Update a machine's configuration."""
+        resp = await self.client.post(
+            self._url(f"machines/{machine_id}"),
+            json={"config": config},
             headers=self._headers(),
             timeout=30.0,
         )
