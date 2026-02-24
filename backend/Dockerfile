@@ -2,12 +2,12 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Copy pre-installed packages
-COPY .pip-packages/ /usr/local/lib/python3.11/site-packages/
-COPY .pip-packages/bin/* /usr/local/bin/
+# Install dependencies
+COPY backend/requirements.txt requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
-COPY backend/ .
+COPY backend/app/ app/
 
 # Copy pre-built frontend
 COPY frontend/dist/ ./static/
