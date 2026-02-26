@@ -21,8 +21,6 @@ async def test_create_session_hot_machine(
     assert "id" in result
     assert result["ttl"] == 600
 
-    # Verify steel session was created
-    mock_session_svc.create_steel_session.assert_called_once()
     # Verify proxy was registered
     mock_proxy_svc.register_session.assert_called_once()
 

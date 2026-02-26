@@ -47,9 +47,23 @@ class SessionService:
         """Create a Steel Browser session on a machine."""
         url = f"{self._base_url(machine_ip, machine_id)}/v1/sessions"
 
-        resp = await self.client.post(url, json={}, timeout=15.0)
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = await self.client.post(url, json={}, timeout=15.0)
+            resp.raise_for_status()
+            return resp.json()
+        except httpx.HTTPStatusError as e:
+            body = e.response.text[:500] if e.response else "no response"
+            raise RuntimeError(
+                f"Steel API {e.response.status_code} on {machine_id or machine_ip}: {body}"
+            ) from e
+        except httpx.ConnectError as e:
+            raise RuntimeError(
+                f"Cannot connect to Steel on {machine_id or machine_ip} ({url}): {e}"
+            ) from e
+        except httpx.TimeoutException as e:
+            raise RuntimeError(
+                f"Steel timeout on {machine_id or machine_ip} ({url})"
+            ) from e
 
     async def delete_steel_session(
         self,

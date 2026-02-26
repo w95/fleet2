@@ -23,6 +23,29 @@ function formatCountdown(expiresAt: string): string {
   return `${s}s`;
 }
 
+function formatElapsed(startedAt: string, endAt?: string): string {
+  const start = parseUTC(startedAt);
+  const end = endAt ? parseUTC(endAt) : Date.now();
+  const diff = Math.max(0, end - start);
+  const h = Math.floor(diff / 3_600_000);
+  const m = Math.floor((diff % 3_600_000) / 60_000);
+  const s = Math.floor((diff % 60_000) / 1_000);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function TimeSpent({ session }: { session: SessionData }) {
+  const endAt = session.released_at || (session.status !== "live" ? session.expires_at : undefined);
+  const [label, setLabel] = useState(() => formatElapsed(session.started_at!, endAt ?? undefined));
+  useEffect(() => {
+    if (endAt) return;
+    const id = setInterval(() => setLabel(formatElapsed(session.started_at!)), 1000);
+    return () => clearInterval(id);
+  }, [session.started_at, endAt]);
+  return <span className="text-gray-400">{label}</span>;
+}
+
 function Countdown({ expiresAt }: { expiresAt: string }) {
   const [label, setLabel] = useState(() => formatCountdown(expiresAt));
   useEffect(() => {
@@ -35,24 +58,32 @@ function Countdown({ expiresAt }: { expiresAt: string }) {
 
 export default function Sessions() {
   const [filter, setFilter] = useState<string>("");
+  const [creating, setCreating] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const fetcher = useCallback(() => fetchSessions(filter || undefined), [filter]);
   const { data, error, loading, refresh } = usePolling<SessionData[]>(fetcher);
 
   const handleCreate = async () => {
+    setCreating(true);
     try {
       await adminCreateSession();
       refresh();
     } catch (err: any) {
       alert(err.message);
+    } finally {
+      setCreating(false);
     }
   };
 
   const handleDelete = async (id: string) => {
+    setDeletingId(id);
     try {
       await adminDeleteSession(id);
       refresh();
     } catch (err: any) {
       alert(err.message);
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -74,9 +105,10 @@ export default function Sessions() {
           </select>
           <button
             onClick={handleCreate}
-            className="px-4 py-1.5 bg-blue-600 text-white rounded text-sm hover:bg-blue-700"
+            disabled={creating}
+            className="px-4 py-1.5 bg-blue-600 text-white rounded text-sm hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            Create Session
+            {creating ? "Creating..." : "Create Session"}
           </button>
         </div>
       </div>
@@ -95,6 +127,7 @@ export default function Sessions() {
                 <th className="text-left py-2 px-3">TTL</th>
                 <th className="text-left py-2 px-3">Created</th>
                 <th className="text-left py-2 px-3">Expires</th>
+                <th className="text-left py-2 px-3">Time Spent</th>
                 <th className="text-left py-2 px-3">Proxy</th>
                 <th className="text-left py-2 px-3">Actions</th>
               </tr>
@@ -113,7 +146,7 @@ export default function Sessions() {
                   </td>
                   <td className="py-2 px-3">
                     {s.expires_at ? (
-                      parseUTC(s.expires_at) > Date.now() ? (
+                      s.status === "live" && parseUTC(s.expires_at) > Date.now() ? (
                         <Countdown expiresAt={s.expires_at} />
                       ) : (
                         <span className="text-gray-400">{new Date(parseUTC(s.expires_at)).toLocaleString()}</span>
@@ -121,9 +154,16 @@ export default function Sessions() {
                     ) : <span className="text-gray-600">-</span>}
                   </td>
                   <td className="py-2 px-3">
-                    {s.proxy_url ? (
+                    {s.started_at ? (
+                      <TimeSpent session={s} />
+                    ) : (
+                      <span className="text-gray-600">-</span>
+                    )}
+                  </td>
+                  <td className="py-2 px-3">
+                    {s.proxy_url && s.status === "live" ? (
                       <a
-                        href={s.proxy_url}
+                        href={`${s.proxy_url}/v1/sessions`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-blue-400 hover:text-blue-300 text-xs underline"
@@ -138,9 +178,10 @@ export default function Sessions() {
                     {s.status === "live" && (
                       <button
                         onClick={() => handleDelete(s.id)}
-                        className="px-2 py-1 text-xs bg-red-600/20 text-red-400 rounded hover:bg-red-600/30"
+                        disabled={deletingId === s.id}
+                        className="px-2 py-1 text-xs bg-red-600/20 text-red-400 rounded hover:bg-red-600/30 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
-                        Release
+                        {deletingId === s.id ? "Releasing..." : "Release"}
                       </button>
                     )}
                   </td>

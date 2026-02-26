@@ -11,20 +11,24 @@ import StatusBadge from "../components/StatusBadge";
 
 export default function Machines() {
   const [filter, setFilter] = useState<string>("");
+  const [busyId, setBusyId] = useState<string | null>(null);
   const fetcher = useCallback(() => fetchMachines(filter || undefined), [filter]);
   const { data, error, loading, refresh } = usePolling<MachineData[]>(fetcher);
 
   const handleAction = async (action: string, id: string) => {
     try {
+      if (action === "destroy") {
+        if (!confirm(`Destroy machine ${id}?`)) return;
+      }
+      setBusyId(id);
       if (action === "stop") await stopMachine(id);
       else if (action === "start") await startMachine(id);
-      else if (action === "destroy") {
-        if (confirm(`Destroy machine ${id}?`)) await destroyMachine(id);
-        else return;
-      }
+      else if (action === "destroy") await destroyMachine(id);
       refresh();
     } catch (err: any) {
       alert(err.message);
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -82,25 +86,28 @@ export default function Machines() {
                       {m.pool === "cold" && (
                         <button
                           onClick={() => handleAction("start", m.id)}
-                          className="px-2 py-1 text-xs bg-green-600/20 text-green-400 rounded hover:bg-green-600/30"
+                          disabled={busyId === m.id}
+                          className="px-2 py-1 text-xs bg-green-600/20 text-green-400 rounded hover:bg-green-600/30 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
-                          Start
+                          {busyId === m.id ? "Starting..." : "Start"}
                         </button>
                       )}
                       {(m.pool === "hot" || m.pool === "assigned") && (
                         <button
                           onClick={() => handleAction("stop", m.id)}
-                          className="px-2 py-1 text-xs bg-yellow-600/20 text-yellow-400 rounded hover:bg-yellow-600/30"
+                          disabled={busyId === m.id}
+                          className="px-2 py-1 text-xs bg-yellow-600/20 text-yellow-400 rounded hover:bg-yellow-600/30 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
-                          Stop
+                          {busyId === m.id ? "Stopping..." : "Stop"}
                         </button>
                       )}
                       {m.pool !== "destroy_queue" && m.pool !== "destroyed" && (
                         <button
                           onClick={() => handleAction("destroy", m.id)}
-                          className="px-2 py-1 text-xs bg-red-600/20 text-red-400 rounded hover:bg-red-600/30"
+                          disabled={busyId === m.id}
+                          className="px-2 py-1 text-xs bg-red-600/20 text-red-400 rounded hover:bg-red-600/30 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
-                          Destroy
+                          {busyId === m.id ? "Destroying..." : "Destroy"}
                         </button>
                       )}
                     </div>

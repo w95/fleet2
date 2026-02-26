@@ -3,7 +3,6 @@
 import logging
 import uuid
 from datetime import datetime, timedelta
-from urllib.parse import urlparse
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,25 +49,30 @@ class PoolManager:
         # Step 1: Try hot machine
         machine = await ops.claim_hot_machine(db)
 
-        # Step 2: Fall back to cold machine
+        # Step 2: Fall back to cold machines (try up to 3)
         if not machine:
-            machine = await ops.claim_cold_machine(db)
-            if machine:
+            last_error = None
+            for _attempt in range(3):
+                cold = await ops.claim_cold_machine(db)
+                if not cold:
+                    break
                 start_time = datetime.utcnow()
                 try:
-                    await self.machine_svc.start_machine(machine.id)
+                    await self.machine_svc.start_machine(cold.id)
                     started = await self.machine_svc.wait_for_state(
-                        machine.id, "started", timeout=30
+                        cold.id, "started", timeout=30
                     )
                     if not started:
                         await ops.update_machine_pool(
-                            db, machine.id, "cold", "start_timeout"
+                            db, cold.id, "cold", "start_timeout"
                         )
-                        raise RuntimeError("Machine failed to start in time")
+                        last_error = f"Machine {cold.id} failed to start in time"
+                        logger.warning(last_error)
+                        continue
 
-                    machine.pool = "assigned"
+                    cold.pool = "assigned"
                     await ops.record_state_transition(
-                        db, machine.id, "starting", "assigned", "session_claim"
+                        db, cold.id, "starting", "assigned", "session_claim"
                     )
 
                     # Record boot metric
@@ -76,55 +80,40 @@ class PoolManager:
                     total_ms = int((end_time - start_time).total_seconds() * 1000)
                     await ops.record_boot_metric(
                         db,
-                        machine.id,
-                        machine.region,
+                        cold.id,
+                        cold.region,
                         start_requested_at=start_time,
                         started_at=end_time,
                         total_ms=total_ms,
                     )
+                    machine = cold
+                    break
                 except Exception as e:
-                    logger.error(f"Failed to start cold machine {machine.id}: {e}")
+                    last_error = f"Failed to start cold machine {cold.id}: {e}"
+                    logger.error(last_error)
                     await ops.update_machine_pool(
-                        db, machine.id, "cold", f"start_failed: {e}"
+                        db, cold.id, "cold", f"start_failed: {e}"
                     )
-                    raise
 
         if not machine:
-            raise RuntimeError("No machines available in pool")
-
-        # Step 3: Create Steel session
-        try:
-            steel_session = await self.session_svc.create_steel_session(
-                machine_ip=machine.ip or "",
-                session_id=session_id,
-                machine_id=machine.id,
+            raise RuntimeError(
+                f"No machines available (hot=0, cold exhausted: {last_error})"
+                if not machine and last_error
+                else "No machines available in pool"
             )
-        except Exception as e:
-            logger.error(f"Failed to create steel session on {machine.id}: {e}")
-            await ops.update_machine_pool(
-                db, machine.id, "hot", "steel_session_failed"
-            )
-            raise
 
-        # Step 4: Uncordon
+        # Step 3: Uncordon machine for traffic
         try:
             await self.proxy_svc.register_session(machine.id, session_id)
         except Exception as e:
             logger.warning(f"Failed to uncordon machine {machine.id}: {e}")
 
-        # Rewrite all URLs from Steel response to use session-based proxy
+        # Step 4: Build connection URLs
+        proxy_url = self.proxy_svc.get_proxy_url(session_id)
         if settings.use_browser_proxy:
-            proxy_base = f"https://{session_id}.{settings.browser_proxy_domain}"
             ws_base = f"wss://{session_id}.{settings.browser_proxy_domain}"
-            for key, val in steel_session.items():
-                if not isinstance(val, str) or not val:
-                    continue
-                if val.startswith(("ws://", "wss://")):
-                    parsed = urlparse(val)
-                    steel_session[key] = f"{ws_base}{parsed.path}"
-                elif val.startswith(("http://", "https://")):
-                    parsed = urlparse(val)
-                    steel_session[key] = f"{proxy_base}{parsed.path}"
+        else:
+            ws_base = f"wss://{settings.fly_browser_app}.fly.dev"
 
         # Step 5: Record session
         now = datetime.utcnow()
@@ -138,10 +127,9 @@ class PoolManager:
         session.status = "live"
         session.started_at = now
         session.expires_at = now + timedelta(seconds=ttl)
-        session.steel_session_id = steel_session.get("id")
-        session.websocket_url = steel_session.get("websocketUrl")
-        session.viewer_url = steel_session.get("sessionViewerUrl")
-        session.proxy_url = self.proxy_svc.get_proxy_url(session_id)
+        session.websocket_url = ws_base
+        session.viewer_url = f"{proxy_url}/viewer"
+        session.proxy_url = proxy_url
 
         machine.session_id = session_id
         await db.flush()

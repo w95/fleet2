@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { usePolling } from "../hooks/usePolling";
 import { fetchDashboard, pausePool, resumePool, type DashboardData } from "../lib/api";
 import Card from "../components/Card";
@@ -6,9 +6,11 @@ import Card from "../components/Card";
 export default function Dashboard() {
   const fetcher = useCallback(() => fetchDashboard(), []);
   const { data, error, loading, refresh } = usePolling<DashboardData>(fetcher);
+  const [toggling, setToggling] = useState(false);
 
   const handleTogglePool = async () => {
     if (!data) return;
+    setToggling(true);
     try {
       if (data.pool.paused) {
         await resumePool();
@@ -18,6 +20,8 @@ export default function Dashboard() {
       refresh();
     } catch (err: any) {
       alert(err.message);
+    } finally {
+      setToggling(false);
     }
   };
 
@@ -33,13 +37,14 @@ export default function Dashboard() {
         <h1 className="text-2xl font-bold">Dashboard</h1>
         <button
           onClick={handleTogglePool}
-          className={`px-4 py-2 rounded text-sm font-medium ${
+          disabled={toggling}
+          className={`px-4 py-2 rounded text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed ${
             pool.paused
               ? "bg-green-600 hover:bg-green-700 text-white"
               : "bg-red-600 hover:bg-red-700 text-white"
           }`}
         >
-          {pool.paused ? "Resume Pool" : "Pause Pool"}
+          {toggling ? (pool.paused ? "Resuming..." : "Pausing...") : (pool.paused ? "Resume Pool" : "Pause Pool")}
         </button>
       </div>
 

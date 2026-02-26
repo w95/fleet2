@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls:*)",
+      "Bash(docker compose up:*)",
+      "Bash(docker exec:*)"
+    ]
+  }
+}

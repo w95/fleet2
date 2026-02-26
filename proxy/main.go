@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,7 +10,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -193,6 +191,9 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		originalDirector(req)
 		req.Host = browserApp + ".fly.dev"
 		req.Header.Set("fly-force-instance-id", machineID)
+		// Tell Steel the session-based hostname so it generates correct URLs
+		// instead of using FLY_MACHINE_ID + domain from X-Forwarded-Host
+		// req.Header.Set("X-Forwarded-Host", subdomain+"."+proxyDomain)
 	}
 
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
@@ -200,28 +201,29 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "proxy error: "+err.Error(), http.StatusBadGateway)
 	}
 
+	// TODO: re-enable URL rewriting once verified
 	// When routing via session ID, rewrite machine_id URLs in JSON responses
 	// so Steel API pass-through shows session-based URLs.
-	if machineID != subdomain {
-		oldHost := machineID + "." + proxyDomain
-		newHost := subdomain + "." + proxyDomain
-		proxy.ModifyResponse = func(resp *http.Response) error {
-			ct := resp.Header.Get("Content-Type")
-			if !strings.Contains(ct, "json") {
-				return nil
-			}
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err != nil {
-				return err
-			}
-			body = bytes.ReplaceAll(body, []byte(oldHost), []byte(newHost))
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			resp.ContentLength = int64(len(body))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-			return nil
-		}
-	}
+	// if machineID != subdomain {
+	// 	oldHost := machineID + "." + proxyDomain
+	// 	newHost := subdomain + "." + proxyDomain
+	// 	proxy.ModifyResponse = func(resp *http.Response) error {
+	// 		ct := resp.Header.Get("Content-Type")
+	// 		if !strings.Contains(ct, "json") {
+	// 			return nil
+	// 		}
+	// 		body, err := io.ReadAll(resp.Body)
+	// 		resp.Body.Close()
+	// 		if err != nil {
+	// 			return err
+	// 		}
+	// 		body = bytes.ReplaceAll(body, []byte(oldHost), []byte(newHost))
+	// 		resp.Body = io.NopCloser(bytes.NewReader(body))
+	// 		resp.ContentLength = int64(len(body))
+	// 		resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	// 		return nil
+	// 	}
+	// }
 
 	proxy.ServeHTTP(w, r)
 }
