@@ -41,6 +41,12 @@ async def lifespan(app: FastAPI):
     """Application lifespan: startup and shutdown."""
     logger.info("Starting Fleet control plane...")
 
+    if not settings.session_routing_configured:
+        logger.error(
+            "BROWSER_PROXY_DOMAIN is not set: session creation is disabled "
+            "until it is configured"
+        )
+
     # Create tables (in production, use Alembic migrations instead)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

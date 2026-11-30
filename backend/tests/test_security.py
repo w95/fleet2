@@ -22,6 +22,7 @@ from app.db.models import Base, Machine, Session
 from app.db.operations import create_machine_record
 from app.main import app
 from app.routers.sessions import set_pool_manager
+from app.routers.ui import set_services
 from app.services.pool_manager import PoolManager
 
 INTERNAL_TOKEN = "internal-secret"
@@ -355,3 +356,106 @@ async def test_session_id_is_128_bit_hex(
     assert re.fullmatch(r"[0-9a-f]{32}", first["id"])
     assert re.fullmatch(r"[0-9a-f]{32}", second["id"])
     assert first["id"] != second["id"]
+
+
+# ---------------------------------------------------------------------------
+# Session routing must be configured in production
+# ---------------------------------------------------------------------------
+#
+# Without BROWSER_PROXY_DOMAIN there is no per-session hostname: every session
+# would be handed the same shared, unauthenticated URL of the browser app.
+
+
+async def _pool_manager_with_hot_machine(db, machine_svc, session_svc, proxy_svc):
+    await create_machine_record(
+        db,
+        machine_id="m_hot",
+        fly_app="fleet-browsers",
+        region="iad",
+        size="shared-cpu-2x",
+        image="test:latest",
+        pool="hot",
+    )
+    return PoolManager(machine_svc, session_svc, proxy_svc)
+
+
+@pytest.mark.asyncio
+@patch("app.config.settings.browser_proxy_domain", "")
+async def test_create_session_refused_on_fly_without_proxy_domain(
+    monkeypatch, db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+):
+    monkeypatch.setenv("FLY_APP_NAME", "fleet-control")
+    pm = await _pool_manager_with_hot_machine(
+        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    )
+
+    with pytest.raises(RuntimeError, match="BROWSER_PROXY_DOMAIN"):
+        await pm.create_session(db_session, ttl=600, api_key="key-a")
+
+    # Refused before touching the pool: nothing claimed, started or uncordoned.
+    machine = await db_session.get(Machine, "m_hot")
+    assert machine.pool == "hot"
+    assert machine.session_id is None
+    mock_machine_svc.start_machine.assert_not_called()
+    mock_proxy_svc.register_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("app.config.settings.browser_proxy_domain", "proxy.test")
+async def test_create_session_allowed_on_fly_with_proxy_domain(
+    monkeypatch, db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+):
+    monkeypatch.setenv("FLY_APP_NAME", "fleet-control")
+    pm = await _pool_manager_with_hot_machine(
+        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    )
+
+    result = await pm.create_session(db_session, ttl=600, api_key="key-a")
+
+    assert result["websocket_url"] == f"wss://{result['id']}.proxy.test"
+
+
+@pytest.mark.asyncio
+@patch("app.config.settings.browser_proxy_domain", "")
+async def test_create_session_allowed_locally_without_proxy_domain(
+    monkeypatch, db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+):
+    monkeypatch.delenv("FLY_APP_NAME", raising=False)
+    pm = await _pool_manager_with_hot_machine(
+        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    )
+
+    result = await pm.create_session(db_session, ttl=600, api_key="key-a")
+
+    assert result["status"] == "live"
+    assert result["machine_id"] == "m_hot"
+
+
+@pytest.mark.asyncio
+@patch("app.config.settings.browser_proxy_domain", "")
+@patch("app.config.settings.api_keys", "key-a")
+@patch("app.config.settings.admin_token", "admin-secret")
+@pytest.mark.parametrize(
+    "path, token",
+    [("/sessions", "key-a"), ("/api/ui/sessions/create", "admin-secret")],
+)
+async def test_session_endpoints_return_503_on_fly_without_proxy_domain(
+    monkeypatch, client, seeded, mock_machine_svc, mock_session_svc, mock_proxy_svc,
+    path, token,
+):
+    monkeypatch.setenv("FLY_APP_NAME", "fleet-control")
+    async with seeded() as db:
+        db.add(_machine("m_hot", "hot"))
+        await db.commit()
+    pm = PoolManager(mock_machine_svc, mock_session_svc, mock_proxy_svc)
+    set_pool_manager(pm)
+    set_services(mock_machine_svc, pm)
+
+    resp = await client.post(
+        path, json={"ttl": 600}, headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert resp.status_code == 503
+    assert "BROWSER_PROXY_DOMAIN" in resp.json()["detail"]
+    async with seeded() as db:
+        assert (await db.get(Machine, "m_hot")).pool == "hot"

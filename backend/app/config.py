@@ -47,9 +47,14 @@ class Settings(BaseSettings):
     model_config = {"env_prefix": "", "case_sensitive": False, "env_file": ".env", "env_file_encoding": "utf-8"}
 
     @property
+    def running_on_fly(self) -> bool:
+        """Whether this process is deployed on Fly (Fly sets FLY_APP_NAME)."""
+        return bool(os.environ.get("FLY_APP_NAME"))
+
+    @property
     def fly_api_base_url(self) -> str:
         """Use internal API when running on Fly, external otherwise."""
-        if os.environ.get("FLY_APP_NAME"):
+        if self.running_on_fly:
             return "http://_api.internal:4280/v1"
         return "https://api.machines.dev/v1"
 
@@ -57,6 +62,17 @@ class Settings(BaseSettings):
     def use_browser_proxy(self) -> bool:
         """Whether to route browser requests through the proxy app."""
         return bool(self.browser_proxy_domain)
+
+    @property
+    def session_routing_configured(self) -> bool:
+        """Whether sessions can be given their own, session-scoped URL.
+
+        Per-session URLs only exist through the proxy domain. Without it
+        every session shares the browser app's public URL, which is neither
+        authenticated nor pinned to a machine. That is tolerated for local
+        development only, never for a deployment on Fly.
+        """
+        return self.use_browser_proxy or not self.running_on_fly
 
     @property
     def api_key_list(self) -> list[str]:

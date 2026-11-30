@@ -14,6 +14,11 @@ from app.services.session_service import SessionService
 
 logger = logging.getLogger(__name__)
 
+SESSION_ROUTING_NOT_CONFIGURED = (
+    "Session routing is not configured: BROWSER_PROXY_DOMAIN must be set "
+    "when running on Fly"
+)
+
 
 class PoolManager:
     """Core pool logic: claim machines, create sessions, manage pool size."""
@@ -43,6 +48,11 @@ class PoolManager:
         4. Uncordon for traffic
         5. Return connection URLs
         """
+        # Refuse before claiming anything: without a proxy domain there is no
+        # per-session URL to hand out (see Settings.session_routing_configured).
+        if not settings.session_routing_configured:
+            raise RuntimeError(SESSION_ROUTING_NOT_CONFIGURED)
+
         ttl = ttl or settings.default_session_ttl
         # The session ID is the only credential the proxy checks, so it must
         # be unguessable. Lowercase hex keeps it a valid DNS label.

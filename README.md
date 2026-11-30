@@ -490,7 +490,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `MAX_SESSION_TTL` | `3600` | Maximum session TTL (1 hour) |
 | `STEEL_PORT` | `3000` | Port Steel Browser listens on |
 | `API_PORT` | `8080` | Control plane listen port |
-| `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. |
+| `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. **Required on Fly:** without it there is no per-session URL, so session creation returns 503. Leaving it empty is allowed for local development only, where every session shares the browser app's public URL. |
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
 
 ---
