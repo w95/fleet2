@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import verify_api_key
 from app.db.engine import get_db
+from app.db.models import Session
 from app.db.operations import get_session
 from app.models.api import (
     CreateSessionRequest,
@@ -28,6 +29,20 @@ def get_pool_manager() -> PoolManager:
     if _pool_manager is None:
         raise RuntimeError("PoolManager not initialized")
     return _pool_manager
+
+
+async def get_owned_session(
+    db: AsyncSession, session_id: str, api_key: str
+) -> Session:
+    """Load a session and require that it belongs to the calling API key.
+
+    Sessions owned by another key are reported as 404, same as a missing
+    session, so callers cannot probe which session IDs exist.
+    """
+    session = await get_session(db, session_id)
+    if session is None or not session.api_key or session.api_key != api_key:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
 
 
 @router.post("", response_model=dict)
@@ -60,9 +75,7 @@ async def release_session(
 ):
     """Release/end a session."""
     pm = get_pool_manager()
-    session = await get_session(db, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    await get_owned_session(db, session_id, api_key)
     await pm.release_session(db, session_id, reason="user_release")
     return {"status": "released"}
 
@@ -76,6 +89,7 @@ async def extend_session(
 ):
     """Extend a session's TTL."""
     pm = get_pool_manager()
+    await get_owned_session(db, session_id, api_key)
     try:
         result = await pm.extend_session(db, session_id, req.extend_by)
         return result
@@ -90,7 +104,4 @@ async def get_session_details(
     db: AsyncSession = Depends(get_db),
 ):
     """Get session details."""
-    session = await get_session(db, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-    return session
+    return await get_owned_session(db, session_id, api_key)

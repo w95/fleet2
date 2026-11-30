@@ -131,13 +131,33 @@ async def health():
 
 # Serve frontend static files (SPA)
 _static_dir = Path(__file__).parent.parent / "static"
+
+
+def _safe_static_path(path: str) -> Path | None:
+    """Map a request path to a file inside the static directory.
+
+    Returns None for anything that is not a regular file strictly inside
+    the static directory. The request path is attacker-controlled: "..",
+    absolute paths and symlinks must never escape the static root.
+    """
+    try:
+        root = _static_dir.resolve()
+        candidate = (root / path).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            return candidate
+    except (OSError, ValueError):
+        # e.g. embedded NUL byte or over-long path
+        pass
+    return None
+
+
 if _static_dir.is_dir():
     app.mount("/assets", StaticFiles(directory=_static_dir / "assets"), name="static")
 
     @app.get("/{path:path}")
     async def serve_spa(request: Request, path: str):
         """Serve the SPA index.html for all non-API routes."""
-        file_path = _static_dir / path
-        if file_path.is_file():
+        file_path = _safe_static_path(path)
+        if file_path is not None:
             return FileResponse(file_path)
         return FileResponse(_static_dir / "index.html")

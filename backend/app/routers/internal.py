@@ -1,16 +1,26 @@
-"""Internal API routes (proxy -> backend, no external auth)."""
+"""Internal API routes (proxy -> backend).
+
+These routes are mounted on the same public app as everything else, so the
+network is not a trust boundary: every request must carry the shared
+internal token.
+"""
 
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.dependencies import verify_internal_token
 from app.db.engine import get_db
-from app.db.operations import get_session
+from app.db.operations import get_machine, get_session
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/internal", tags=["internal"])
+router = APIRouter(
+    prefix="/internal",
+    tags=["internal"],
+    dependencies=[Depends(verify_internal_token)],
+)
 
 
 @router.get("/resolve/{session_id}")
@@ -20,8 +30,13 @@ async def resolve_session(
 ):
     """Resolve a session_id to a machine_id for the proxy.
 
-    Returns machine_id if session is live.
-    Returns 404 with status info if session is not active.
+    Returns machine_id only if the session is live AND its machine is
+    currently assigned to this exact session. Machines are reused across
+    sessions, so a stale session row must never route to a machine that
+    has moved on to someone else.
+
+    Returns 404 with an error code otherwise. `session_not_found` and
+    `session_not_active` are final; `session_machine_unbound` is not.
     """
     session = await get_session(db, session_id)
 
@@ -40,13 +55,25 @@ async def resolve_session(
             },
         )
 
-    if not session.machine_id:
+    machine = (
+        await get_machine(db, session.machine_id) if session.machine_id else None
+    )
+    if (
+        machine is None
+        or machine.pool != "assigned"
+        or machine.session_id != session.id
+    ):
+        logger.warning(
+            "Live session %s is not bound to machine %s; refusing to route",
+            session.id,
+            session.machine_id,
+        )
         raise HTTPException(
             status_code=404,
-            detail={"error": "session_no_machine"},
+            detail={"error": "session_machine_unbound"},
         )
 
     return {
-        "machine_id": session.machine_id,
+        "machine_id": machine.id,
         "status": session.status,
     }

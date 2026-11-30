@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     # Auth
     api_keys: str = ""
     admin_token: str = ""
+    # Shared secret between the control plane and the Go proxy. Guards the
+    # /internal/* API and the proxy's direct machine-ID route. The internal
+    # API refuses every request while this is empty.
+    internal_api_token: str = ""
 
     # Browser proxy (routes through Fly proxy app for local dev)
     browser_proxy_domain: str = ""  # e.g., "vibesite.app"

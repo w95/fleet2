@@ -1,7 +1,7 @@
 """Pool manager — handles session claiming and machine lifecycle."""
 
 import logging
-import uuid
+import secrets
 from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,7 +44,9 @@ class PoolManager:
         5. Return connection URLs
         """
         ttl = ttl or settings.default_session_ttl
-        session_id = uuid.uuid4().hex[:12]
+        # The session ID is the only credential the proxy checks, so it must
+        # be unguessable. Lowercase hex keeps it a valid DNS label.
+        session_id = secrets.token_hex(16)
 
         # Step 1: Try hot machine
         machine = await ops.claim_hot_machine(db)
