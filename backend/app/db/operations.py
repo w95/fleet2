@@ -101,16 +101,23 @@ class TransitionResult:
 
     ``applied`` is False when the guard did not hold: no row, a state outside
     the expected set, or a different generation. Nothing was written then.
+
+    ``applied`` is the only authoritative field. When it is False,
+    ``from_state`` and ``found_generation`` come from a separate read made
+    after the guard failed. Another transaction can commit in between, so
+    they describe the row at that later moment and can even show a state
+    inside the expected set. Use them for messages, never to decide whether
+    the transition happened.
     """
 
     applied: bool
     machine_id: str
     to_state: str
-    # The state the database held when the guard was evaluated (the state
-    # left, when applied). None when there is no such machine.
+    # When applied: the state left. When not: the state a later read found
+    # (see above). None when there is no such machine.
     from_state: str | None
-    # The generation the database held when the guard was evaluated. None
-    # when there is no such machine.
+    # When applied: the generation the guard matched. When not: the
+    # generation a later read found. None when there is no such machine.
     found_generation: int | None
     # The generation this transition produced. None when not applied.
     generation: int | None = None
@@ -254,9 +261,15 @@ async def _guarded_transition(
     expected_generation: int | None,
     reason: str | None,
 ) -> TransitionResult:
-    # The guard is part of the locking read, so a row that fails it is not
-    # locked. Under Postgres, a row another transaction holds is re-checked
-    # against these conditions once that transaction ends.
+    # The guard is part of the locking read, so a row whose committed state
+    # already fails it is skipped without being locked.
+    #
+    # Under Postgres, a row that matches but is held by another transaction
+    # makes this read wait; when the holder ends, the conditions are checked
+    # again against the new row. If they now fail, no row is returned, but
+    # this transaction may keep the row lock it queued for until it ends.
+    # Callers that hold a transaction open after a refused transition can
+    # therefore still block others on that row.
     where = [Machine.id == machine_id, Machine.pool.in_(sorted(expected_from))]
     if expected_generation is not None:
         where.append(Machine.generation == expected_generation)
