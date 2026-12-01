@@ -20,10 +20,12 @@ from app.db.operations import (
     get_machine,
     get_pool_config,
     get_session,
+    is_lock_timeout,
     list_machines,
     list_pool_events,
     list_sessions,
     record_pool_event,
+    set_lock_timeout,
     transition_machine,
     upsert_pool_config,
 )
@@ -302,7 +304,26 @@ async def pause_pool(
     Lock order: the pool_config row (exclusively, so allocations that take
     it shared wait), then every live session, then the machines one by one.
     Every session is ended before any machine is locked.
+
+    Every lock wait is bounded. If one runs out, the whole transaction is
+    rolled back and the answer is 503: nothing is half-applied, and the
+    operator can retry.
     """
+    try:
+        return await _stop_pool(db)
+    except Exception as e:
+        if not is_lock_timeout(e):
+            raise
+        await db.rollback()
+        logger.warning(f"Pool stop gave up waiting for a lock: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Pool stop timed out waiting for a lock; nothing was changed. Retry.",
+        )
+
+
+async def _stop_pool(db: AsyncSession) -> dict:
+    await set_lock_timeout(db)
     await upsert_pool_config(db, paused=True)
 
     ended = await end_live_sessions(db, "released", "pool_stopped")
