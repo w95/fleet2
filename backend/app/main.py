@@ -13,9 +13,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
-from app.db.engine import engine
+from app.db.engine import async_session_factory, engine
 from app.models.api import HealthResponse
 from app.routers import analytics, internal, pool, sessions, ui
+from app.services.browser_image import warn_if_browser_image_unpinned
 from app.services.machine_service import MachineService
 from app.services.pool_manager import PoolManager
 from app.services.proxy_service import ProxyService
@@ -48,6 +49,15 @@ async def lifespan(app: FastAPI):
 
     # The schema comes from the migrations (python -m app.db.migrate), which
     # Fly runs as the release command before this version starts.
+
+    # Advisory: warns when new machines would get an image that is not pinned
+    # by digest. In the background, so a slow database cannot delay startup.
+    _background_tasks.append(
+        asyncio.create_task(
+            warn_if_browser_image_unpinned(async_session_factory),
+            name="browser_image_check",
+        )
+    )
 
     # Initialize HTTP client
     http_client = httpx.AsyncClient()
