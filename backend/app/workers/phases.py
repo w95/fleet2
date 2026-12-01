@@ -15,7 +15,9 @@ What ``fly_phase`` guarantees, and what it cannot:
   yet.
 * The phase, re-check included, ends by ``FLY_PHASE_SECONDS`` after it
   starts and, for the call, by ``DEADLINE_MARGIN_SECONDS`` before the
-  claim's deadline, whichever comes first. A claim is never still acting
+  claim's deadline, whichever comes first. The claim's time left is counted
+  from the start of the re-check, so a slow re-check shortens the call's
+  budget instead of extending it. A claim is never still acting
   when the deadline lets someone else take the row over.
 * It cannot recall a request Fly has already accepted, and Fly has no
   fencing: a call sent just before a takeover still takes effect. The
@@ -89,12 +91,15 @@ async def fly_phase(
     either way the row is left as the claim left it.
     """
     loop = asyncio.get_running_loop()
-    phase_end = loop.time() + FLY_PHASE_SECONDS
+    # Taken before the re-check: the time the re-check itself takes counts
+    # against the claim, never in its favour.
+    started = loop.time()
+    phase_end = started + FLY_PHASE_SECONDS
     async with asyncio.timeout_at(phase_end):
         left = await claim_time_left(session_factory, machine_id, state, generation)
     if left is None:
         return False
-    end = min(phase_end, loop.time() + left - DEADLINE_MARGIN_SECONDS)
+    end = min(phase_end, started + left - DEADLINE_MARGIN_SECONDS)
     if end <= loop.time():
         return False
     async with asyncio.timeout_at(end):

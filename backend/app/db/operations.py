@@ -601,18 +601,23 @@ async def read_claim(
 ) -> tuple[str, int, datetime | None, datetime] | None:
     """The committed state, generation and ``state_changed_at`` of a
     machine, and the database clock, without locking the row. None when
-    there is no such row."""
-    now = await db_utc_now(db)
+    there is no such row.
+
+    The clock is read in the same statement as the row, so time spent
+    waiting to read the row is not hidden from the claim's age."""
     row = (
         await db.execute(
-            select(Machine.pool, Machine.generation, Machine.state_changed_at).where(
-                Machine.id == machine_id
-            )
+            select(
+                Machine.pool,
+                Machine.generation,
+                Machine.state_changed_at,
+                utc_now().label("now"),
+            ).where(Machine.id == machine_id)
         )
     ).one_or_none()
     if row is None:
         return None
-    return row.pool, row.generation, row.state_changed_at, now
+    return row.pool, row.generation, row.state_changed_at, row.now
 
 
 async def stopping_since(
