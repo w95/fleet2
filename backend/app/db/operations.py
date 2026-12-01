@@ -34,7 +34,7 @@ from datetime import datetime
 from math import ceil
 from typing import Any, NamedTuple
 
-from sqlalchemy import DateTime, func, select, text, update
+from sqlalchemy import DateTime, case, func, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -596,26 +596,57 @@ async def read_machine_state(
     return (row.pool, row.generation) if row else None
 
 
+async def read_claim(
+    db: AsyncSession, machine_id: str
+) -> tuple[str, int, datetime | None, datetime] | None:
+    """The committed state, generation and ``state_changed_at`` of a
+    machine, and the database clock, without locking the row. None when
+    there is no such row."""
+    now = await db_utc_now(db)
+    row = (
+        await db.execute(
+            select(Machine.pool, Machine.generation, Machine.state_changed_at).where(
+                Machine.id == machine_id
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    return row.pool, row.generation, row.state_changed_at, now
+
+
 async def stopping_since(
     db: AsyncSession, machine_ids: Collection[str]
 ) -> dict[str, datetime]:
-    """When each machine last entered ``stopping`` from another state, from
-    the transition log. A retry (``stopping → stopping``) does not count, so
-    for a machine that is ``stopping`` now this is when its current stop
-    began. Machines with no such log row are left out."""
+    """When each machine's current stop began, from the transition log.
+
+    That is the latest entry into ``stopping`` from another state; a retry
+    (``stopping → stopping``) does not count. With no such entry (rows
+    written before the log was complete) it is the earliest retry record,
+    the oldest evidence of the stop. Machines with neither are left out.
+    """
     if not machine_ids:
         return {}
     t = MachineStateTransition
+    is_retry = t.from_state == states.STOPPING
     rows = await db.execute(
-        select(t.machine_id, func.max(t.created_at))
+        select(
+            t.machine_id,
+            func.max(case((~is_retry, t.created_at))),
+            func.min(case((is_retry, t.created_at))),
+        )
         .where(
             t.machine_id.in_(list(machine_ids)),
             t.to_state == states.STOPPING,
-            t.from_state != states.STOPPING,
         )
         .group_by(t.machine_id)
     )
-    return {machine_id: at for machine_id, at in rows.all() if at is not None}
+    since = {}
+    for machine_id, entered, first_retry in rows.all():
+        at = entered or first_retry
+        if at is not None:
+            since[machine_id] = at
+    return since
 
 
 async def count_machines_by_pool(db: AsyncSession) -> dict[str, int]:
