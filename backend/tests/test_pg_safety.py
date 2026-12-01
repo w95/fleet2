@@ -80,15 +80,31 @@ def no_engines(monkeypatch):
     monkeypatch.setattr(safety, "create_async_engine", refuse)
 
 
-def test_validated_url_is_canonical_for_every_consumer(no_engines):
-    url = require_test_database(BYPASS_URL)
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        BYPASS_URL,
+        "postgresql+asyncpg://u:p@127.0.0.1:1/fleet_test?database=fleet_test",
+        "postgresql+asyncpg://u:p@127.0.0.1:1/fleet_test?host=elsewhere",
+        "postgresql+asyncpg://u:p@127.0.0.1:1/fleet_test?port=5432",
+        "postgresql+asyncpg://u:p@127.0.0.1:1/fleet_test?ssl=disable",
+        "postgresql://u:p@127.0.0.1:1/fleet_test?sslmode=require",
+    ],
+    ids=["bypass", "database", "host", "port", "ssl", "sslmode"],
+)
+def test_any_query_string_is_refused(no_engines, raw_url):
+    with pytest.raises(UnsafeTestDatabase, match="must not carry a query string"):
+        require_test_database(raw_url)
 
-    assert url.database == "fleet_test"
-    assert dict(url.query) == {}
+
+def test_validated_url_reads_the_same_to_every_consumer(no_engines):
+    url = require_test_database("postgresql://u:p@127.0.0.1:1/fleet_test")
+
+    rendered = url.render_as_string(hide_password=False)
+    assert rendered == "postgresql+asyncpg://u:p@127.0.0.1:1/fleet_test"
     # What the migration runner would connect to.
-    runner_url, _ = normalize_database_url(url.render_as_string(hide_password=False))
-    assert runner_url == "postgresql+asyncpg://u:p@127.0.0.1:1/fleet_test"
-    assert require_migration_target(runner_url) == runner_url
+    assert normalize_database_url(rendered)[0] == rendered
+    assert require_migration_target(rendered) == rendered
 
 
 def test_migration_target_is_judged_as_the_runner_reads_it(no_engines):
@@ -173,6 +189,16 @@ def test_pg_tier_refuses_non_test_database_before_connecting():
 
     assert result.returncode != 0, output
     assert "refusing to run the Postgres test tier against database 'fleet'" in output
+    assert "ConnectionRefusedError" not in output
+    assert not re.search(r"\b\d+ (passed|skipped)\b", output), output
+
+
+def test_pg_tier_refuses_a_query_string_before_connecting():
+    result = _run_pg_tier("postgresql+asyncpg://fleet:fleet@127.0.0.1:1/fleet_test?host=127.0.0.1")
+    output = result.stdout + result.stderr
+
+    assert result.returncode != 0, output
+    assert "must not carry a query string (host)" in output
     assert "ConnectionRefusedError" not in output
     assert not re.search(r"\b\d+ (passed|skipped)\b", output), output
 

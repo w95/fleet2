@@ -8,11 +8,11 @@ database whose name ends in ``_test``. The name is checked twice:
   empty name lets asyncpg fall back to ``PGDATABASE``);
 * after connecting, on what the server reports as ``current_database()``.
 
-``require_test_database`` returns the URL in a canonical form: the effective
-database in the path and no query string. The migration runner strips the
-query before connecting (app/db/url.py), so a URL whose path and
-``?database=`` disagree would otherwise be checked against one database and
-migrated in another. Only the canonical URL may be used from then on, and
+``require_test_database`` refuses any query string: asyncpg reads
+``?database=``, ``?host=`` and the like from it, while the migration runner
+drops it before connecting (app/db/url.py), so the two would reach different
+databases or servers. The tests need none. It returns the URL in a canonical
+form, the database in the path, and only that URL is used from then on;
 ``assert_migration_target`` checks exactly the connection the runner will
 make before the tests hand it a URL.
 """
@@ -58,6 +58,12 @@ def require_test_database(raw_url: str) -> URL:
             f"TEST_DATABASE_URL must be a Postgres URL, got backend {url.get_backend_name()!r}"
         )
     url = url.set(drivername="postgresql+asyncpg")
+    if url.query:
+        raise UnsafeTestDatabase(
+            "TEST_DATABASE_URL must not carry a query string "
+            f"({', '.join(sorted(url.query))}): asyncpg would honour it and the "
+            "migration runner would drop it, so the two could reach different databases"
+        )
 
     database = effective_database(url)
     if not database or not database.endswith(TEST_DB_SUFFIX):
