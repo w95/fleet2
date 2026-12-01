@@ -33,7 +33,12 @@ from sqlalchemy.ext.asyncio import (
 
 from app.db.migrate import migrate
 from app.db.models import Base
-from tests.pg.safety import UnsafeTestDatabase, assert_test_database, require_test_database
+from tests.pg.safety import (
+    UnsafeTestDatabase,
+    assert_migration_target,
+    assert_test_database,
+    require_test_database,
+)
 
 TEST_DATABASE_URL_ENV = "TEST_DATABASE_URL"
 
@@ -48,7 +53,8 @@ _SETUP_LOCK_TIMEOUT = "5s"
 
 @pytest.fixture(scope="session")
 def pg_url() -> URL:
-    """The validated TEST_DATABASE_URL. Skips the tier when it is unset."""
+    """The validated TEST_DATABASE_URL, in canonical form (database in the
+    path, no query). Skips the tier when it is unset. Use only this URL."""
     raw = os.environ.get(TEST_DATABASE_URL_ENV)
     if not raw:
         pytest.skip(f"{TEST_DATABASE_URL_ENV} is not set; skipping the Postgres tier")
@@ -61,6 +67,9 @@ def pg_url() -> URL:
 async def _reset_database(engine: AsyncEngine, url: URL) -> None:
     """Give the test a clean database. Refuses anything not named *_test."""
     if not _schema["ready"]:
+        # The exact string the runner gets, checked on the exact connection
+        # it will make, before anything is dropped.
+        migration_url = await assert_migration_target(url.render_as_string(hide_password=False))
         async with engine.begin() as conn:
             await assert_test_database(conn)
             await conn.execute(text(f"SET LOCAL lock_timeout = '{_SETUP_LOCK_TIMEOUT}'"))
@@ -70,7 +79,7 @@ async def _reset_database(engine: AsyncEngine, url: URL) -> None:
         # One attempt: a lock held here means a connection was left open.
         await asyncio.to_thread(
             migrate,
-            url.render_as_string(hide_password=False),
+            migration_url,
             lock_timeout=_SETUP_LOCK_TIMEOUT,
             attempts=1,
         )

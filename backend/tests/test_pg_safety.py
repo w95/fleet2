@@ -11,9 +11,13 @@ from pathlib import Path
 
 import pytest
 
+from app.db.url import normalize_database_url
+from tests.pg import safety
 from tests.pg.safety import (
     UnsafeTestDatabase,
+    assert_migration_target,
     assert_test_database,
+    require_migration_target,
     require_test_database,
 )
 
@@ -59,6 +63,64 @@ def test_accepts_test_database_url(raw_url, database):
 def test_refuses_unsafe_url(raw_url):
     with pytest.raises(UnsafeTestDatabase):
         require_test_database(raw_url)
+
+
+# asyncpg would use fleet_test, but the migration runner drops the query and
+# would use fleet. Only ever parsed here; nothing listens on port 1 either.
+BYPASS_URL = "postgresql+asyncpg://u:p@127.0.0.1:1/fleet?database=fleet_test"
+
+
+@pytest.fixture
+def no_engines(monkeypatch):
+    """Fail if the guard gets as far as creating an engine."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("an engine was created for an unchecked URL")
+
+    monkeypatch.setattr(safety, "create_async_engine", refuse)
+
+
+def test_validated_url_is_canonical_for_every_consumer(no_engines):
+    url = require_test_database(BYPASS_URL)
+
+    assert url.database == "fleet_test"
+    assert dict(url.query) == {}
+    # What the migration runner would connect to.
+    runner_url, _ = normalize_database_url(url.render_as_string(hide_password=False))
+    assert runner_url == "postgresql+asyncpg://u:p@127.0.0.1:1/fleet_test"
+    assert require_migration_target(runner_url) == runner_url
+
+
+def test_migration_target_is_judged_as_the_runner_reads_it(no_engines):
+    with pytest.raises(UnsafeTestDatabase, match="refusing to migrate database 'fleet'"):
+        require_migration_target(BYPASS_URL)
+
+
+async def test_migration_target_is_refused_before_connecting(no_engines):
+    with pytest.raises(UnsafeTestDatabase, match="refusing to migrate database 'fleet'"):
+        await assert_migration_target(BYPASS_URL)
+
+
+class _UnusableEngine:
+    """Stands in for the tier's engine: any use fails the test."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the engine was used ({name}) before the URL was checked")
+
+
+async def test_schema_setup_refuses_the_bypass_before_touching_the_database(
+    no_engines, monkeypatch
+):
+    # The Postgres tier's schema setup hands its URL to the migration runner;
+    # it must refuse this one before dropping or migrating anything.
+    from sqlalchemy.engine import make_url
+
+    from tests.pg import conftest as pg_conftest
+
+    monkeypatch.setitem(pg_conftest._schema, "ready", False)
+
+    with pytest.raises(UnsafeTestDatabase, match="refusing to migrate database 'fleet'"):
+        await pg_conftest._reset_database(_UnusableEngine(), make_url(BYPASS_URL))
 
 
 class _FakeConnection:
