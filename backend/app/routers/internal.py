@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import verify_internal_token
 from app.db.engine import get_db
-from app.db.operations import get_machine, get_session
+from app.db.operations import db_utc_now, get_machine, get_session, is_expired
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,10 @@ async def resolve_session(
 
     Returns 404 with an error code otherwise. `session_not_found` and
     `session_not_active` are final; `session_machine_unbound` is not.
+
+    Expiry is final at `expires_at` (database clock): a live session past it
+    is refused as `session_not_active` with status `expired`, whether or not
+    the TTL enforcer has released it yet.
     """
     session = await get_session(db, session_id)
 
@@ -52,6 +56,15 @@ async def resolve_session(
             detail={
                 "error": "session_not_active",
                 "status": session.status,
+            },
+        )
+
+    if is_expired(session, await db_utc_now(db)):
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "session_not_active",
+                "status": "expired",
             },
         )
 

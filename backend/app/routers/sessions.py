@@ -12,7 +12,13 @@ from app.models.api import (
     ExtendSessionRequest,
     SessionResponse,
 )
-from app.services.pool_manager import PoolManager
+from app.services.pool_manager import (
+    ALREADY_ENDED,
+    NOT_FOUND,
+    LockBusy,
+    PoolManager,
+    ReleaseResult,
+)
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -45,17 +51,25 @@ async def get_owned_session(
     return session
 
 
+def release_response(result: ReleaseResult) -> dict:
+    """The answer to a release. The session is reported released whether
+    or not its machine's stop was confirmed within the poll bound."""
+    if result.outcome == ALREADY_ENDED:
+        return {"status": "already_ended", "session_status": result.status}
+    return {"status": "released"}
+
+
 @router.post("", response_model=dict)
 async def create_session(
     req: CreateSessionRequest,
     api_key: str = Depends(verify_api_key),
-    db: AsyncSession = Depends(get_db),
 ):
-    """Create a new browser session."""
+    """Create a new browser session. Committed before the response; uses no
+    request transaction, so nothing is held during the Fly calls."""
     pm = get_pool_manager()
     try:
         result = await pm.create_session(
-            db, ttl=req.ttl, api_key=api_key, region=req.region
+            ttl=req.ttl, api_key=api_key, region=req.region
         )
         return result
     except RuntimeError as e:
@@ -73,11 +87,21 @@ async def release_session(
     api_key: str = Depends(verify_api_key),
     db: AsyncSession = Depends(get_db),
 ):
-    """Release/end a session."""
+    """Release a session synchronously: returns once its machine is
+    confirmed stopped, or after the stop poll's bound (the machine then
+    stays ``stopping`` for the dead watcher). Takes roughly 10 to 15
+    seconds, and up to about 40."""
     pm = get_pool_manager()
     await get_owned_session(db, session_id, api_key)
-    await pm.release_session(db, session_id, reason="user_release")
-    return {"status": "released"}
+    # End the read's transaction: no connection is held during the release.
+    await db.rollback()
+    try:
+        result = await pm.release_session(session_id, reason="user_release")
+    except LockBusy as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    if result.outcome == NOT_FOUND:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return release_response(result)
 
 
 @router.patch("/{session_id}/extend")
@@ -87,12 +111,16 @@ async def extend_session(
     api_key: str = Depends(verify_api_key),
     db: AsyncSession = Depends(get_db),
 ):
-    """Extend a session's TTL."""
+    """Extend a session's TTL. A session past ``expires_at`` cannot be
+    extended."""
     pm = get_pool_manager()
     await get_owned_session(db, session_id, api_key)
+    await db.rollback()
     try:
-        result = await pm.extend_session(db, session_id, req.extend_by)
+        result = await pm.extend_session(session_id, req.extend_by)
         return result
+    except LockBusy as e:
+        raise HTTPException(status_code=503, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

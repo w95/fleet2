@@ -1,17 +1,43 @@
-"""Pool manager — handles session claiming and machine lifecycle."""
+"""Pool manager: session creation, release and extension, and the admin
+machine actions.
 
+Every flow that calls Fly runs in three phases: commit the intent in its own
+short transaction, call Fly with no transaction or connection held, and commit
+the outcome guarded on the machine's state and generation (see
+``app.services.machine_flows`` and ``app.workers.phases``). Phases pass IDs
+and generations, never ORM objects, and every flow commits before it returns,
+so a route that awaits it responds only after its writes are durable.
+
+Lock order in every transaction here: the ``pool_config`` row, then the
+session, then the machine. No transaction holds more than one session and
+machine pair. Every lock wait is bounded (``set_lock_timeout``); a wait that
+runs out rolls the whole transaction back and raises ``LockBusy``.
+
+Allocation (anything that adds a session row) takes the ``pool_config`` row
+shared and reads the pause flag under it, so it is serialised with pool stop,
+which takes the row exclusively.
+"""
+
+import asyncio
 import logging
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.config import settings
+from app.db import engine as db_engine
 from app.db import operations as ops
 from app.db import states
+from app.services.machine_flows import (
+    PoolPaused,
+    register_traffic,
+    start_claimed,
+    stop_claimed,
+)
 from app.services.machine_service import MachineService
 from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
+from app.workers.phases import Claim, FlyCallFailed, SessionFactory
 
 logger = logging.getLogger(__name__)
 
@@ -20,34 +46,152 @@ SESSION_ROUTING_NOT_CONFIGURED = (
     "when running on Fly"
 )
 
+# Cold machines a session request tries before it gives up.
+COLD_START_ATTEMPTS = 3
+
+# States each admin machine action accepts; anything else answers 409, decided
+# before any Fly call.
+ADMIN_STOP_FROM = frozenset({states.HOT, states.ASSIGNED})
+ADMIN_START_FROM = frozenset({states.COLD})
+# Destroy accepts every state not already on the destroy path.
+ADMIN_DESTROY_FROM = states.NOT_DESTROYED - states.DESTROY_PATH
+
+
+class LockBusy(RuntimeError):
+    """A row lock wait ran out. The transaction was rolled back, nothing was
+    changed, and the request can be retried."""
+
+    def __init__(self) -> None:
+        super().__init__("Timed out waiting for a database lock; nothing was changed. Retry.")
+
+
+class NoMachines(RuntimeError):
+    """No machine could be allocated."""
+
+
+class MachineNotFound(LookupError):
+    pass
+
+
+class WrongState(Exception):
+    """An admin action found the machine in a state it does not accept."""
+
+    def __init__(self, machine_id: str, found: str | None, accepted) -> None:
+        self.machine_id = machine_id
+        self.found = found
+        self.accepted = frozenset(accepted)
+        super().__init__(
+            f"Machine {machine_id} is {found}; this action needs one of "
+            f"{', '.join(sorted(self.accepted))}"
+        )
+
+
+class StartFailed(Exception):
+    """An admin start's Fly call failed. The machine stays ``starting`` until
+    the dead watcher reconciles it."""
+
+
+# Outcomes of a release's phase 1.
+RELEASED = "released"  # this call ended the session
+ALREADY_ENDED = "already_ended"  # the session was no longer live
+NOT_FOUND = "not_found"
+NOT_EXPIRED = "not_expired"  # a TTL release found the session extended
+
+
+@dataclass(frozen=True)
+class ReleaseStart:
+    """What a release's phase 1 did. ``claim`` is the machine claim to stop
+    (``assigned → stopping``, committed) when the session was bound to its
+    machine; None when it was not, or when nothing was ended. ``status`` is
+    the session's status when it was found not live."""
+
+    outcome: str
+    claim: Claim | None = None
+    status: str | None = None
+
+
+@dataclass(frozen=True)
+class ReleaseResult:
+    outcome: str
+    # COLD, STOPPING or TAKEN_OVER (machine_flows) when a stop ran; None when
+    # no machine was claimed.
+    machine: str | None = None
+    status: str | None = None
+
+
+async def _rollback_on_lock_timeout(coro):
+    """Await ``coro``; a lock wait that ran out becomes ``LockBusy``. The
+    transaction it ran in has already been rolled back by its session's
+    context manager."""
+    try:
+        return await coro
+    except Exception as e:
+        if ops.is_lock_timeout(e):
+            raise LockBusy() from e
+        raise
+
 
 class PoolManager:
-    """Core pool logic: claim machines, create sessions, manage pool size."""
+    """Core pool logic: claim machines, create and end sessions."""
 
     def __init__(
         self,
         machine_svc: MachineService,
         session_svc: SessionService,
         proxy_svc: ProxyService,
+        session_factory: SessionFactory | None = None,
     ):
         self.machine_svc = machine_svc
         self.session_svc = session_svc
         self.proxy_svc = proxy_svc
+        self._session_factory = session_factory
+
+    @property
+    def session_factory(self) -> SessionFactory:
+        """The factory given, or the application's, looked up at each use."""
+        return self._session_factory or db_engine.async_session_factory
+
+    # --- Session creation ---
+
+    def _session_urls(self, session_id: str) -> dict:
+        proxy_url = self.proxy_svc.get_proxy_url(session_id)
+        if settings.use_browser_proxy:
+            ws_base = f"wss://{session_id}.{settings.browser_proxy_domain}"
+        else:
+            ws_base = f"wss://{settings.fly_browser_app}.fly.dev"
+        return {
+            "websocket_url": ws_base,
+            "viewer_url": f"{proxy_url}/viewer",
+            "proxy_url": proxy_url,
+        }
 
     async def create_session(
         self,
-        db: AsyncSession,
         ttl: int | None = None,
         api_key: str | None = None,
         region: str | None = None,
     ) -> dict:
-        """Claim a machine and create a browser session.
+        """Allocate a machine and create a live session on it.
 
-        1. Try to claim a hot machine
-        2. If none, try to start a cold machine
-        3. Create Steel session on the machine
-        4. Uncordon for traffic
-        5. Return connection URLs
+        1. Hot path: one transaction claims a ``hot`` machine (``hot →
+           assigned``, linked to the session) and inserts the session
+           ``live``.
+        2. Otherwise the cold path: up to ``COLD_START_ATTEMPTS`` cold
+           machines, never the same one twice. Each is claimed (``cold →
+           starting``) and committed, started and waited for within the
+           claim's deadline, then one transaction moves it ``starting →
+           assigned`` (guarded on the claim's generation) and inserts the
+           session. Only a failed Fly start or wait, or a claim taken over,
+           moves on to the next machine; that machine stays ``starting``
+           for the dead watcher. A database error aborts the request.
+        3. After the commit: uncordon and session metadata, each re-checked
+           against the assignment, best effort.
+
+        Every transaction that adds the session takes the ``pool_config``
+        row shared and refuses with ``PoolPaused`` if the pool is paused.
+
+        Raises ``RuntimeError`` subclasses for answers the API maps to 503:
+        no proxy domain, ``PoolPaused``, ``NoMachines``, ``LockBusy``.
         """
         # Refuse before claiming anything: without a proxy domain there is no
         # per-session URL to hand out (see Settings.session_routing_configured).
@@ -58,247 +202,461 @@ class PoolManager:
         # The session ID is the only credential the proxy checks, so it must
         # be unguessable. Lowercase hex keeps it a valid DNS label.
         session_id = secrets.token_hex(16)
+        urls = self._session_urls(session_id)
 
-        # Step 1: Try hot machine
-        claim = await ops.claim_hot_machine(db, reason="session_claim")
-        machine = claim.machine if claim else None
-
-        # Step 2: Fall back to cold machines (try up to 3)
-        if not machine:
-            last_error = None
-            for _attempt in range(3):
-                cold_claim = await ops.claim_cold_machine(
-                    db, reason="session_cold_start"
-                )
-                if not cold_claim:
-                    break
-                cold, generation = cold_claim
-                start_time = datetime.utcnow()
-                # Only the Fly calls are retried on another machine. A database
-                # or metric error after the claim aborts the allocation (and
-                # the request's transaction with it) rather than leaving this
-                # machine assigned with no session.
-                try:
-                    await self.machine_svc.start_machine(cold.id)
-                    started = await self.machine_svc.wait_for_state(
-                        cold.id, "started", timeout=30
-                    )
-                except Exception as e:
-                    last_error = f"Failed to start cold machine {cold.id}: {e}"
-                    logger.error(last_error)
-                    await ops.transition_machine(
-                        db,
-                        cold.id,
-                        states.COLD,
-                        {states.STARTING},
-                        expected_generation=generation,
-                        reason=f"start_failed: {e}",
-                    )
-                    continue
-
-                if not started:
-                    await ops.transition_machine(
-                        db,
-                        cold.id,
-                        states.COLD,
-                        {states.STARTING},
-                        expected_generation=generation,
-                        reason="start_timeout",
-                    )
-                    last_error = f"Machine {cold.id} failed to start in time"
-                    logger.warning(last_error)
-                    continue
-
-                assigned = await ops.transition_machine(
-                    db,
-                    cold.id,
-                    states.ASSIGNED,
-                    {states.STARTING},
-                    expected_generation=generation,
-                    reason="session_claim",
-                )
-                if not assigned.applied:
-                    # Someone else moved it on while it started; it is
-                    # not ours to hand out.
-                    last_error = (
-                        f"Machine {cold.id} changed state while starting "
-                        f"(now {assigned.from_state})"
-                    )
-                    logger.warning(last_error)
-                    continue
-
-                # Record boot metric
-                end_time = datetime.utcnow()
-                total_ms = int((end_time - start_time).total_seconds() * 1000)
-                await ops.record_boot_metric(
-                    db,
-                    cold.id,
-                    cold.region,
-                    start_requested_at=start_time,
-                    started_at=end_time,
-                    total_ms=total_ms,
-                )
-                machine = cold
-                break
-
-        if not machine:
-            raise RuntimeError(
-                f"No machines available (hot=0, cold exhausted: {last_error})"
-                if not machine and last_error
-                else "No machines available in pool"
+        allocated = await _rollback_on_lock_timeout(
+            self._assign_hot(session_id, api_key, ttl, urls)
+        )
+        if allocated is None:
+            allocated = await _rollback_on_lock_timeout(
+                self._assign_cold(session_id, api_key, ttl, urls)
             )
+        claim, view = allocated
 
-        # Step 3: Uncordon machine for traffic
-        try:
-            await self.proxy_svc.register_session(machine.id, session_id)
-        except Exception as e:
-            logger.warning(f"Failed to uncordon machine {machine.id}: {e}")
+        await register_traffic(self.session_factory, self.proxy_svc, claim, session_id)
+        return view
 
-        # Step 4: Build connection URLs
-        proxy_url = self.proxy_svc.get_proxy_url(session_id)
-        if settings.use_browser_proxy:
-            ws_base = f"wss://{session_id}.{settings.browser_proxy_domain}"
-        else:
-            ws_base = f"wss://{settings.fly_browser_app}.fly.dev"
-
-        # Step 5: Record session
-        now = datetime.utcnow()
-        session = await ops.create_session_record(
-            db,
-            session_id=session_id,
-            machine_id=machine.id,
-            api_key=api_key,
-            ttl=ttl,
-        )
-        session.status = "live"
-        session.started_at = now
-        session.expires_at = now + timedelta(seconds=ttl)
-        session.websocket_url = ws_base
-        session.viewer_url = f"{proxy_url}/viewer"
-        session.proxy_url = proxy_url
-
-        machine.session_id = session_id
-        await db.flush()
-
-        await ops.record_pool_event(
-            db,
-            event_type="session_created",
-            machine_id=machine.id,
-            session_id=session_id,
-            details=f"ttl={ttl}",
-        )
-
+    @staticmethod
+    def _view(session) -> dict:
+        """The response for a session just inserted, as plain values."""
         return {
-            "id": session_id,
+            "id": session.id,
             "status": "live",
-            "machine_id": machine.id,
+            "machine_id": session.machine_id,
             "websocket_url": session.websocket_url,
             "viewer_url": session.viewer_url,
             "proxy_url": session.proxy_url,
-            "ttl": ttl,
+            "ttl": session.ttl,
             "created_at": session.created_at.isoformat(),
             "expires_at": session.expires_at.isoformat(),
         }
 
-    async def release_session(
-        self, db: AsyncSession, session_id: str, reason: str = "user_release"
-    ) -> None:
-        """Release a session: stop machine, cordon, update records."""
-        session = await ops.get_session(db, session_id)
-        if not session or session.status != "live":
-            return
-
-        machine_id = session.machine_id
-
-        # Delete Steel session
-        if machine_id:
-            machine = await ops.get_machine(db, machine_id)
-            if machine and machine.ip:
-                try:
-                    await self.session_svc.delete_steel_session(
-                        machine.ip,
-                        session.steel_session_id or "",
-                        machine_id=machine.id,
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to delete steel session: {e}")
-
-            # Cordon and stop machine
-            try:
-                await self.proxy_svc.unregister_session(machine_id)
-            except Exception as e:
-                logger.warning(f"Failed to cordon machine {machine_id}: {e}")
-
-            stop_error: Exception | None = None
-            try:
-                await self.machine_svc.stop_machine(machine_id)
-            except Exception as e:
-                logger.error(f"Failed to stop machine {machine_id}: {e}")
-                stop_error = e
-
-            # Lock order: the session row before the machine row.
-            await ops.lock_session(db, session_id)
-            if stop_error is None:
-                await ops.transition_machine(
-                    db,
-                    machine_id,
-                    states.COLD,
-                    {states.ASSIGNED},
-                    reason=f"session_released: {reason}",
-                )
-            else:
-                await ops.transition_machine(
-                    db,
-                    machine_id,
-                    states.DESTROY_QUEUE,
-                    {states.ASSIGNED},
-                    reason=f"stop_failed: {stop_error}",
-                )
-
-            if machine:
-                machine.session_id = None
-
-        await ops.update_session_status(db, session_id, "released", reason)
+    async def _insert_session(self, db, session_id, machine_id, api_key, ttl, urls) -> dict:
+        session = await ops.insert_live_session(
+            db, session_id, machine_id, api_key=api_key, ttl=ttl, **urls
+        )
         await ops.record_pool_event(
             db,
-            event_type="session_released",
+            event_type="session_created",
             machine_id=machine_id,
             session_id=session_id,
-            details=reason,
+            details=f"ttl={ttl}",
         )
+        return self._view(session)
 
-    async def extend_session(
-        self, db: AsyncSession, session_id: str, extend_by: int
-    ) -> dict:
-        """Extend a session's TTL."""
-        session = await ops.get_session(db, session_id)
-        if not session or session.status != "live":
-            raise ValueError("Session not found or not live")
+    async def _assign_hot(self, session_id, api_key, ttl, urls) -> tuple[Claim, dict] | None:
+        """The hot path, in one transaction. None when no hot machine is
+        free."""
+        async with self.session_factory() as db:
+            await ops.set_lock_timeout(db)
+            if await ops.allocation_paused(db):
+                await db.rollback()
+                raise PoolPaused()
+            claimed = await ops.claim_hot_machine(
+                db, reason="session_claim", session_id=session_id
+            )
+            if claimed is None:
+                await db.rollback()
+                return None
+            machine_id = claimed.machine.id
+            view = await self._insert_session(db, session_id, machine_id, api_key, ttl, urls)
+            await db.commit()
+        return Claim(machine_id, states.ASSIGNED, claimed.generation), view
 
-        if not session.expires_at:
-            raise ValueError("Session has no expiration")
+    async def _claim_cold(self, exclude: list[str]) -> tuple[Claim, str] | None:
+        """Phase 1 of a cold start: ``cold → starting``, committed."""
+        async with self.session_factory() as db:
+            await ops.set_lock_timeout(db)
+            if await ops.allocation_paused(db):
+                await db.rollback()
+                raise PoolPaused()
+            claimed = await ops.claim_cold_machine(
+                db, exclude=exclude, reason="session_cold_start"
+            )
+            if claimed is None:
+                await db.rollback()
+                return None
+            claim = Claim(claimed.machine.id, states.STARTING, claimed.generation)
+            region = claimed.machine.region
+            await db.commit()
+        return claim, region
 
-        old_expires = session.expires_at
-        new_expires = old_expires + timedelta(seconds=extend_by)
+    async def _assign_cold(self, session_id, api_key, ttl, urls) -> tuple[Claim, dict]:
+        tried: list[str] = []
+        last_error: str | None = None
+        for _attempt in range(COLD_START_ATTEMPTS):
+            claimed = await self._claim_cold(tried)
+            if claimed is None:
+                break
+            claim, region = claimed
+            tried.append(claim.machine_id)
+            start_requested = datetime.utcnow()
+            loop = asyncio.get_running_loop()
+            began = loop.time()
 
-        # Check max TTL
-        if session.started_at:
-            total_ttl = (new_expires - session.started_at).total_seconds()
-            if total_ttl > settings.max_session_ttl:
-                raise ValueError(
-                    f"Total TTL would exceed max of {settings.max_session_ttl}s"
+            async def write(db, result, machine_id=claim.machine_id, region=region):
+                view = await self._insert_session(
+                    db, session_id, machine_id, api_key, ttl, urls
                 )
+                elapsed_ms = int((loop.time() - began) * 1000)
+                await ops.record_boot_metric(
+                    db,
+                    machine_id,
+                    region,
+                    start_requested_at=start_requested,
+                    started_at=start_requested + timedelta(milliseconds=elapsed_ms),
+                    total_ms=elapsed_ms,
+                )
+                return view
 
-        session.expires_at = new_expires
-        session.ttl = session.ttl + extend_by
+            # Only the Fly phase moves on to another machine. A database
+            # error, in a re-check or in a commit, aborts the request.
+            try:
+                started = await start_claimed(
+                    self.session_factory,
+                    self.machine_svc,
+                    claim,
+                    states.ASSIGNED,
+                    reason="session_claim",
+                    session_id=session_id,
+                    write_with=write,
+                )
+            except FlyCallFailed as e:
+                last_error = f"Failed to start cold machine {claim.machine_id}: {e}"
+                logger.error(f"{last_error}; it stays starting for the dead watcher")
+                continue
+            if started is None:
+                last_error = f"Machine {claim.machine_id} was taken over before its start"
+                logger.warning(last_error)
+                continue
+            if not started.result.applied:
+                last_error = (
+                    f"Machine {claim.machine_id} changed state while starting "
+                    f"(now {started.result.from_state})"
+                )
+                logger.warning(last_error)
+                continue
+            return (
+                Claim(claim.machine_id, states.ASSIGNED, started.result.generation),
+                started.written,
+            )
 
-        await ops.create_session_extension(
-            db, session_id, extend_by, old_expires, new_expires
+        raise NoMachines(
+            f"No machines available (hot=0, cold exhausted: {last_error})"
+            if last_error
+            else "No machines available in pool"
         )
-        await db.flush()
+
+    # --- Release ---
+
+    async def begin_release(
+        self, session_id: str, reason: str, *, expired_only: bool = False
+    ) -> ReleaseStart:
+        """Phase 1 of a release, in one transaction.
+
+        Locks the session row and requires it ``live`` (and, with
+        ``expired_only``, past ``expires_at`` by the database clock read
+        under the lock, so an extend that committed meanwhile wins). Ends it
+        as ``released`` with ``reason`` and records one ``session_released``
+        event. If its machine is ``assigned`` and bound to this exact
+        session, moves it ``assigned → stopping`` with the link cleared, in
+        one guarded write; a stale binding ends the session and leaves the
+        machine alone. A session that is not live is left as it is.
+        """
+        return await _rollback_on_lock_timeout(
+            self._begin_release(session_id, reason, expired_only)
+        )
+
+    async def _begin_release(self, session_id, reason, expired_only) -> ReleaseStart:
+        async with self.session_factory() as db:
+            await ops.set_lock_timeout(db)
+            session = await ops.lock_session(db, session_id)
+            if session is None:
+                await db.rollback()
+                return ReleaseStart(NOT_FOUND)
+            if session.status != "live":
+                status = session.status
+                await db.rollback()
+                return ReleaseStart(ALREADY_ENDED, status=status)
+            if expired_only and not ops.is_expired(session, await ops.db_utc_now(db)):
+                await db.rollback()
+                return ReleaseStart(NOT_EXPIRED)
+            machine_id = session.machine_id
+
+            await ops.end_session(db, session_id, "released", reason)
+            claim = None
+            if machine_id:
+                claim = await self._claim_bound_machine(db, machine_id, session_id, reason)
+            await ops.record_pool_event(
+                db,
+                event_type="session_released",
+                machine_id=machine_id,
+                session_id=session_id,
+                details=reason,
+            )
+            await db.commit()
+        return ReleaseStart(RELEASED, claim=claim)
+
+    @staticmethod
+    async def _claim_bound_machine(db, machine_id, session_id, reason) -> Claim | None:
+        """``assigned → stopping`` with the link cleared, only if the machine
+        is bound to ``session_id``. The guard is the generation read with the
+        binding: the link changes only with a transition, so the move applies
+        only while the binding is the one read."""
+        binding = await ops.read_machine_binding(db, machine_id)
+        if binding is None or not (
+            binding.pool == states.ASSIGNED and binding.session_id == session_id
+        ):
+            logger.info(
+                f"Session {session_id}: machine {machine_id} is no longer bound to "
+                f"it ({binding.pool if binding else 'missing'}); leaving the machine alone"
+            )
+            return None
+        result = await ops.transition_machine(
+            db,
+            machine_id,
+            states.STOPPING,
+            {states.ASSIGNED},
+            expected_generation=binding.generation,
+            reason=f"session_released: {reason}",
+            session_id=None,
+        )
+        if not result.applied:
+            logger.info(
+                f"Session {session_id}: machine {machine_id} moved on "
+                f"(now {result.from_state}); leaving it alone"
+            )
+            return None
+        return Claim(machine_id, states.STOPPING, result.generation)
+
+    async def finish_release(self, claim: Claim, reason: str) -> str:
+        """Phases 2 and 3 of a release: cordon, stop, poll, ``stopping →
+        cold``. Returns a ``machine_flows`` stop outcome."""
+        return await stop_claimed(
+            self.session_factory,
+            self.machine_svc,
+            claim,
+            reason=f"session_released: {reason}",
+        )
+
+    async def release_session(
+        self, session_id: str, reason: str = "user_release"
+    ) -> ReleaseResult:
+        """Release a session synchronously: returns once its machine is
+        confirmed stopped and ``cold``, or once the poll bound is reached
+        (the machine then stays ``stopping`` for the dead watcher). Either
+        way the session ended at phase 1."""
+        start = await self.begin_release(session_id, reason)
+        if start.outcome != RELEASED:
+            return ReleaseResult(start.outcome, status=start.status)
+        machine = None
+        if start.claim is not None:
+            machine = await self.finish_release(start.claim, reason)
+        return ReleaseResult(RELEASED, machine=machine)
+
+    # --- Extension ---
+
+    async def extend_session(self, session_id: str, extend_by: int) -> dict:
+        """Extend a live session's TTL, under the same session row lock as
+        release, so it cannot interleave with the TTL enforcer. A session
+        past ``expires_at`` (database clock) cannot be extended: expiry is
+        final at that instant. Committed before it returns."""
+        return await _rollback_on_lock_timeout(self._extend(session_id, extend_by))
+
+    async def _extend(self, session_id: str, extend_by: int) -> dict:
+        async with self.session_factory() as db:
+            await ops.set_lock_timeout(db)
+            session = await ops.lock_session(db, session_id)
+            if not session or session.status != "live":
+                await db.rollback()
+                raise ValueError("Session not found or not live")
+            if not session.expires_at:
+                await db.rollback()
+                raise ValueError("Session has no expiration")
+            if ops.is_expired(session, await ops.db_utc_now(db)):
+                await db.rollback()
+                raise ValueError("Session has expired")
+
+            old_expires = session.expires_at
+            new_expires = old_expires + timedelta(seconds=extend_by)
+            if session.started_at:
+                total_ttl = (new_expires - session.started_at).total_seconds()
+                if total_ttl > settings.max_session_ttl:
+                    await db.rollback()
+                    raise ValueError(
+                        f"Total TTL would exceed max of {settings.max_session_ttl}s"
+                    )
+
+            session.expires_at = new_expires
+            session.ttl = session.ttl + extend_by
+            new_ttl = session.ttl
+            await ops.create_session_extension(
+                db, session_id, extend_by, old_expires, new_expires
+            )
+            await db.commit()
 
         return {
             "id": session_id,
             "new_expires_at": new_expires.isoformat(),
-            "ttl": session.ttl,
+            "ttl": new_ttl,
         }
+
+    # --- Admin machine actions ---
+
+    async def admin_stop_machine(self, machine_id: str) -> str:
+        """Stop a ``hot`` or ``assigned`` machine; any other state is
+        refused with ``WrongState`` before any Fly call.
+
+        For an assigned machine this is the release flow keyed by the
+        machine: its bound live session is ended (``admin_stop``) in the
+        same transaction as ``assigned → stopping``. A hot machine goes
+        ``hot → stopping``. Then the release's phases 2 and 3. Returns the
+        stop outcome (``cold`` or ``stopping``, or ``taken_over``).
+        """
+        claim = await _rollback_on_lock_timeout(self._claim_stop(machine_id))
+        return await stop_claimed(
+            self.session_factory, self.machine_svc, claim, reason="admin_stop"
+        )
+
+    async def _claim_stop(self, machine_id: str) -> Claim:
+        async with self.session_factory() as db:
+            await ops.set_lock_timeout(db)
+            binding = await ops.read_machine_binding(db, machine_id)
+            if binding is None:
+                await db.rollback()
+                raise MachineNotFound(machine_id)
+            if binding.pool not in ADMIN_STOP_FROM:
+                await db.rollback()
+                raise WrongState(machine_id, binding.pool, ADMIN_STOP_FROM)
+            session_id = await self._lock_bound_session(db, machine_id, binding)
+            result = await ops.transition_machine(
+                db,
+                machine_id,
+                states.STOPPING,
+                {binding.pool},
+                expected_generation=binding.generation,
+                reason="admin_stop",
+                session_id=None,
+            )
+            if not result.applied:
+                await db.rollback()
+                raise WrongState(machine_id, result.from_state, ADMIN_STOP_FROM)
+            if session_id is not None:
+                await self._end_bound_session(db, session_id, machine_id, "admin_stop")
+            await db.commit()
+        return Claim(machine_id, states.STOPPING, result.generation)
+
+    @staticmethod
+    async def _lock_bound_session(db, machine_id, binding) -> str | None:
+        """Lock the session the machine is linked to (lock order: session
+        before machine) and return its ID if it is live and bound to this
+        machine."""
+        if not binding.session_id:
+            return None
+        session = await ops.lock_session(db, binding.session_id)
+        if session is None or not (
+            session.status == "live" and session.machine_id == machine_id
+        ):
+            return None
+        return session.id
+
+    @staticmethod
+    async def _end_bound_session(db, session_id, machine_id, reason) -> None:
+        if await ops.end_session(db, session_id, "released", reason):
+            await ops.record_pool_event(
+                db,
+                event_type="session_released",
+                machine_id=machine_id,
+                session_id=session_id,
+                details=reason,
+            )
+
+    async def admin_start_machine(self, machine_id: str) -> None:
+        """Start a ``cold`` machine and make it ``hot``, with the warm-up
+        helper; any other state is refused with ``WrongState`` before any Fly
+        call, and a paused pool with ``PoolPaused``. A failed start raises
+        ``StartFailed`` and leaves the machine ``starting``."""
+        claim = await _rollback_on_lock_timeout(self._claim_start(machine_id))
+        try:
+            started = await _rollback_on_lock_timeout(
+                start_claimed(
+                    self.session_factory,
+                    self.machine_svc,
+                    claim,
+                    states.HOT,
+                    reason="admin_start",
+                )
+            )
+        except FlyCallFailed as e:
+            raise StartFailed(
+                f"Failed to start machine {machine_id}: {e}; it stays starting "
+                f"until the dead watcher reconciles it"
+            ) from e
+        if started is None:
+            raise WrongState(machine_id, "taken over before its start", ADMIN_START_FROM)
+        if not started.result.applied:
+            raise WrongState(machine_id, started.result.from_state, ADMIN_START_FROM)
+
+    async def _claim_start(self, machine_id: str) -> Claim:
+        async with self.session_factory() as db:
+            await ops.set_lock_timeout(db)
+            if await ops.allocation_paused(db):
+                await db.rollback()
+                raise PoolPaused()
+            binding = await ops.read_machine_binding(db, machine_id)
+            if binding is None:
+                await db.rollback()
+                raise MachineNotFound(machine_id)
+            if binding.pool not in ADMIN_START_FROM:
+                await db.rollback()
+                raise WrongState(machine_id, binding.pool, ADMIN_START_FROM)
+            result = await ops.transition_machine(
+                db,
+                machine_id,
+                states.STARTING,
+                ADMIN_START_FROM,
+                expected_generation=binding.generation,
+                reason="admin_start",
+            )
+            if not result.applied:
+                await db.rollback()
+                raise WrongState(machine_id, result.from_state, ADMIN_START_FROM)
+            await db.commit()
+        return Claim(machine_id, states.STARTING, result.generation)
+
+    async def admin_destroy_machine(self, machine_id: str) -> None:
+        """Queue a machine for the destroy processor, in one transaction and
+        with no Fly call. Its bound live session, if any, is locked first
+        and ended (``admin_destroy``); the machine moves to
+        ``destroy_queue`` with its link cleared, guarded on the generation
+        read. Never through ``cold``. States on the destroy path are refused
+        with ``WrongState``."""
+        await _rollback_on_lock_timeout(self._destroy(machine_id))
+
+    async def _destroy(self, machine_id: str) -> None:
+        async with self.session_factory() as db:
+            await ops.set_lock_timeout(db)
+            binding = await ops.read_machine_binding(db, machine_id)
+            if binding is None:
+                await db.rollback()
+                raise MachineNotFound(machine_id)
+            if binding.pool not in ADMIN_DESTROY_FROM:
+                await db.rollback()
+                raise WrongState(machine_id, binding.pool, ADMIN_DESTROY_FROM)
+            session_id = await self._lock_bound_session(db, machine_id, binding)
+            result = await ops.transition_machine(
+                db,
+                machine_id,
+                states.DESTROY_QUEUE,
+                {binding.pool},
+                expected_generation=binding.generation,
+                reason="admin_destroy",
+                session_id=None,
+            )
+            if not result.applied:
+                await db.rollback()
+                raise WrongState(machine_id, result.from_state, ADMIN_DESTROY_FROM)
+            if session_id is not None:
+                await self._end_bound_session(db, session_id, machine_id, "admin_destroy")
+            await db.commit()
+

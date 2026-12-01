@@ -19,7 +19,6 @@ from app.db.operations import (
     get_boot_metrics,
     get_machine,
     get_pool_config,
-    get_session,
     is_lock_timeout,
     list_machines,
     list_pool_events,
@@ -37,20 +36,33 @@ from app.models.api import (
     PoolStatusResponse,
     SessionResponse,
 )
+from app.routers.sessions import release_response
+from app.services.machine_flows import COLD as STOPPED_COLD
+from app.services.machine_flows import PoolPaused
 from app.services.machine_service import MachineService
-from app.services.pool_manager import PoolManager
+from app.services.pool_manager import (
+    ADMIN_DESTROY_FROM,
+    ADMIN_START_FROM,
+    ADMIN_STOP_FROM,
+    NOT_FOUND,
+    LockBusy,
+    MachineNotFound,
+    PoolManager,
+    StartFailed,
+    WrongState,
+)
 
 router = APIRouter(prefix="/api/ui", tags=["ui"])
 
-# States each admin machine action accepts. Everything a machine can be in
-# except provisioning (not set up yet) and the destroy path, which an admin
-# stop or start would otherwise pull a machine back out of.
-ADMIN_STOP_FROM = frozenset(
-    {states.COLD, states.STARTING, states.HOT, states.ASSIGNED, states.STOPPING}
-)
-ADMIN_START_FROM = ADMIN_STOP_FROM
-# Destroy accepts every state not already on the destroy path.
-ADMIN_DESTROY_FROM = states.NOT_DESTROYED - {states.DESTROY_QUEUE, states.DESTROYING}
+# States each admin machine action accepts (defined with the actions in
+# app.services.pool_manager): stop takes hot and assigned, start takes cold,
+# destroy takes every state not already on the destroy path. Anything else
+# answers 409 before any Fly call.
+ADMIN_ACCEPTS = {
+    "stop": ADMIN_STOP_FROM,
+    "start": ADMIN_START_FROM,
+    "destroy": ADMIN_DESTROY_FROM,
+}
 
 
 def _not_in_state(machine_id: str, found: str | None, accepted) -> HTTPException:
@@ -147,47 +159,57 @@ async def get_machine_detail(
     return machine
 
 
+def _admin_errors(e: Exception) -> HTTPException:
+    """The HTTP answer for an admin machine action's refusal."""
+    if isinstance(e, MachineNotFound):
+        return HTTPException(status_code=404, detail="Machine not found")
+    if isinstance(e, WrongState):
+        return _not_in_state(e.machine_id, e.found, e.accepted)
+    if isinstance(e, StartFailed):
+        return HTTPException(status_code=502, detail=str(e))
+    # LockBusy, PoolPaused
+    return HTTPException(status_code=503, detail=str(e))
+
+
+_ADMIN_REFUSALS = (MachineNotFound, WrongState, StartFailed, LockBusy, PoolPaused)
+
+
+def _require_pool_manager() -> PoolManager:
+    if not _pool_manager:
+        raise HTTPException(status_code=500, detail="Service not available")
+    return _pool_manager
+
+
 @router.post("/machines/{machine_id}/stop")
 async def force_stop_machine(
     machine_id: str,
     admin: str = Depends(verify_admin_token),
-    db: AsyncSession = Depends(get_db),
 ):
-    if not _machine_svc:
-        raise HTTPException(status_code=500, detail="Service not available")
-    machine = await get_machine(db, machine_id)
-    if not machine:
-        raise HTTPException(status_code=404, detail="Machine not found")
-    if machine.pool not in ADMIN_STOP_FROM:
-        raise _not_in_state(machine_id, machine.pool, ADMIN_STOP_FROM)
-    await _machine_svc.stop_machine(machine_id)
-    result = await transition_machine(
-        db, machine_id, states.COLD, ADMIN_STOP_FROM, reason="admin_stop"
-    )
-    if not result.applied:
-        raise _not_in_state(machine_id, result.from_state, ADMIN_STOP_FROM)
-    return {"status": "stopped"}
+    """Stop a hot or assigned machine (409 otherwise, before any Fly call).
+    An assigned machine's session is ended, as by a release. Returns once
+    the machine is confirmed stopped (``stopped``) or the stop poll's bound
+    is reached (``stopping``)."""
+    pm = _require_pool_manager()
+    try:
+        outcome = await pm.admin_stop_machine(machine_id)
+    except _ADMIN_REFUSALS as e:
+        raise _admin_errors(e)
+    return {"status": "stopped" if outcome == STOPPED_COLD else "stopping"}
 
 
 @router.post("/machines/{machine_id}/start")
 async def force_start_machine(
     machine_id: str,
     admin: str = Depends(verify_admin_token),
-    db: AsyncSession = Depends(get_db),
 ):
-    if not _machine_svc:
-        raise HTTPException(status_code=500, detail="Service not available")
-    machine = await get_machine(db, machine_id)
-    if not machine:
-        raise HTTPException(status_code=404, detail="Machine not found")
-    if machine.pool not in ADMIN_START_FROM:
-        raise _not_in_state(machine_id, machine.pool, ADMIN_START_FROM)
-    await _machine_svc.start_machine(machine_id)
-    result = await transition_machine(
-        db, machine_id, states.HOT, ADMIN_START_FROM, reason="admin_start"
-    )
-    if not result.applied:
-        raise _not_in_state(machine_id, result.from_state, ADMIN_START_FROM)
+    """Start a cold machine and make it hot (409 otherwise, before any Fly
+    call; 503 while the pool is paused). A failed start answers 502 and
+    leaves the machine starting for the dead watcher."""
+    pm = _require_pool_manager()
+    try:
+        await pm.admin_start_machine(machine_id)
+    except _ADMIN_REFUSALS as e:
+        raise _admin_errors(e)
     return {"status": "started"}
 
 
@@ -195,20 +217,14 @@ async def force_start_machine(
 async def destroy_machine(
     machine_id: str,
     admin: str = Depends(verify_admin_token),
-    db: AsyncSession = Depends(get_db),
 ):
-    machine = await get_machine(db, machine_id)
-    if not machine:
-        raise HTTPException(status_code=404, detail="Machine not found")
-    result = await transition_machine(
-        db,
-        machine_id,
-        states.DESTROY_QUEUE,
-        ADMIN_DESTROY_FROM,
-        reason="admin_destroy",
-    )
-    if not result.applied:
-        raise _not_in_state(machine_id, result.from_state, ADMIN_DESTROY_FROM)
+    """Queue a machine for the destroy processor; an assigned machine's
+    session is ended in the same transaction. No Fly call."""
+    pm = _require_pool_manager()
+    try:
+        await pm.admin_destroy_machine(machine_id)
+    except _ADMIN_REFUSALS as e:
+        raise _admin_errors(e)
     return {"status": "queued_for_destroy"}
 
 
@@ -228,12 +244,11 @@ async def get_sessions(
 @router.post("/sessions/create", response_model=dict)
 async def admin_create_session(
     admin: str = Depends(verify_admin_token),
-    db: AsyncSession = Depends(get_db),
 ):
     if not _pool_manager:
         raise HTTPException(status_code=500, detail="Service not available")
     try:
-        result = await _pool_manager.create_session(db, api_key="admin")
+        result = await _pool_manager.create_session(api_key="admin")
         return result
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
@@ -249,15 +264,16 @@ async def admin_create_session(
 async def admin_delete_session(
     session_id: str,
     admin: str = Depends(verify_admin_token),
-    db: AsyncSession = Depends(get_db),
 ):
-    if not _pool_manager:
-        raise HTTPException(status_code=500, detail="Service not available")
-    session = await get_session(db, session_id)
-    if not session:
+    """Release a session synchronously, like ``DELETE /sessions/{id}``."""
+    pm = _require_pool_manager()
+    try:
+        result = await pm.release_session(session_id, reason="admin_release")
+    except LockBusy as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    if result.outcome == NOT_FOUND:
         raise HTTPException(status_code=404, detail="Session not found")
-    await _pool_manager.release_session(db, session_id, reason="admin_release")
-    return {"status": "released"}
+    return release_response(result)
 
 
 # --- Metrics ---
