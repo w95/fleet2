@@ -42,3 +42,11 @@ CLOCK_CLOSING = frozenset({COLD, DESTROYED})
 
 # Every state a machine can still leave.
 NOT_DESTROYED = ALL - {DESTROYED}
+
+# A Fly call may be in progress: the row was moved here before the call and
+# moves on when its outcome is committed. If the caller dies or the call
+# fails, the row stays here until the dead watcher reconciles it.
+IN_FLIGHT = frozenset({PROVISIONING, STARTING, STOPPING, DESTROYING})
+
+# Already on the way to destroyed.
+DESTROY_PATH = frozenset({DESTROY_QUEUE, DESTROYING})

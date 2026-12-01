@@ -126,6 +126,18 @@ class TransitionResult:
         return self.applied
 
 
+class _Keep:
+    """Type of ``KEEP``."""
+
+    def __repr__(self) -> str:
+        return "KEEP"
+
+
+# Default of a transition's ``session_id``: leave the machine's session link
+# as it is.
+KEEP = _Keep()
+
+
 class ClaimedMachine(NamedTuple):
     """A machine a picker claimed, with the generation the claim produced.
 
@@ -183,7 +195,11 @@ async def _load_machine(db: AsyncSession, machine_id: str) -> Machine | None:
 
 
 async def _apply_transition(
-    db: AsyncSession, row: Row, to_state: str, reason: str | None
+    db: AsyncSession,
+    row: Row,
+    to_state: str,
+    reason: str | None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     """Write one transition for a row read (and, on Postgres, locked) by
     ``_guard_select``.
@@ -191,6 +207,9 @@ async def _apply_transition(
     The UPDATE matches only if the row still has the state and generation the
     read found, so it never overwrites a change it did not see. Under
     Postgres the read holds the row lock, so the match is certain.
+
+    ``session_id``, unless ``KEEP``, is written in the same UPDATE, so the
+    link changes exactly when the state does.
     """
     # After the lock: the instant the transition happens.
     now = await db_utc_now(db)
@@ -199,6 +218,8 @@ async def _apply_transition(
         "generation": row.generation + 1,
         "state_changed_at": now,
     }
+    if not isinstance(session_id, _Keep):
+        values["session_id"] = session_id
 
     total = row.total_hot_seconds or 0
     if to_state in states.RUNNING:
@@ -260,6 +281,7 @@ async def _guarded_transition(
     expected_from: frozenset[str],
     expected_generation: int | None,
     reason: str | None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     # The guard is part of the locking read, so a row whose committed state
     # already fails it is skipped without being locked.
@@ -275,7 +297,7 @@ async def _guarded_transition(
         where.append(Machine.generation == expected_generation)
     row = (await db.execute(_guard_select(*where).with_for_update())).one_or_none()
     if row is not None:
-        return await _apply_transition(db, row, to_state, reason)
+        return await _apply_transition(db, row, to_state, reason, session_id)
 
     # The guard failed. Report what the database holds, without locking it.
     found = (
@@ -300,6 +322,7 @@ async def transition_machine(
     *,
     expected_generation: int | None = None,
     reason: str | None = None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     """Move a machine to ``to_state`` if it is in one of ``expected_from``
     and, when given, has ``expected_generation``.
@@ -309,13 +332,17 @@ async def transition_machine(
     a guard that does not hold returns ``applied=False`` and never raises.
     Unknown state names raise ValueError (a programming error, not a guard).
 
+    ``session_id``, when given (``None`` clears it), sets the machine's
+    session link in the same guarded write, so it changes only if the
+    transition applies.
+
     Entering ``destroyed`` goes through ``finalize_destroyed``.
     """
     expected = _check_states(to_state, expected_from)
     if to_state == states.DESTROYED:
         raise ValueError("use finalize_destroyed to move a machine to destroyed")
     return await _guarded_transition(
-        db, machine_id, to_state, expected, expected_generation, reason
+        db, machine_id, to_state, expected, expected_generation, reason, session_id
     )
 
 
@@ -326,13 +353,21 @@ async def finalize_destroyed(
     *,
     expected_generation: int | None = None,
     reason: str | None = None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     """Move a machine to ``destroyed``: closes its running time, sets
     ``destroyed_at`` and computes ``cost_cents`` from ``total_hot_seconds``
-    and ``settings.hourly_rate``. Guarded like ``transition_machine``."""
+    and ``settings.hourly_rate``. Guarded like ``transition_machine``,
+    including ``session_id``."""
     expected = _check_states(states.DESTROYED, expected_from)
     return await _guarded_transition(
-        db, machine_id, states.DESTROYED, expected, expected_generation, reason
+        db,
+        machine_id,
+        states.DESTROYED,
+        expected,
+        expected_generation,
+        reason,
+        session_id,
     )
 
 
@@ -541,6 +576,32 @@ async def get_expired_sessions(db: AsyncSession) -> list[Session]:
     return list(result.scalars().all())
 
 
+async def end_live_sessions(db: AsyncSession, status: str, reason: str) -> list[str]:
+    """End every live session (no row limit): lock them all, in ID order,
+    then set ``status``, ``released_at`` (database clock) and
+    ``release_reason``. Returns the IDs ended.
+
+    Locks sessions only. A caller that also locks machines must call this
+    first (lock order: pool configuration, sessions, machines).
+    """
+    ids = list(
+        await db.scalars(
+            select(Session.id)
+            .where(Session.status == "live")
+            .order_by(Session.id)
+            .with_for_update()
+        )
+    )
+    if ids:
+        await db.execute(
+            update(Session)
+            .where(Session.id.in_(ids))
+            .values(status=status, released_at=utc_now(), release_reason=reason)
+            .execution_options(synchronize_session="fetch")
+        )
+    return ids
+
+
 async def update_session_status(
     db: AsyncSession,
     session_id: str,
@@ -676,14 +737,35 @@ async def get_pool_config(db: AsyncSession) -> PoolConfig | None:
     return result.scalar_one_or_none()
 
 
+async def lock_pool_config(db: AsyncSession) -> PoolConfig:
+    """Lock the pool configuration row (FOR UPDATE on Postgres) and return it
+    as the database holds it.
+
+    The row (id 1) is created by migration 0002 and always exists; its
+    absence means the schema was not migrated, and raises.
+
+    Lock order: take this before any session or machine row.
+    """
+    result = await db.execute(
+        select(PoolConfig)
+        .where(PoolConfig.id == 1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    config = result.scalar_one_or_none()
+    if config is None:
+        raise RuntimeError(
+            "pool_config row 1 is missing; run the migrations (python -m app.db.migrate)"
+        )
+    return config
+
+
 async def upsert_pool_config(db: AsyncSession, **kwargs) -> PoolConfig:
-    config = await get_pool_config(db)
-    if config:
-        for k, v in kwargs.items():
-            if hasattr(config, k):
-                setattr(config, k, v)
-    else:
-        config = PoolConfig(id=1, **kwargs)
-        db.add(config)
+    """Update the pool configuration row under its lock. The row always
+    exists (see ``lock_pool_config``); nothing is inserted."""
+    config = await lock_pool_config(db)
+    for k, v in kwargs.items():
+        if hasattr(config, k):
+            setattr(config, k, v)
     await db.flush()
     return config
