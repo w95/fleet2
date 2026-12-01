@@ -56,6 +56,7 @@ from app.workers.phases import (
     Claim,
     FlyCallFailed,
     SessionFactory,
+    claim_holds,
     claimed_call,
     poll_until_stopped,
     start_and_wait,
@@ -183,8 +184,9 @@ async def stop_claimed(
 
     ``deadline`` (event-loop clock; ``release_deadline()`` by default) bounds
     phases 2 and 3 together: phase 2 is cut off ``_PHASE3_RESERVE_SECONDS``
-    before it, and phase 3's lock wait ends by it. When it is reached the row
-    stays ``stopping`` for the dead watcher.
+    before it, and phase 3 (statements and commit, not only its lock wait)
+    is cut off at it. When it is reached the row stays ``stopping`` for the
+    dead watcher, or is ``cold`` if phase 3's commit landed first.
 
     Best effort, deliberately: a failed cordon is logged and the stop is
     still sent. The session has already ended, the proxy no longer resolves
@@ -239,9 +241,29 @@ async def _stop_claimed(
             f"the dead watcher will"
         )
         return STOPPING
+    # Phase 3 runs under what is left of the same limit: a slow statement or
+    # commit is cut off too, not only a lock wait. Cut off mid-way it may or
+    # may not have committed; either way the row is cold or still stopping
+    # (the dead watcher finishes it), and the session's context manager
+    # rolls back and closes the transaction (SQLAlchemy completes the close
+    # even when the task is cancelled). No compensating write.
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await _mark_cold(session_factory, claim, reason, left)
+    except TimeoutError:
+        logger.warning(
+            f"Machine {machine_id} stopped, but marking it cold reached the "
+            f"release's {RELEASE_LIMIT_SECONDS}s limit; it is cold if that "
+            f"commit landed, else stopping until the dead watcher reconciles it"
+        )
+        return STOPPING
+
+
+async def _mark_cold(session_factory, claim, reason, left) -> str:
+    """Phase 3 of a stop: ``stopping → cold``, guarded on the claim."""
+    machine_id = claim.machine_id
     async with session_factory() as db:
-        # Bounded by what is left of the release's limit, and never more
-        # than the usual lock timeout.
+        # Never more than the usual lock timeout, nor than the time left.
         await set_lock_timeout(db, f"{int(min(left - 0.1, 5.0) * 1000)}ms")
         result = await transition_machine(
             db,
@@ -310,26 +332,37 @@ UNCORDON_ATTEMPTS = 3
 UNCORDON_BACKOFF_SECONDS = 0.5
 
 
+# Outcomes of ``register_traffic``.
+READY = "ready"  # uncordoned, and the assignment still held at the end
+NOT_ROUTABLE = "not_routable"  # the uncordon failed every attempt, or could not be re-checked
+# TAKEN_OVER (above): the assignment was lost; whoever took the machine
+# ended the session.
+
+
 async def register_traffic(
     session_factory: SessionFactory,
     proxy_svc: ProxyService,
     claim: Claim,
     session_id: str,
-) -> bool:
+) -> str:
     """Make a machine just assigned to ``session_id`` routable, then record
-    the session in its metadata.
+    the session in its metadata. Returns ``READY``, ``NOT_ROUTABLE`` or
+    ``TAKEN_OVER``; only ``READY`` may be answered with the session.
 
     The uncordon is required: it is tried up to ``UNCORDON_ATTEMPTS`` times,
     each attempt re-checked against the assignment's claim (so it also stays
-    inside the claim's deadline). Returns True once it succeeded. Returns
-    False when it failed every attempt, when the claim no longer holds (the
-    session was ended and the machine moved on: nothing more is sent), or
-    when a re-check could not be made; the caller then gives the allocation
-    up.
+    inside the claim's deadline). A re-check that refuses is classified with
+    ``claim_holds``: a claim taken over (state or generation changed) is
+    ``TAKEN_OVER``; a claim that still holds but has no time left is
+    ``NOT_ROUTABLE``, as are an uncordon that failed every attempt and a
+    re-check that could not be made.
 
     The metadata writes after it are best effort: each is re-checked, a
-    failure is logged and the next is still tried, and a lost claim stops
-    them. Never raises an ``Exception``: the session is already committed.
+    failure or a lapsed time budget is logged and ends them, but a claim
+    found taken over at any point, including a final check after the last
+    write, makes the result ``TAKEN_OVER``: the session has been ended by
+    whoever took the machine, and nothing more is sent to it. Never raises
+    an ``Exception``: the session is already committed.
     """
     (name, uncordon), *metadata = proxy_svc.registration_steps(
         claim.machine_id, session_id
@@ -337,11 +370,7 @@ async def register_traffic(
     for attempt in range(1, UNCORDON_ATTEMPTS + 1):
         try:
             if not await claimed_call(session_factory, claim, uncordon):
-                logger.warning(
-                    f"Machine {claim.machine_id} moved on before {name}; "
-                    f"registration stopped"
-                )
-                return False
+                return await _refused(session_factory, claim, name, NOT_ROUTABLE)
             break
         except FlyCallFailed as e:
             logger.warning(
@@ -349,29 +378,60 @@ async def register_traffic(
                 f"(attempt {attempt} of {UNCORDON_ATTEMPTS}): {e}"
             )
             if attempt == UNCORDON_ATTEMPTS:
-                return False
+                return NOT_ROUTABLE
             await asyncio.sleep(UNCORDON_BACKOFF_SECONDS * attempt)
         except Exception as e:
             logger.warning(
                 f"Could not re-check machine {claim.machine_id} before {name} "
                 f"({e!r}); registration stopped"
             )
-            return False
+            return NOT_ROUTABLE
 
     for name, call in metadata:
         try:
             if not await claimed_call(session_factory, claim, call):
-                logger.info(
-                    f"Machine {claim.machine_id} moved on before {name}; "
-                    f"registration stopped"
-                )
-                break
+                return await _refused(session_factory, claim, name, READY)
         except FlyCallFailed as e:
             logger.warning(f"Failed to {name} machine {claim.machine_id}: {e}")
         except Exception as e:
             logger.warning(
                 f"Could not re-check machine {claim.machine_id} before {name} "
-                f"({e!r}); registration stopped"
+                f"({e!r}); metadata skipped"
             )
-            break
-    return True
+            return READY
+    # Confirm the assignment survived the writes before the session is
+    # handed out.
+    try:
+        if not await claim_holds(session_factory, claim):
+            logger.warning(
+                f"Machine {claim.machine_id} was taken over during registration"
+            )
+            return TAKEN_OVER
+    except Exception as e:
+        logger.warning(
+            f"Could not confirm machine {claim.machine_id} after registration ({e!r})"
+        )
+        return NOT_ROUTABLE
+    return READY
+
+
+async def _refused(session_factory, claim, name, if_still_held: str) -> str:
+    """A re-check before ``name`` refused. ``TAKEN_OVER`` if the claim no
+    longer holds; otherwise its time budget ran out, and the outcome is
+    ``if_still_held``. A failed read counts as not routable."""
+    try:
+        held = await claim_holds(session_factory, claim)
+    except Exception as e:
+        logger.warning(f"Could not read machine {claim.machine_id} ({e!r})")
+        return NOT_ROUTABLE
+    if not held:
+        logger.warning(
+            f"Machine {claim.machine_id} was taken over before {name}; "
+            f"nothing more is sent to it"
+        )
+        return TAKEN_OVER
+    logger.info(
+        f"Machine {claim.machine_id}: no time left in the assignment's window "
+        f"before {name}"
+    )
+    return if_still_held

@@ -309,11 +309,19 @@ async def warm_up(session_factory: SessionFactory, machine_svc: MachineService) 
 
 
 async def _paused(session_factory: SessionFactory) -> bool:
-    """The committed pause flag, read in a short transaction of its own."""
+    """The committed pause flag, read in a short transaction of its own.
+    Raises, so nothing is created, when the ``pool_config`` row is missing:
+    registration would refuse the machine (the shared lock requires the
+    row), leaving it an orphan on Fly."""
     async with session_factory() as db:
         config = await get_pool_config(db)
-        paused = bool(config and config.paused)
+        paused = config.paused if config is not None else None
         await db.rollback()
+    if paused is None:
+        raise RuntimeError(
+            "pool_config row 1 is missing; not creating machines "
+            "(run the migrations: python -m app.db.migrate)"
+        )
     return paused
 
 

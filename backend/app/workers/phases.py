@@ -38,7 +38,7 @@ from typing import NamedTuple, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.operations import read_claim
+from app.db.operations import read_claim, read_machine_state
 from app.services.machine_service import MachineService
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,17 @@ async def claim_time_left(
         return None
     left = DEADLINE_SECONDS - (now - changed_at).total_seconds()
     return left if left > 0 else None
+
+
+async def claim_holds(session_factory: SessionFactory, claim: "Claim") -> bool:
+    """Whether the committed row still has the claim's state and generation,
+    whatever its age. Tells a claim that was taken over (False) from one
+    whose time budget ran out (True), where ``claim_window`` returns None for
+    both. Read in its own short transaction, without locking."""
+    async with session_factory() as db:
+        found = await read_machine_state(db, claim.machine_id)
+        await db.rollback()
+    return found == (claim.state, claim.generation)
 
 
 async def fly_phase(

@@ -704,9 +704,10 @@ async def adopt_if_confirmed(
 async def end_unbound_session(session_factory: SessionFactory, session_id: str) -> bool:
     """End one live session whose machine is not bound to it exactly, as
     ``lost`` with reason ``unbound``, in its own short transaction. The
-    session row is locked and the binding checked again under the lock;
-    the machine is neither locked nor changed, and Fly is not called.
-    Returns whether it ended the session.
+    session row is locked and the binding checked again under the lock; a
+    row another transaction holds is skipped for this pass. The machine is
+    neither locked nor changed, and Fly is not called. Returns whether it
+    ended the session.
 
     No grace period: a session and its binding are committed together (hot
     claim, cold-start phase 3) and ended together, and a binding is never
@@ -715,7 +716,10 @@ async def end_unbound_session(session_factory: SessionFactory, session_id: str) 
     """
     async with session_factory() as db:
         await set_lock_timeout(db)
-        session = await lock_session(db, session_id)
+        # A row another transaction holds is skipped, not waited for: the
+        # sweep runs first in the pass and must not hold up the repairs.
+        # The next pass looks at it again.
+        session = await lock_session(db, session_id, skip_locked=True)
         if session is None or session.status != "live" or await is_exactly_bound(db, session):
             await db.rollback()
             return False
@@ -738,8 +742,8 @@ async def end_unbound_session(session_factory: SessionFactory, session_id: str) 
 
 async def sweep_unbound_sessions(session_factory: SessionFactory) -> list[str]:
     """End every live session whose machine is not bound to it exactly.
-    Returns the IDs ended. A session whose lock wait runs out is skipped
-    for this pass."""
+    Returns the IDs ended. A session whose row another transaction holds is
+    skipped for this pass, without waiting."""
     async with session_factory() as db:
         candidates = await unbound_live_session_ids(db)
         await db.rollback()

@@ -728,16 +728,21 @@ async def get_session(db: AsyncSession, session_id: str) -> Session | None:
     return result.scalar_one_or_none()
 
 
-async def lock_session(db: AsyncSession, session_id: str) -> Session | None:
+async def lock_session(
+    db: AsyncSession, session_id: str, *, skip_locked: bool = False
+) -> Session | None:
     """Lock a session row (FOR UPDATE on Postgres) and return it as the
     database holds it, overwriting any copy the session already has.
+
+    With ``skip_locked`` a row another transaction holds is not waited for:
+    the result is None, as for a missing row.
 
     Lock order: take this before locking the session's machine.
     """
     result = await db.execute(
         select(Session)
         .where(Session.id == session_id)
-        .with_for_update()
+        .with_for_update(skip_locked=skip_locked)
         .execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()

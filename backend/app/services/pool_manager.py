@@ -29,6 +29,8 @@ from app.db import engine as db_engine
 from app.db import operations as ops
 from app.db import states
 from app.services.machine_flows import (
+    READY,
+    TAKEN_OVER,
     PoolPaused,
     register_traffic,
     release_deadline,
@@ -79,8 +81,15 @@ _STARTED_THEN_BUSY = (
 
 class AllocationFailed(Exception):
     """The session was committed, but its machine could not be made routable
-    (the uncordon failed, or the machine was taken over first). The session
-    was ended and its machine released; the API answers 502."""
+    (the uncordon failed, or the machine was taken over first). The API
+    answers 502; the message says whether the session was ended, or, if the
+    clean-up could not end it, when it expires."""
+
+
+# A failed allocation's clean-up (the release of its session) is retried
+# this many times when its lock wait runs out, pausing in between.
+CLEANUP_ATTEMPTS = 3
+CLEANUP_PAUSE_SECONDS = 0.5
 
 
 class NoMachines(RuntimeError):
@@ -236,28 +245,58 @@ class PoolManager:
             allocated = await self._assign_cold(session_id, api_key, ttl, urls)
         claim, view = allocated
 
-        if not await register_traffic(
+        registered = await register_traffic(
             self.session_factory, self.proxy_svc, claim, session_id
-        ):
-            await self._abandon(session_id, claim)
-            raise AllocationFailed(
-                f"Machine {claim.machine_id} could not be made routable; the "
-                f"session was ended and the machine released"
-            )
-        return view
+        )
+        if registered == READY:
+            return view
+        why = (
+            "was taken over before the session could be handed out"
+            if registered == TAKEN_OVER
+            else "could not be made routable"
+        )
+        ended = await self._abandon(session_id, claim, view["expires_at"])
+        raise AllocationFailed(f"Machine {claim.machine_id} {why}; {ended}")
 
-    async def _abandon(self, session_id: str, claim: Claim) -> None:
-        """End a session whose machine could not be made routable, and
-        release the machine through the normal release flow. If the claim
-        was taken over, whoever took it has already ended the session and
-        this does nothing."""
-        try:
-            await self.release_session(session_id, reason="allocation_failed")
-        except Exception as e:
-            logger.error(
-                f"Could not end session {session_id} after its allocation "
-                f"failed ({e!r}); it expires with its TTL"
-            )
+    async def _abandon(self, session_id: str, claim: Claim, expires_at: str) -> str:
+        """End a session whose allocation failed, and release its machine
+        through the normal release flow. If the claim was taken over,
+        whoever took it has already ended the session and the release finds
+        nothing to do.
+
+        A lock wait that runs out is retried ``CLEANUP_ATTEMPTS`` times in
+        all, pausing ``CLEANUP_PAUSE_SECONDS`` in between; any other error is
+        not. Returns what actually happened, for the response: never that
+        the session was ended unless it was."""
+        error: Exception | None = None
+        for attempt in range(1, CLEANUP_ATTEMPTS + 1):
+            try:
+                result = await self.release_session(
+                    session_id, reason="allocation_failed"
+                )
+            except LockBusy as e:
+                if attempt < CLEANUP_ATTEMPTS:
+                    await asyncio.sleep(CLEANUP_PAUSE_SECONDS)
+                    continue
+                error = e
+            except Exception as e:
+                error = e
+            else:
+                if result.outcome == RELEASED:
+                    return "the session was ended and its machine released"
+                if result.outcome == ALREADY_ENDED:
+                    return f"the session had already been ended ({result.status})"
+                return "the session no longer exists"
+            break
+        logger.error(
+            f"Could not end session {session_id} on machine {claim.machine_id} "
+            f"after its allocation failed ({error!r}); it stays live but "
+            f"unreachable until it expires at {expires_at}"
+        )
+        return (
+            f"the session could not be ended; it is unreachable and expires "
+            f"at {expires_at}"
+        )
 
     @staticmethod
     def _view(session) -> dict:
