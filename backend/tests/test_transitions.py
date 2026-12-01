@@ -19,7 +19,7 @@ from app.config import settings
 from app.db import operations as ops
 from app.db import states
 from app.db.engine import get_db
-from app.db.models import Machine, MachineStateTransition
+from app.db.models import Machine, MachineStateTransition, Session
 from app.main import app
 from app.routers.sessions import set_pool_manager
 from app.routers.ui import set_services
@@ -759,3 +759,44 @@ async def test_failure_after_a_cold_start_leaves_no_assigned_orphan(
             assert (row.pool, row.session_id, row.generation) == ("cold", None, 0)
             assert await _log(db, machine_id) == []
         assert await ops.list_sessions(db) == []
+
+
+# ---------------------------------------------------------------------------
+# The watcher ends a session only if it is this machine's and the machine moved
+# ---------------------------------------------------------------------------
+
+
+def _session(session_id: str, machine_id: str, status: str) -> Session:
+    return Session(id=session_id, machine_id=machine_id, status=status, ttl=600)
+
+
+@pytest.mark.parametrize(
+    "status, bound_to, moved, ends_as",
+    [
+        ("live", "m1", True, "lost"),
+        ("live", "m1", False, "live"),
+        ("released", "m1", True, "released"),
+        ("live", "m_other", True, "live"),
+    ],
+    ids=["ours-and-moved", "did-not-move", "no-longer-live", "bound-elsewhere"],
+)
+async def test_watcher_ends_only_its_machines_live_session(
+    db_session, status, bound_to, moved, ends_as
+):
+    from app.workers.dead_watcher import _move_and_end_session
+
+    await _add(db_session, _machine("m1", "assigned", session_id="s1"))
+    db_session.add(_session("s1", bound_to, status))
+    await db_session.flush()
+    machine = await ops.get_machine(db_session, "m1")
+    move = AsyncMock(return_value=moved)
+
+    result = await _move_and_end_session(db_session, machine, move, "gone")
+
+    assert result is moved
+    move.assert_awaited_once()
+    assert (await ops.get_session(db_session, "s1")).status == ends_as
+    events = [e.event_type for e in await ops.list_pool_events(db_session)]
+    assert events == (["session_lost"] if ends_as == "lost" else [])
+    # The link is cleared whenever the machine moved.
+    assert (await _row(db_session, "m1")).session_id == (None if moved else "s1")
