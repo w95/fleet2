@@ -180,6 +180,19 @@ class MachineService:
         resp.raise_for_status()
         return resp.json()
 
+    async def find_machine(self, machine_id: str) -> dict | None:
+        """Get machine details and state, or None when Fly answers 404 (the
+        machine does not exist). Any other error status raises."""
+        resp = await self.client.get(
+            self._url(f"machines/{machine_id}"),
+            headers=self._headers(),
+            timeout=10.0,
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
     async def list_machines(self) -> list[dict]:
         """List all machines in the app."""
         resp = await self.client.get(

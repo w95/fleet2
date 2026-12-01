@@ -34,7 +34,8 @@ from datetime import datetime
 from math import ceil
 from typing import Any, NamedTuple
 
-from sqlalchemy import DateTime, func, select, update
+from sqlalchemy import DateTime, func, select, text, update
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.compiler import compiles
@@ -90,6 +91,42 @@ def _utc_now_sqlite(element, compiler, **kw):
 async def db_utc_now(db: AsyncSession) -> datetime:
     """Read the database clock (see ``utc_now``)."""
     return (await db.execute(select(utc_now()))).scalar_one()
+
+
+# --- Lock waits ---
+
+# How long a short transaction waits for any one row lock before it gives up.
+LOCK_TIMEOUT = "5s"
+
+# Postgres SQLSTATE for lock_not_available (a lock_timeout or NOWAIT).
+_LOCK_NOT_AVAILABLE = "55P03"
+
+
+def _dialect(db: AsyncSession) -> str:
+    return db.get_bind().dialect.name
+
+
+async def set_lock_timeout(db: AsyncSession, timeout: str = LOCK_TIMEOUT) -> None:
+    """Bound every lock wait of the current transaction (``SET LOCAL``).
+
+    Call it first in the transaction. Postgres only; SQLite has no row locks
+    and this does nothing there. A wait that runs out raises an error that
+    ``is_lock_timeout`` recognises, and the transaction must be rolled back.
+    """
+    if _dialect(db) == "postgresql":
+        await db.execute(text(f"SET LOCAL lock_timeout = '{timeout}'"))
+
+
+def is_lock_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` (or what it wraps) is a lock wait that ran out."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
+            return True
+        current = getattr(current, "orig", None) or current.__cause__
+    return False
 
 
 # --- Machine state transitions ---
@@ -500,6 +537,85 @@ async def create_machine_record(
     db.add(machine)
     await db.flush()
     return machine
+
+
+async def insert_machine_if_absent(
+    db: AsyncSession,
+    machine_id: str,
+    fly_app: str,
+    region: str,
+    size: str,
+    image: str,
+    ip: str | None = None,
+    pool: str = "cold",
+) -> bool:
+    """Insert a machine row like ``create_machine_record``, unless a row with
+    this ID exists. Returns whether it inserted.
+
+    A row with the same ID that another transaction has inserted but not yet
+    committed makes this wait (bounded by ``set_lock_timeout``) and then do
+    nothing if that transaction commits. A conflict never aborts the
+    caller's transaction.
+    """
+    if pool not in states.ALL:
+        raise ValueError(f"unknown machine state: {pool!r}")
+    dialect_insert = (
+        postgresql.insert if _dialect(db) == "postgresql" else sqlite.insert
+    )
+    now = await db_utc_now(db)
+    stmt = (
+        dialect_insert(Machine)
+        .values(
+            id=machine_id,
+            fly_app=fly_app,
+            region=region,
+            size=size,
+            image=image,
+            ip=ip,
+            pool=pool,
+            generation=0,
+            state_changed_at=now,
+            hot_since=now if pool in states.RUNNING else None,
+        )
+        .on_conflict_do_nothing(index_elements=[Machine.id])
+        .returning(Machine.id)
+    )
+    return (await db.execute(stmt)).scalar_one_or_none() is not None
+
+
+async def read_machine_state(
+    db: AsyncSession, machine_id: str
+) -> tuple[str, int] | None:
+    """The committed state and generation of a machine, without locking it.
+    None when there is no such row."""
+    row = (
+        await db.execute(
+            select(Machine.pool, Machine.generation).where(Machine.id == machine_id)
+        )
+    ).one_or_none()
+    return (row.pool, row.generation) if row else None
+
+
+async def stopping_since(
+    db: AsyncSession, machine_ids: Collection[str]
+) -> dict[str, datetime]:
+    """When each machine last entered ``stopping`` from another state, from
+    the transition log. A retry (``stopping → stopping``) does not count, so
+    for a machine that is ``stopping`` now this is when its current stop
+    began. Machines with no such log row are left out."""
+    if not machine_ids:
+        return {}
+    t = MachineStateTransition
+    rows = await db.execute(
+        select(t.machine_id, func.max(t.created_at))
+        .where(
+            t.machine_id.in_(list(machine_ids)),
+            t.to_state == states.STOPPING,
+            t.from_state != states.STOPPING,
+        )
+        .group_by(t.machine_id)
+    )
+    return {machine_id: at for machine_id, at in rows.all() if at is not None}
 
 
 async def count_machines_by_pool(db: AsyncSession) -> dict[str, int]:
