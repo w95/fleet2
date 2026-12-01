@@ -135,7 +135,9 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
                                      └──► back to destroy_queue (retry)
 ```
 
-**Hot-time tracking:** Every transition into/out of a running state (`hot` or `assigned`) is tracked. The `hot_since` timestamp records when a machine started running, and `total_hot_seconds` accumulates total running time. This enables accurate cost calculation based on actual compute usage and utilization metrics (session time vs. hot time).
+**State changes:** every change of state goes through one guarded function (`transition_machine` in `backend/app/db/operations.py`, plus the three pickers and `finalize_destroyed` that share its internals). A change applies only if the machine is still in one of the states the caller expects and, when the caller names one, has the expected `generation`; otherwise nothing is written and the caller backs off. Each change sets `state_changed_at` from the database clock, increments `generation` and writes a `machine_state_transitions` row. A new state, `provisioning` (created on Fly, not yet set up), is defined and counted but nothing enters it yet.
+
+**Hot-time tracking:** `hot_since` is set when a machine enters `hot` or `assigned` and is not already running. It is added to `total_hot_seconds` and cleared only when the machine enters `cold` or `destroyed`, so time spent in `stopping`, `destroy_queue` and `destroying`, while the machine may still be running, is counted. Entering `destroyed` also computes `cost_cents` from `total_hot_seconds`. This enables accurate cost calculation based on actual compute usage and utilization metrics (session time vs. hot time).
 
 ### Session Flow
 
@@ -155,8 +157,8 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
 |--------|----------|---------------|
 | **replenisher** | 10s | Maintains pool size. Creates new machines if total < `desired_pool_size`. Starts cold machines if hot count < `warm_pool_min`. Respects Fly rate limits (1 mutation/s). |
 | **ttl_enforcer** | 5s | Finds sessions past their `expires_at` and releases them (stops machine, cordons, updates DB). |
-| **destroy_processor** | 1s | Pops machines from `destroy_queue`, calls Fly DELETE API. Uses a `destroying` intermediate state — only marks `destroyed` after Fly confirms deletion. On API failure, returns the machine to `destroy_queue` for retry. Calculates cost based on actual hot seconds (not total lifetime). |
-| **dead_watcher** | 15s | Polls Fly Machines API to detect and fix state drift. Handles: (1) machines missing from Fly → mark destroyed, (2) cold-in-DB but running-on-Fly → **stop** to prevent billing leaks, (3) hot-in-DB but stopped-on-Fly → demote to cold, (4) assigned machines unexpectedly stopped → mark session lost + clear session link, (5) health check failures → queue for destruction, (6) orphan machines on Fly with no DB record → destroy after 60s grace, (7) machines stuck in `starting`/`stopping`/`destroying` → reconcile against actual Fly state with retries. |
+| **destroy_processor** | 1s | Pops the machine that has waited longest in `destroy_queue`, calls Fly DELETE API. Uses a `destroying` intermediate state — only marks `destroyed` after Fly confirms deletion. On API failure, returns the machine to the back of `destroy_queue` for retry. Calculates cost based on actual hot seconds (not total lifetime). |
+| **dead_watcher** | 15s | Polls Fly Machines API to detect and fix state drift. Handles: (1) machines missing from Fly → mark destroyed (with cost), (2) cold-in-DB but running-on-Fly → **stop** to prevent billing leaks, (3) hot-in-DB but stopped-on-Fly → demote to cold, (4) assigned machines unexpectedly stopped → mark session lost + clear session link, (5) health check failures → queue for destruction, (6) orphan machines on Fly with no DB record → destroy after 60s grace, (7) machines stuck in `starting`/`stopping`/`destroying` → reconcile against actual Fly state with retries. |
 
 ### Pool Strategy
 
@@ -372,6 +374,7 @@ Response 200:
   "stopping": 0,
   "destroy_queue": 0,
   "destroying": 0,
+  "provisioning": 0,
   "paused": false
 }
 ```
@@ -421,7 +424,7 @@ The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machin
 | Column | Type | Description |
 |--------|------|-------------|
 | id | String(50) PK | Fly Machine ID |
-| pool | String(20) | State: `cold`, `starting`, `hot`, `assigned`, `stopping`, `destroy_queue`, `destroying`, `destroyed` |
+| pool | String(20) | State: `provisioning`, `cold`, `starting`, `hot`, `assigned`, `stopping`, `destroy_queue`, `destroying`, `destroyed` |
 | fly_app | String(100) | Fly app name |
 | region | String(10) | Fly region (e.g., `iad`) |
 | size | String(50) | Machine preset (e.g., `shared-cpu-2x`) |
@@ -433,8 +436,8 @@ The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machin
 | cost_cents | Integer | Calculated cost at destruction (based on hot seconds) |
 | hot_since | DateTime | When machine last entered a running state (hot/assigned) |
 | total_hot_seconds | Integer | Accumulated total running time in seconds |
-| state_changed_at | DateTime | When `pool` last changed (null for older rows). Not used yet |
-| generation | Integer | Incremented on every state transition; server default 0. Not used yet |
+| state_changed_at | DateTime | When `pool` last changed, from the database clock (null for older rows). Orders the destroy queue |
+| generation | Integer | Incremented on every state transition; server default 0. Guards a later write against a machine that moved on |
 
 ### `sessions`
 | Column | Type | Description |
