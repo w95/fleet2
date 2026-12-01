@@ -271,9 +271,9 @@ fleet2/
 │   │   ├── test_pool_manager.py   # Pool manager logic tests
 │   │   ├── test_api.py            # API endpoint tests
 │   │   ├── test_machine_service.py # Machine service tests
-│   │   ├── test_dead_watcher.py   # Dead watcher reconciliation stress tests (20 tests)
-│   │   ├── test_destroy_processor.py # Destroy processor retry stress tests (9 tests)
-│   │   ├── test_pool_stop.py      # Pool stop reliability stress tests (7 tests)
+│   │   ├── test_dead_watcher.py   # Dead watcher reconcile table, deadline, claims, orphans (225 tests)
+│   │   ├── test_destroy_processor.py # Destroy processor phases, ordering and cost (11 tests)
+│   │   ├── test_pool_stop.py      # Pool stop and resume (16 tests)
 │   │   ├── test_hot_time.py       # Hot-time tracking accuracy stress tests (10 tests)
 │   │   ├── test_replenisher.py    # Replenisher pause guard stress tests (6 tests)
 │   │   └── test_integration.py   # Real Fly.io machine deployment integration tests (4 tests)
@@ -770,9 +770,9 @@ The control-plane image builds the dashboard itself, so `docker build -f backend
 #### Stress Tests (52 tests)
 Each stress test simulates a specific real-world scenario with an in-memory SQLite database and mocked Fly API services, then verifies every case individually:
 
-- [x] **Dead watcher reconciliation** (`test_dead_watcher.py` — 20 tests) — Tests every DB vs Fly state mismatch: machine missing from Fly, cold-but-running billing leak, hot-but-stopped demotion, assigned machine failures (session lost + link cleared), stuck `starting`/`stopping`/`destroying` states, health check failures, orphan detection with grace period, and multi-machine reconciliation in a single pass.
-- [x] **Destroy processor retry** (`test_destroy_processor.py` — 9 tests) — Tests the `destroying` intermediate state, Fly API failure → return to `destroy_queue` for retry, cost calculation from `total_hot_seconds`, zero-cost machines, `hot_since` accumulation on destroy, and one-at-a-time processing.
-- [x] **Pool stop reliability** (`test_pool_stop.py` — 7 tests) — Tests the full pool/stop HTTP endpoint: sets paused flag, releases live sessions (`pool_stopped` reason), queues all machines for destruction, destroys Fly orphans, clears session links on assigned machines, reports API failures, and pool resume (unpause).
+- [x] **Dead watcher reconciliation** (`test_dead_watcher.py` — 225 tests) — Every row of the reconcile table, as a pure decision and as a full pass; the 90-second deadline for in-flight rows (just inside, at, and a null timestamp); stable states handled at once; the stop sent only after its claim is committed, and never on a stale snapshot; a failed stop leaving the row `stopping`; only the exact bound live session ending as `lost`; one failing repair not affecting the others; orphan rules (grace, name, unreadable `created_at`, a row inserted after the snapshot, `destroyed` tombstones). Runs on a SQLite file so a second session sees only committed data.
+- [x] **Destroy processor** (`test_destroy_processor.py` — 11 tests) — The pop committed before the delete, a failed delete leaving the machine `destroying`, oldest-first order with unstamped rows first, the phase-3 guard refusing a machine that moved on, and cost from `total_hot_seconds`.
+- [x] **Pool stop** (`test_pool_stop.py` — 16 tests) — Pause flag, every live session ended (more than 100), every machine not on the destroy path queued with its link cleared, `destroy_queue` rows keeping their place, running time left open, no Fly calls, the response counts, and resume.
 - [x] **Hot-time tracking** (`test_hot_time.py` — 10 tests) — Tests every state transition's effect on `hot_since` and `total_hot_seconds`: cold→hot (starts timer), hot→cold (accumulates), hot→assigned (no change — both running), assigned→cold (accumulates), hot→destroyed (final accumulation), cold→cold (no change), full lifecycle accumulation across multiple transitions, and legacy data with null `hot_since`.
 - [x] **Replenisher pause guard** (`test_replenisher.py` — 6 tests) — Tests that the replenisher respects the pause flag: paused pool → no creation/starts, pause set mid-creation → stops creating immediately, pause set mid-warmup → stops starting immediately, normal creation when below desired size, normal warm-up of cold machines, and fallback to settings defaults when no pool config exists.
 
@@ -805,6 +805,7 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 - **Fixtures** (`tests/pg/conftest.py`) — `pg_engine` (clean database per test; the schema is built once per run by the migration runner from an empty database), `pg_sessions` (session factory, one connection per session), `pg_seed` (inserts rows and commits them).
 - **Migration runner** (`tests/pg/test_migrate.py`) — every case in the table under [Migrations](#migrations), each on a scratch database of its own (`fleet_migrate_test`, created and dropped on the same server; `tests/pg/scratch.py`). Adoption starts from `tests/pg/sql/create_all_f367f33.sql`, the schema the old `create_all` startup produced.
 - **Helpers** (`tests/pg/helpers.py`) — `make_machine` row builder; `Gate` and `gated` to hold a call at a chosen point while the test arranges an interleaving; `run_together` to start N callers at the same moment.
+- **Reconciliation** (`tests/pg/test_reconciliation.py`) — a machine claimed after the watcher's snapshot is not stopped; a machine whose delete always fails does not block the queue; a delete answering 404 finalises with a cost; no connection is checked out during any Fly call of the watcher or the destroy processor; pool stop and start commit before responding and pool stop takes the `pool_config` lock before any other. Lock order against pool stop is in `tests/pg/test_lock_order.py`.
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI
