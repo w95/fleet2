@@ -15,6 +15,7 @@ from app.db.engine import get_db
 from app.db.models import BootTimeMetric, Machine, PoolEvent, Session
 from app.db.operations import (
     count_machines_by_pool,
+    finalize_destroyed,
     get_boot_metrics,
     get_machine,
     get_pool_config,
@@ -344,8 +345,10 @@ async def pause_pool(
             if machine.id in fly_ids_destroyed or machine.id not in {
                 fm["id"] for fm in fly_machines
             }:
-                machine.pool = "destroyed"
-                machine.destroyed_at = datetime.utcnow()
+                # Closes the running time and records the cost.
+                await finalize_destroyed(
+                    db, machine.id, {states.DESTROY_QUEUE}, reason="pool_stopped"
+                )
 
     return {
         "status": "paused",

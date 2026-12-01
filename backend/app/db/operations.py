@@ -5,9 +5,8 @@ Machine state changes
 ``machines.pool`` is written only by ``transition_machine``,
 ``finalize_destroyed`` and the three pickers (``claim_hot_machine``,
 ``claim_cold_machine``, ``pop_destroy_queue``), plus the initial value set by
-``create_machine_record``. (``pause_pool`` in routers/ui.py still writes it
-directly until it is rewritten.) All of them go through ``_apply_transition``,
-which:
+``create_machine_record``. All of them except the insert go through
+``_apply_transition``, which:
 
 * applies the change only if the row still has the state and generation that
   a locked read of the database found, so the guard is never evaluated against
