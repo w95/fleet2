@@ -566,7 +566,7 @@ cd proxy && fly deploy --app fleet-proxy && cd ..
 ```
 
 ### Migrations
-The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run.
+The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server.
 
 What the runner does with the database at `DATABASE_URL`:
 
@@ -579,9 +579,16 @@ What the runner does with the database at `DATABASE_URL`:
 | Application tables but no revision, differing from the baseline | Prints the differences and exits 3. Nothing is changed |
 | A revision this release does not know | Exits 4. Nothing is changed |
 
-The baseline comparison covers tables, columns, types, nullability, server defaults (each integer `id` with a SERIAL sequence must still be backed by a sequence owned by the column, or be an identity column; no other column may have a default), primary keys, indexes (columns, uniqueness, access method, ordering, operator class, collation, partial predicate, validity), foreign keys (columns, target, `ON DELETE`/`ON UPDATE` actions, match type, deferrability, validity), and anything else attached to a baseline table: unique, check or exclusion constraints, triggers, rules, row-level security and policies.
+Application tables are found the way the app's queries find them, through the connection's `search_path`; a table with the same name in a schema the search path does not reach is not the application's. Tables a migration creates (`alembic_version`, `worker_leases`) go where Postgres puts any new unqualified table: the first schema of the search path that exists.
 
-Before it changes anything, the migration transaction takes a Postgres advisory lock, so only one runner migrates at a time, and reads the state again on its own connection. If it differs from what the first inspection saw (another runner got there first, or someone altered the schema in between), the runner exits 6 and nothing is changed. The lock timeout (5 seconds) is set inside that transaction, so it also holds behind a transaction-mode connection pooler. When a lock is not granted in time (for example behind a long worker transaction), or Postgres cancels the migration to break a deadlock, the attempt is rolled back and retried, up to 5 attempts, then the runner exits 5. `python -m app.db.migrate --help` lists the options.
+The baseline comparison covers tables, columns, types, nullability, server defaults (each integer `id` with a SERIAL sequence must still be backed by a sequence owned by the column, or be an identity column; no other column may have a default), primary keys, indexes (columns, uniqueness, access method, ordering, operator class, collation, partial predicate, validity), foreign keys (columns, the target table itself rather than a same-named one elsewhere, `ON DELETE`/`ON UPDATE` actions, match type, deferrability, validity), and anything else attached to a baseline table: unique, check or exclusion constraints, triggers, rules, row-level security and policies, inheritance children or parents, and partitioning.
+
+Before it changes anything, the migration transaction takes a Postgres advisory lock, so only one runner migrates at a time, and reads the state again on its own connection. If it differs from what the first inspection saw (another runner got there first, or someone altered the schema in between), the runner exits 6 and nothing is changed. It then takes the locks the final version update will need on `alembic_version`, so any wait for them happens before `machines` is touched. After the migrations, and before the transaction commits, it checks the result: the recorded revision must be the newest one, and every table and column the models define must exist with the expected type and nullability. If not, the whole transaction is rolled back and the runner exits 7. Anything extra, such as an index an operator added, does not fail this check. The lock timeout (5 seconds) is set inside that transaction, so it also holds behind a transaction-mode connection pooler. When a lock is not granted in time (for example behind a long worker transaction), or Postgres cancels the migration to break a deadlock, the attempt is rolled back and retried, up to 5 attempts, then the runner exits 5. `--lock-timeout` must be at least 1ms (`0` would disable the bound). `python -m app.db.migrate --help` lists the options.
+
+Limits, by design:
+- **The schema check is structural.** It does not validate sequence bounds, object ownership, privileges or storage parameters.
+- **The shape of a pre-existing `alembic_version` table is not validated.** The check after the migrations (exit 7) is the defence against one that misbehaves.
+- **There is no table-lock protocol against other sessions running DDL during a migration.** Only runners are serialised, by the advisory lock. Do not alter the production schema by hand while a deploy is running.
 
 During a release that runs migration 0002:
 - **Do not pause or resume the pool while the release command runs.** The previous release's pause and resume read the `pool_config` row and insert it if it is missing. If the migration inserts the row in between, that one pause or resume request fails with a unique-key error and has to be repeated.
@@ -597,7 +604,9 @@ cd backend
 DATABASE_URL=<a URL that reaches the database> python -m app.db.migrate --check
 ```
 
-Use the code of the release you are about to deploy (a checkout of it, or its image), so the runner knows the same revisions. `DATABASE_URL` must be in the form the app uses (`postgresql+asyncpg://...`) and reach the database from wherever you run it. Check mode changes nothing: it reads the database once in a read-only transaction (the server refuses any write in it), calls no Alembic command, stamps nothing and takes no migration lock.
+Use the code of the release you are about to deploy (a checkout of it, or its image), so the runner knows the same revisions. `DATABASE_URL` must be in the form the app uses (`postgresql+asyncpg://...`) and reach the database from wherever you run it. Check mode changes nothing: it reads the database in a read-only transaction (the server refuses any write in it), calls no Alembic command, stamps nothing and takes no migration lock. A read blocked by a lock is retried like a real run.
+
+The result is an initial classification, not a dry run. It does not prove that the release machine can reach the database or has the rights to alter tables, and a real run can still meet lock contention (it retries, then exits 5) or a change made after the check.
 
 How to read the result:
 
@@ -607,8 +616,8 @@ How to read the result:
 | 0 | `check: upgraded` / `check: current` / `check: created` | Already versioned (an older revision, or the newest one), or no application tables at all. The deploy will go ahead |
 | 3 | `check: a real run would stop here (exit 3)` | Schema drift. The lines starting with `-` list each difference from the baseline; the deploy would stop with nothing changed |
 | 4 | `check: a real run would stop here (exit 4)` | `alembic_version` names a revision this release does not know. Is the database ahead of this code? |
-| 5 | `check: a real run would stop here (exit 5)` | The read waited longer than the lock timeout, behind a transaction holding a table exclusively (a migration running at that moment?). Run the check again |
-| 1 | a traceback | The check could not run, for example the database is unreachable |
+| 5 | `check: a real run would stop here (exit 5)` | Every attempt to read waited longer than the lock timeout, behind a transaction holding a table exclusively (a migration running at that moment?). Run the check again later |
+| 1 | an error | The check could not run: for example the database is unreachable, or older than Postgres 12 |
 
 The most likely drift on a database whose hot-time columns were added by hand is a leftover default, because a `NOT NULL` column cannot be added to a table with rows without one:
 
@@ -616,13 +625,16 @@ The most likely drift on a database whose hot-time columns were added by hand is
   - column machines.total_hot_seconds is INTEGER NOT NULL DEFAULT 0, expected INTEGER NOT NULL
 ```
 
-Clear it, then run the check again until it reports `adopted`:
+Clear it, then run the check again until it reports `adopted`. Removing a default takes an exclusive lock on `machines`, and a bare `ALTER TABLE` would queue behind the long transactions the running workers hold, blocking every machine query behind it. Bound the wait:
 
 ```sql
+BEGIN;
+SET LOCAL lock_timeout = '5s';
 ALTER TABLE machines ALTER COLUMN total_hot_seconds DROP DEFAULT;
+COMMIT;
 ```
 
-This is safe while the current release runs: it always writes `total_hot_seconds` itself. Reconcile any other reported difference against the baseline the same way, and take the backup the rollout plan asks for first.
+If it fails with `canceling statement due to lock timeout`, nothing was changed: run it again, at a quieter moment if it keeps failing. Dropping the default is safe while the current release runs: it always writes `total_hot_seconds` itself. Reconcile any other reported difference against the baseline the same way, and take the backup the rollout plan asks for first.
 
 Downgrading below the baseline (`alembic downgrade base`) is refused: it would drop every table and its data.
 
