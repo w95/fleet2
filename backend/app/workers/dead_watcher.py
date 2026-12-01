@@ -9,13 +9,21 @@ One pass:
 2. List the machines on Fly, with no transaction open.
 3. Adopt orphans: a ``browser-*`` machine on Fly with no row in the
    snapshot, created at least ``ORPHAN_GRACE_SECONDS`` ago, gets a row in
-   ``destroy_queue`` (or its ``destroyed`` tombstone row is requeued). The
-   destroy processor deletes it. This step makes no Fly call.
+   ``destroy_queue`` (or its ``destroyed`` tombstone row is requeued), if a
+   fresh read by ID confirms it is a live machine that is still an orphan.
+   The destroy processor deletes it. This step reads from Fly but never
+   asks Fly to change anything.
 4. For each snapshot row, ``decide`` from the list whether it may need a
    repair. The list only nominates: the machine is then read from Fly by ID,
    with no transaction open, and ``decide`` runs again on that answer. Only
    a repair the fresh answer still calls for is applied, in its own short
    transaction.
+
+Every read by ID is bounded by ``phases.CONFIRM_READ_SECONDS``, and steps 3
+and 4 run at most ``phases.CONFIRM_CONCURRENCY`` machines at a time, so one
+slow machine does not hold up the others. Only a 404 means a machine is
+gone; a read that fails, runs out of time or returns anything but this
+machine with a state skips it for the pass.
 
 Rules every repair follows:
 
@@ -30,7 +38,8 @@ Rules every repair follows:
   generation in the snapshot, so a machine that moved on since is skipped.
   A repair that calls Fly first commits a claim (the move to ``stopping``),
   then re-checks the claim immediately before the call and calls Fly only
-  if it still holds, all within ``phases.FLY_PHASE_SECONDS``. A request Fly
+  if it still holds and is younger than the deadline, within
+  ``phases.FLY_PHASE_SECONDS`` and before the claim's deadline. A request Fly
   has already accepted cannot be recalled (see ``app.workers.phases``).
 * **One transaction per repair.** It locks the machine's session (if the
   snapshot links one) before the machine, ends that session as ``lost``
@@ -46,7 +55,6 @@ Rules every repair follows:
 
 import asyncio
 import logging
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -71,19 +79,20 @@ from app.db.operations import (
     update_session_status,
 )
 from app.services.machine_service import MachineService
-from app.workers.phases import FLY_PHASE_SECONDS, SessionFactory, fly_phase
+from app.workers.phases import (
+    DEADLINE_SECONDS,
+    SessionFactory,
+    confirm,
+    fly_phase,
+    run_bounded,
+)
 
 logger = logging.getLogger(__name__)
 
 INTERVAL_SECONDS = 15
 
-# How long a row may stay in an in-flight state before the watcher takes it
-# over: a 30s start request and a 35s wait, plus margin.
-DEADLINE_SECONDS = 90
-
-# A Fly phase must end well before the deadline lets someone else take the
-# row over.
-assert FLY_PHASE_SECONDS * 2 <= DEADLINE_SECONDS
+# DEADLINE_SECONDS (imported from phases): how long a row may stay in an
+# in-flight state before the watcher takes it over.
 
 # How long a machine may stay stopping in total, across resent stops, before
 # it is queued for destroy instead.
@@ -108,8 +117,8 @@ class MachineSnapshot:
     generation: int
     state_changed_at: datetime | None
     session_id: str | None
-    # For a stopping row: when it last entered stopping from another state
-    # (resent stops do not count). None when the log has no such row.
+    # For a stopping row: when its current stop began, by the transition log
+    # (``operations.stopping_since``). None when the log has nothing.
     stopping_since: datetime | None = None
 
 
@@ -152,7 +161,12 @@ def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
 
 
 def _health_critical(fly: dict) -> bool:
-    return any(c.get("status") == "critical" for c in fly.get("checks") or [])
+    """Whether Fly reports a critical health check. Checks in a shape Fly
+    does not document say nothing, so they never count as critical."""
+    checks = fly.get("checks")
+    if not isinstance(checks, list):
+        return False
+    return any(isinstance(c, dict) and c.get("status") == "critical" for c in checks)
 
 
 def decide(
@@ -448,11 +462,15 @@ async def reconcile(
     now: datetime,
 ) -> bool:
     """Repair one row if the list nominates it and a fresh read by ID
-    confirms it. Returns whether a repair was applied."""
+    confirms it. Returns whether a repair was applied.
+
+    Only a 404 means gone. A read that fails, runs out of time or returns
+    something that is not this machine skips the row for this pass.
+    """
     if decide(snapshot, listed, now) is None:
         return False
     try:
-        fresh = await machine_svc.find_machine(snapshot.id)
+        fresh = await confirm(machine_svc, snapshot.id)
     except Exception as e:
         logger.warning(
             f"Could not read machine {snapshot.id} from Fly ({e!r}); "
@@ -556,50 +574,69 @@ async def adopt_orphan(session_factory: SessionFactory, fly: dict) -> str | None
     return None
 
 
-async def adopt_orphans(
+def orphan_candidate(fly: object, known_ids: set[str], now: datetime) -> bool:
+    """Whether a Fly entry is an orphan worth adopting: a ``browser-*``
+    machine with no row in the snapshot, not already going away, created at
+    least ``ORPHAN_GRACE_SECONDS`` before ``now`` by a readable,
+    timezone-aware ``created_at``."""
+    if not isinstance(fly, dict):
+        return False
+    machine_id = fly.get("id")
+    name = fly.get("name")
+    if not isinstance(machine_id, str) or not machine_id or machine_id in known_ids:
+        return False
+    if not isinstance(name, str) or not name.startswith(ORPHAN_NAME_PREFIX):
+        return False
+    if fly.get("state") in _FLY_GOING:
+        return False
+    created = _created_at(fly)
+    if created is None:
+        logger.warning(
+            f"Fly machine {machine_id} ({name}) has no readable created_at; "
+            f"not treating it as an orphan"
+        )
+        return False
+    return (now - created).total_seconds() >= ORPHAN_GRACE_SECONDS
+
+
+async def adopt_if_confirmed(
     session_factory: SessionFactory,
-    fly_machines: Iterable[dict],
+    machine_svc: MachineService,
+    listed: dict,
     known_ids: set[str],
-) -> list[str]:
-    """Queue ``browser-*`` Fly machines with no row for the destroy
-    processor. Makes no Fly call. Returns the IDs adopted or revived."""
-    adopted = []
-    now = datetime.now(timezone.utc)
-    for fly in fly_machines:
-        machine_id = fly.get("id")
-        name = fly.get("name") or ""
-        if not machine_id or machine_id in known_ids:
-            continue
-        if not name.startswith(ORPHAN_NAME_PREFIX):
-            continue
-        if fly.get("state") in _FLY_GOING:
-            continue
-        created = _created_at(fly)
-        if created is None:
-            logger.warning(
-                f"Fly machine {machine_id} ({name}) has no readable created_at; "
-                f"not treating it as an orphan"
-            )
-            continue
-        if (now - created).total_seconds() < ORPHAN_GRACE_SECONDS:
-            continue
-        try:
-            outcome = await adopt_orphan(session_factory, fly)
-        except Exception as e:
-            if is_lock_timeout(e):
-                logger.warning(
-                    f"Orphan {machine_id}: lock wait ran out (a registration "
-                    f"may be in progress); skipped this pass"
-                )
-            else:
-                logger.error(f"Failed to adopt orphan {machine_id}: {e!r}")
-            continue
-        if outcome:
-            logger.warning(
-                f"Orphan machine {machine_id} ({name}) {outcome}; queued for destroy"
-            )
-            adopted.append(machine_id)
-    return adopted
+    now: datetime,
+) -> str | None:
+    """Adopt an orphan the list nominated, if a fresh read by ID confirms
+    it: Fly must return a live machine that is still an orphan candidate. A
+    404, a failed or unusable read, or a machine now going away means skip.
+    Reads only; never asks Fly to change anything."""
+    machine_id = listed["id"]
+    try:
+        fresh = await confirm(machine_svc, machine_id)
+    except Exception as e:
+        logger.warning(
+            f"Could not read orphan {machine_id} from Fly ({e!r}); skipped this pass"
+        )
+        return None
+    if fresh is None or not orphan_candidate(fresh, known_ids, now):
+        logger.info(f"Orphan {machine_id} not confirmed by a fresh read; skipped")
+        return None
+    try:
+        outcome = await adopt_orphan(session_factory, fresh)
+    except Exception as e:
+        if not is_lock_timeout(e):
+            raise
+        logger.warning(
+            f"Orphan {machine_id}: lock wait ran out (a registration may be "
+            f"in progress); skipped this pass"
+        )
+        return None
+    if outcome:
+        logger.warning(
+            f"Orphan machine {machine_id} ({fresh.get('name')}) {outcome}; "
+            f"queued for destroy"
+        )
+    return outcome
 
 
 # --- One pass ---
@@ -633,7 +670,8 @@ async def take_snapshot(
 async def run_once(
     machine_svc: MachineService, session_factory: SessionFactory | None = None
 ) -> None:
-    """One reconciliation pass. No transaction is open during a Fly call."""
+    """One reconciliation pass. No transaction is open during a Fly call, and
+    nothing is changed on the strength of the list alone."""
     session_factory = session_factory or async_session_factory
 
     snapshots, now = await take_snapshot(session_factory)
@@ -643,17 +681,35 @@ async def run_once(
     except Exception as e:
         logger.error(f"Failed to list machines from Fly API: {e}")
         return
-    listed = {m["id"]: m for m in fly_machines if m.get("id")}
+    entries = [
+        m for m in fly_machines if isinstance(m, dict) and isinstance(m.get("id"), str)
+    ]
+    listed = {m["id"]: m for m in entries}
+    known_ids = {s.id for s in snapshots}
+    wall_now = datetime.now(timezone.utc)
 
-    await adopt_orphans(session_factory, fly_machines, {s.id for s in snapshots})
+    # The list only nominates. Every nomination is confirmed by a bounded
+    # read by ID, a few at a time, and acted on in its own transaction.
+    jobs = [
+        (m["id"], _bind(adopt_if_confirmed, session_factory, machine_svc, m, known_ids, wall_now))
+        for m in entries
+        if orphan_candidate(m, known_ids, wall_now)
+    ]
+    jobs += [
+        (
+            snapshot.id,
+            _bind(reconcile, session_factory, machine_svc, snapshot, listed.get(snapshot.id), now),
+        )
+        # reconcile returns at once, with no read, for rows the list does
+        # not nominate.
+        for snapshot in snapshots
+    ]
+    await run_bounded(jobs)
 
-    for snapshot in snapshots:
-        try:
-            await reconcile(
-                session_factory, machine_svc, snapshot, listed.get(snapshot.id), now
-            )
-        except Exception as e:
-            logger.error(f"Dead watcher failed on machine {snapshot.id}: {e}")
+
+def _bind(fn, *args):
+    """A job for ``run_bounded``: ``fn(*args)`` when awaited."""
+    return lambda: fn(*args)
 
 
 async def dead_watcher_loop(
