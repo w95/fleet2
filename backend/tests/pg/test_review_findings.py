@@ -593,3 +593,20 @@ async def test_the_claims_age_is_read_from_the_database_clock(pg_seed, pg_sessio
     left = await phases.claim_time_left(pg_sessions, "m1", "destroying", 0)
 
     assert 65 <= left <= 70
+
+
+async def test_an_orphan_with_values_too_long_for_their_columns_is_adopted(
+    pg_sessions, caplog
+):
+    """SQLite ignores lengths; here the insert would fail every pass."""
+    entry = fly("m1", "started", region="x" * 20, private_ip="f" * 200)
+
+    await run_once(fly_service([entry]), pg_sessions)
+
+    stored = await _machine(pg_sessions, "m1")
+    assert (stored.pool, stored.region, stored.ip) == (
+        "destroy_queue",
+        settings.default_region,
+        None,
+    )
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []

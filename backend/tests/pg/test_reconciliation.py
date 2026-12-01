@@ -3,7 +3,6 @@ claims under concurrency, nothing checked out during a Fly call, and commits
 that do not depend on request cleanup."""
 
 import asyncio
-import functools
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -192,9 +191,7 @@ async def test_the_watcher_holds_no_connection_during_fly_calls(
         make_machine("m_stopping", pool="stopping", state_changed_at=ago(100)),
     )
     calls: list = []
-    monkeypatch.setattr(
-        dead_watcher, "run_bounded", functools.partial(phases.run_bounded, limit=1)
-    )
+    monkeypatch.setattr(phases, "CONFIRM_CONCURRENCY", 1)
     svc = fly_service()
     listed = [fly(m, "started") for m in ("m_cold", "m_stopping", "m_orphan")]
     svc.list_machines = _counting(pg_engine, calls, "list", listed)

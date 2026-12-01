@@ -1718,3 +1718,123 @@ async def test_a_hung_orphan_read_does_not_delay_a_repair(factory):
     finally:
         release.set()
         await asyncio.wait_for(watching, 5)
+
+
+# ---------------------------------------------------------------------------
+# An odd read never blocks an adoption
+# ---------------------------------------------------------------------------
+
+_GUEST = dict(cpu_kind="shared", cpus=2)
+# (what the read has, the column it spoils, what the column falls back to)
+ODD_SHAPES = {
+    "config-string": (dict(config="nginx"), {"size": "fallback-size", "image": "unknown"}),
+    "config-list": (dict(config=["x"]), {"size": "fallback-size", "image": "unknown"}),
+    "guest-list": (dict(config=dict(image="i:1", guest=["x"])), {"size": "fallback-size"}),
+    "cpus-string": (dict(config=dict(guest={**_GUEST, "cpus": "2"})), {"size": "fallback-size"}),
+    "cpus-zero": (dict(config=dict(guest={**_GUEST, "cpus": 0})), {"size": "fallback-size"}),
+    "cpus-negative": (dict(config=dict(guest={**_GUEST, "cpus": -1})), {"size": "fallback-size"}),
+    "cpus-none": (dict(config=dict(guest={**_GUEST, "cpus": None})), {"size": "fallback-size"}),
+    "cpu-kind-number": (dict(config=dict(guest={**_GUEST, "cpu_kind": 7})), {"size": "fallback-size"}),
+    "cpu-kind-empty": (dict(config=dict(guest={**_GUEST, "cpu_kind": ""})), {"size": "fallback-size"}),
+    "size-too-long": (dict(config=dict(guest={**_GUEST, "cpu_kind": "k" * 50})), {"size": "fallback-size"}),
+    "region-number": (dict(region=123), {"region": "syd"}),
+    "region-empty": (dict(region=""), {"region": "syd"}),
+    "region-too-long": (dict(region="x" * 20), {"region": "syd"}),
+    "image-object": (dict(config=dict(image={"ref": "x"})), {"image": "unknown"}),
+    "ip-list": (dict(private_ip=["fdaa::1"]), {"ip": None}),
+    "ip-empty": (dict(private_ip=""), {"ip": None}),
+    "ip-too-long": (dict(private_ip="f" * 101), {"ip": None}),
+}
+
+
+@pytest.mark.parametrize("odd, expected", ODD_SHAPES.values(), ids=ODD_SHAPES.keys())
+async def test_an_orphan_with_an_odd_read_is_adopted_with_fallbacks(
+    factory, monkeypatch, caplog, odd, expected
+):
+    monkeypatch.setattr(settings, "default_region", "syd")
+    monkeypatch.setattr(settings, "machine_size", "fallback-size")
+    svc = _read_only_service(
+        [fly("m1", "started")], actual=[fly("m1", "started", **odd)]
+    )
+
+    await run_once(svc, factory)
+
+    after = await row(factory, "m1")
+    assert after.pool == "destroy_queue"
+    assert {column: getattr(after, column) for column in expected} == expected
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_values_that_just_fit_their_columns_are_kept(factory):
+    entry = fly(
+        "m1",
+        "started",
+        region="r" * 10,
+        private_ip="f" * 100,
+        config=dict(image="i:1", guest=dict(cpu_kind="k" * 43, cpus=2)),
+    )
+
+    await run_once(_read_only_service([entry]), factory)
+
+    after = await row(factory, "m1")
+    assert (after.region, after.ip, after.size) == (
+        "r" * 10,
+        "f" * 100,
+        "k" * 43 + "-cpu-2x",
+    )
+
+
+@pytest.mark.parametrize(
+    "state", [{"value": "started"}, ["started"], None, 3], ids=["object", "list", "null", "number"]
+)
+async def test_a_listed_state_that_is_not_a_string_leaves_it_to_the_read(
+    factory, caplog, state
+):
+    listed = {**fly("m1", "started"), "state": state}
+    svc = _read_only_service([listed], actual=[fly("m1", "started")])
+
+    await run_once(svc, factory)
+
+    svc.find_machine.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == "destroy_queue"
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.parametrize("length, candidate", [(50, True), (51, False)])
+async def test_an_id_no_row_could_hold_is_not_a_candidate(factory, length, candidate):
+    machine_id = "m" * length
+    svc = _read_only_service([fly(machine_id, "started", name="browser-long")])
+
+    await run_once(svc, factory)
+
+    assert svc.find_machine.await_count == (1 if candidate else 0)
+    assert await _all_ids(factory) == ([machine_id] if candidate else [])
+
+
+async def test_the_concurrency_cap_is_read_at_each_pass(factory, monkeypatch):
+    monkeypatch.setattr(phases, "CONFIRM_CONCURRENCY", 2)
+    await commit(factory, *(machine(f"m{i}", "hot") for i in range(6)))
+    release = asyncio.Event()
+    in_flight = 0
+
+    async def find(machine_id):
+        nonlocal in_flight
+        in_flight += 1
+        await release.wait()
+        in_flight -= 1
+        return fly(machine_id, "started")
+
+    svc = fly_service([])
+    svc.find_machine = AsyncMock(side_effect=find)
+    watching = asyncio.create_task(run_once(svc, factory))
+    try:
+
+        async def two_waiting():
+            return in_flight >= 2
+
+        await _until(two_waiting)
+        await asyncio.sleep(0.1)  # any further read would start now
+        assert in_flight == 2
+    finally:
+        release.set()
+        await asyncio.wait_for(watching, 5)
