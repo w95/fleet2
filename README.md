@@ -89,44 +89,46 @@ The key value proposition: **sub-second browser session startup** by maintaining
 
 ### Machine Lifecycle
 
-Machines transition through these states, tracked in both PostgreSQL (source of truth) and Fly Machine metadata:
+Machines transition through these states, tracked in PostgreSQL (the source of truth). Fly Machine metadata carries the session for information only.
 
 ```
-                    ┌──────────────┐
-                    │   created    │  (Fly API returns new machine)
-                    └──────┬───────┘
-                           │ stop immediately
-                           ▼
-              ┌──────────────────────┐
-         ┌────│        cold          │◄──────────────────┐
-         │    │   (stopped, ~free)   │                   │
-         │    └──────────┬───────────┘                   │
-         │               │ start (sub-second)            │ stop
-         │               ▼                               │
-         │    ┌──────────────────────┐                   │
-         │    │      starting        │                   │
-         │    │   (transitional)     │                   │
-         │    └──────────┬───────────┘                   │
-         │               │ wait_for_state("started")     │
-         │               ▼                               │
-         │    ┌──────────────────────┐                   │
-         │    │        hot           │───────────────────┘
-         │    │  (running, ready)    │       (no sessions needed)
-         │    └──────────┬───────────┘
-         │               │ claim (FOR UPDATE SKIP LOCKED)
-         │               ▼
-         │    ┌──────────────────────┐
-         │    │      assigned        │
-         │    │  (session active)    │
-         │    └──────────┬───────────┘
-         │               │ session ends / TTL expires
-         │               ▼
-         │    ┌──────────────────────┐
-         │    │      stopping        │──────────► cold (reuse)
-         │    └──────────────────────┘
-         │
-         │  (scale-down or failure)
-         ▼
+   Fly create
+       │ row registered (insert-if-absent; destroy_queue if the pool is paused)
+       ▼
+┌──────────────────────┐  stop, confirm stopped, set DOMAIN (skip_launch),
+│    provisioning      │  confirm stopped again
+│ (never claimed)      │──────────────────────────────┐
+└──────────────────────┘                              ▼
+                                       ┌──────────────────────┐
+              ┌───────────────────────►│        cold          │◄──────────────┐
+              │  Fly reports stopped   │ (confirmed stopped)  │               │
+              │                        └──────────┬───────────┘               │
+              │                                   │ claim, then start + wait  │
+              │                                   ▼                           │
+              │                        ┌──────────────────────┐               │
+              │                        │      starting        │               │
+              │                        └───┬──────────────┬───┘               │
+              │          warm-up / admin   │              │ session cold start│
+              │                            ▼              │                   │
+              │                 ┌──────────────────┐      │                   │
+              │                 │       hot        │      │                   │
+              │                 │ (running, ready) │      │                   │
+              │                 └────────┬─────────┘      │                   │
+              │           session claim  │                │                   │
+              │                          ▼                ▼                   │
+              │                 ┌───────────────────────────────┐             │
+              │                 │           assigned            │             │
+              │                 │ (bound to exactly one session)│             │
+              │                 └───────────────┬───────────────┘             │
+              │   release (user, TTL, admin),   │      admin stop of hot ─────┤
+              │   session ended first           ▼                             │
+              │                 ┌───────────────────────────────┐             │
+              └─────────────────│           stopping            │─────────────┘
+                                │ cordon, stop (10s kill), poll │
+                                └───────────────────────────────┘
+
+  any state not on the destroy path ──(pool stop, admin destroy, watcher)──┐
+                                                                           ▼
 ┌──────────────────────┐   ┌──────────────────────┐   ┌──────────────────┐
 │    destroy_queue      │──►│     destroying        │──►│   destroyed       │
 │  (queued for delete)  │   │  (Fly API in-flight)  │   │  (soft-deleted)   │
@@ -135,34 +137,57 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
                                      └──► watcher requeues it past its deadline
 ```
 
+`cold` means Fly has reported the machine `stopped`: it is written only after such a report, never when Fly merely accepts a stop, and never on an unreadable answer. That stop is also what severs every connection of the previous session. `provisioning`, `starting`, `stopping` and `destroying` are in-flight states: whoever moved a row there owns it until 90 seconds after `state_changed_at`, and no picker claims a row in any of them. Rows written as `cold` by releases before this rule (when `cold` was written as soon as Fly accepted the stop) may still have been stopping on Fly; a cold start on such a machine fails and moves on to another one.
+
 **State changes:** every change of state goes through one guarded function (`transition_machine` in `backend/app/db/operations.py`, plus the three pickers and `finalize_destroyed` that share its internals). A change applies only if the machine is still in one of the states the caller expects and, when the caller names one, has the expected `generation`; otherwise nothing is written and the caller backs off. Each change reads the database clock once, after the row is locked, and uses that instant for `state_changed_at`, running time and the `machine_state_transitions` row; it also increments `generation`.
 
 **Lock order:** a transaction that locks more than one of these rows locks the `pool_config` row first, then the session, then the machine. The dead watcher, for example, locks a machine's session before it moves the machine, and changes the session only if the move applied. Pool stop locks the `pool_config` row, then ends every live session, and only then locks machines.
 
 **Fly calls span three phases:** the intent is committed in its own short transaction (the machine moves to an in-flight state: `provisioning`, `starting`, `stopping` or `destroying`), Fly is called with no transaction open, and the outcome is committed guarded on the state and the generation the intent produced. A Fly call that fails leaves the row in its in-flight state; the dead watcher reconciles it from what Fly reports once it is past its deadline (90 seconds after `state_changed_at`). `cold` is entered only when Fly reports the machine `stopped`.
 
-Immediately before each Fly call that changes a machine, the worker re-reads the row and calls Fly only if it still has the state and generation its claim produced and the claim is younger than the 90-second deadline; the re-check and the call together are bounded at 30 seconds, and the call must also end 5 seconds before the claim's deadline, so a claim is never still acting when the deadline lets someone else take the row over. What remains: a request Fly has already accepted cannot be recalled, and Fly has no fencing, so a call sent just before a takeover still takes effect (`backend/app/workers/phases.py`). Every transaction of pool stop, the dead watcher and the destroy processor bounds its lock waits (`lock_timeout`, 5 seconds); pool stop answers 503 with nothing changed when one runs out, and a worker step is skipped for that pass. A new state, `provisioning` (created on Fly, not yet set up), is defined and counted but nothing enters it yet.
+Immediately before each Fly call that changes a machine, the worker re-reads the row and calls Fly only if it still has the state and generation its claim produced and the claim is younger than the 90-second deadline; the re-check and the call together are bounded at 30 seconds, and the call must also end 5 seconds before the claim's deadline, so a claim is never still acting when the deadline lets someone else take the row over. What remains: a request Fly has already accepted cannot be recalled, and Fly has no fencing, so a call sent just before a takeover still takes effect (`backend/app/workers/phases.py`). Every transaction of pool stop, the dead watcher and the destroy processor bounds its lock waits (`lock_timeout`, 5 seconds); pool stop answers 503 with nothing changed when one runs out, and a worker step is skipped for that pass. Session creation, release, extension, the TTL enforcer, the replenisher and the admin machine actions follow the same three phases and bound their lock waits too; a request whose lock wait runs out answers 503 with nothing changed and can be retried. They re-check their claim before each Fly mutation, including each one of a group (cordon then stop; uncordon then the session metadata), and stop at the first that finds the claim gone. A compound phase is bounded as a whole: a cold start's start request (up to 30 seconds) and its wait (up to 30 seconds, 35 at the HTTP client) both end 5 seconds before the claim's 90-second deadline, enforced from one instant fixed at the re-check (`backend/app/workers/phases.py`, `backend/app/services/machine_flows.py`).
+
+**What a claim cannot do:** a request Fly has already accepted cannot be recalled. Fly offers no fencing, so a cordon, stop, start or update sent just before another actor takes the row over still takes effect; the guards only make the late actor's database write fail. The window is the gap between the re-check and Fly acting on the request.
+
+**Allocation and pool stop:** every short transaction that adds a session or a machine row (a session's hot claim or cold-start outcome, a new machine's registration) first takes the `pool_config` row shared (`FOR SHARE`) and reads the pause flag under it; pool stop takes the row exclusively. An allocation in progress therefore makes pool stop wait, and pool stop then sees, and ends, the session it committed; an allocation that starts after pool stop has committed is refused (503 for a session; a new machine is registered straight into `destroy_queue`). In-flight work fails cleanly: pool stop bumps every machine's generation, so a cold start or a creation that was mid-flight finds its guard failing and sends nothing more.
 
 **Hot-time tracking:** `hot_since` is set when a machine enters `hot` or `assigned` and is not already running. It is added to `total_hot_seconds` and cleared only when the machine enters `cold` or `destroyed`, so time spent in `stopping`, `destroy_queue` and `destroying`, while the machine may still be running, is counted. Entering `destroyed` also computes `cost_cents` from `total_hot_seconds`. Rows written before this rule are not backfilled: a machine already `assigned` at the upgrade whose session was cold-started by the older code has no `hot_since`, so that session accrues nothing, and running time the older rule had already closed stays closed. This enables accurate cost calculation based on actual compute usage and utilization metrics (session time vs. hot time).
 
+**Fly API behaviour this code relies on.** Documented by Fly's Machines API (docs.fly.io/api/machines/openapi.json and the Machines resource page):
+
+- Stop takes `timeout` as a Go duration string; releases and new machines send `"10s"`, after which Fly kills the machine.
+- Update accepts `skip_launch`: the update is applied without starting the machine, which ends up `stopped`. Not allowed for spot machines. New machines get their `DOMAIN` this way, and are read once more before they become `cold`; if Fly ever reports anything but `stopped` there, the machine stays `provisioning` (a warning names the state) and the dead watcher queues it for destroy.
+- Delete answers 200, 409 (another client holds a lease) or 412 (not stopped and `force` not set). Deleting a machine that is already `destroying` or `destroyed` succeeds without doing anything.
+
+Not documented, assumed, and not yet verified against real Fly:
+
+- A 404 for a machine that does not exist, on delete and on a read by ID. The code treats a 404 to a delete as deleted and to a read as gone.
+- That reading a machine reliably shows `stopped` after a stop. Fly's wait endpoint rejects `state=stopped` (seen in the integration tests), so stops are confirmed by polling the machine.
+- Whether traffic pinned to a machine by `fly-force-instance-id` (as the proxy sends it) still reaches a cordoned machine. If it does not, a failed uncordon at session creation leaves the session unreachable, and it would need a retry; today it is logged and not retried.
+- A stop sent while a newly created machine is still booting may be refused. Creation first waits (a read, up to 20 seconds) for Fly to report it started.
+- Follow-up to try against real Fly: create machines with `skip_launch`, which would remove the first boot, its wait and the stop. Not used yet: the state it leaves the machine in and how its first start behaves are untested here.
+
 ### Session Flow
 
-1. **Consumer** calls `POST /sessions` with an API key
-2. **Pool Manager** atomically claims a `hot` machine (or starts a `cold` one)
-3. **Session Service** creates a Steel Browser session on the machine (`POST http://{ip}:3000/v1/sessions`)
-4. **Proxy Service** uncordons the machine (allows Fly Proxy traffic routing)
-5. **Response** returns `session_id`, `websocket_url`, `viewer_url`, `proxy_url` — all URLs use `{session_id}.{proxy_domain}` subdomains (machine IDs are not exposed)
-6. Consumer connects via WebSocket/CDP to the browser through the proxy
-7. **Proxy** validates session on each new connection — resolves `session_id` → `machine_id` via the control plane's internal API on every request (live mappings are never cached, because machines are reused across sessions), and rejects requests for released/expired sessions with HTTP 410
-8. Session expires (TTL) or consumer calls `DELETE /sessions/{id}`
-9. Machine is stopped and returned to the cold pool for reuse
+1. **Consumer** calls `POST /sessions` with an API key. The pool must not be paused (503 otherwise).
+2. **Pool Manager** claims a `hot` machine and inserts the session `live`, linked both ways, in one transaction. With no hot machine it tries up to three `cold` machines, never the same one twice: each is claimed (`cold → starting`) and committed, started and waited for with no transaction open, then moved `starting → assigned` with the session row in one transaction. Only a failed Fly start or wait, or a claim taken over meanwhile, moves on to the next machine (that one stays `starting` until the dead watcher reconciles it, about 90 seconds); a database error aborts the request.
+3. After the commit, **Proxy Service** uncordons the machine and records the session in its metadata, each step re-checked, best effort.
+4. **Response** returns `session_id`, `websocket_url`, `viewer_url`, `proxy_url` — all URLs use `{session_id}.{proxy_domain}` subdomains (machine IDs are not exposed)
+5. Consumer connects via WebSocket/CDP to the browser through the proxy
+6. **Proxy** validates session on each new connection — resolves `session_id` → `machine_id` via the control plane's internal API on every request (live mappings are never cached, because machines are reused across sessions), and rejects requests for released/expired sessions with HTTP 410
+7. The session ends at `expires_at` or when the consumer calls `DELETE /sessions/{id}`.
+8. The machine is cordoned, stopped, and returned to `cold` once Fly reports it stopped.
+
+**Release is synchronous.** Phase 1 locks the session row and requires it `live` (a TTL release also requires it past `expires_at`, checked under the lock); a session that is no longer live is left alone and reported as already ended. It is set `released` with its reason, and only if its machine is `assigned` and bound to this exact session does the machine move `assigned → stopping` with its link cleared, in the same commit; a stale binding ends the session and never touches the machine. From that commit the proxy's resolve refuses the session. Phase 2 sends the cordon, then the stop with a 10-second kill timeout, each re-checked, then reads the machine until Fly reports it `stopped`, for at most 30 seconds. Phase 3 moves it `stopping → cold`, guarded on the claim's generation. `DELETE /sessions/{id}` and the admin release return after phase 3, or when the 30-second poll bound is reached, in which case the machine stays `stopping` and the dead watcher finishes it. Either way the session is reported released. Expect roughly 10 to 15 seconds, and up to about 40. Two releases of one session at once produce one stop and one `session_released` event.
+
+**Expiry is final at `expires_at`** (database clock). From that instant the resolve endpoint refuses the session (`session_not_active`, status `expired`) and extend refuses it, whether or not the TTL enforcer has run. Extend takes the same session row lock as release, so the enforcer, which re-checks expiry under that lock, never ends a session that was extended after its scan.
 
 ### Background Workers
 
 | Worker | Interval | Responsibility |
 |--------|----------|---------------|
-| **replenisher** | 10s | Maintains pool size. Creates new machines if total < `desired_pool_size`. Starts cold machines if hot count < `warm_pool_min`. Respects Fly rate limits (1 mutation/s). |
-| **ttl_enforcer** | 5s | Finds sessions past their `expires_at` and releases them (stops machine, cordons, updates DB). |
+| **replenisher** | 10s | Maintains pool size, one machine at a time, each step in its own short transaction. Creates machines while the total (every state but `destroying` and `destroyed`, so including `provisioning`) is below `desired_pool_size`: Fly create, then the row is registered as `provisioning` (or `destroy_queue` if the pool is paused) under the shared `pool_config` lock with insert-if-absent; a row that already exists means the dead watcher adopted the machine as an orphan, and nothing more is done with it. Then it waits (a read) for the first boot, stops the machine with the kill timeout, confirms it stopped, sets its `DOMAIN` with `skip_launch`, reads once more that Fly reports it stopped, and moves it `provisioning → cold`. Warms machines while `hot` plus `starting` is below `warm_pool_min`: `cold → starting`, start and wait, `starting → hot`, with the helper session cold starts use. Any Fly failure leaves the row in flight for the dead watcher. Respects Fly rate limits (1 mutation flow/s). |
+| **ttl_enforcer** | 5s | Reads the live sessions past `expires_at` (database clock), then runs phase 1 of the release for each in its own transaction (locking the session and checking expiry again under the lock), then stops their machines (phases 2 and 3) at most five at a time. No transaction spans two sessions. |
 | **destroy_processor** | 1s | Three phases: pops the machine that has waited longest in `destroy_queue` to `destroying` and commits; calls the Fly DELETE API with no transaction open (a 404 counts as deleted); then marks it `destroyed` with its cost, guarded on the generation of its pop. The delete is sent only if the row is still `destroying` with that generation. If the machine is still linked to a live session, that session ends as `lost` in the same transaction. A failed delete leaves the machine `destroying`; the dead watcher requeues it past its deadline, at the back of the queue, so one machine that cannot be deleted never holds up the others. |
 | **dead_watcher** | 15s | Snapshots every machine row (state, generation, `state_changed_at`, session link), then lists Fly machines, then repairs drift one machine at a time, each repair in its own short transaction guarded on the snapshot. The list only nominates: a repair is decided again from a fresh read of that machine by ID. Only a 404 means gone; a read that fails, takes over 10 seconds, or returns anything but that machine with a state skips the machine for the pass, so one empty, partial or garbled answer changes nothing. Reads run at most four at a time, so one slow machine does not hold up the rest. A healthy pool nominates nothing and costs no reads. Rows in `provisioning`, `starting`, `stopping` or `destroying` are left alone until 90 seconds after their last change. Any repair that calls Fly first commits a claim (the move to `stopping`) and calls Fly only if the claim still holds right before the call. Orphans are adopted into the destroy queue once a fresh read by ID confirms they are live; the watcher reads them but never asks Fly to delete or stop one. See the reconcile table below. |
 
@@ -346,6 +371,8 @@ Response 200:
   "created_at": "2026-02-22T10:00:00Z",
   "expires_at": "2026-02-22T10:10:00Z"
 }
+
+Response 503: the pool is paused, no machine is available, or a lock wait ran out
 ```
 
 #### Release Session
@@ -354,7 +381,11 @@ DELETE /sessions/{session_id}
 Authorization: Bearer <API_KEY>
 
 Response 200: { "status": "released" }
+Response 200: { "status": "already_ended", "session_status": "expired" }   // not live any more; nothing done
+Response 503: a lock wait ran out; nothing was changed, retry
 ```
+
+Synchronous: returns once the machine is confirmed stopped, or after 30 seconds of polling (the machine then stays `stopping` and the dead watcher finishes it). The session is ended either way. Roughly 10 to 15 seconds, up to about 40.
 
 #### Extend Session TTL
 ```
@@ -369,6 +400,8 @@ Response 200:
   "new_expires_at": "2026-02-22T10:15:00Z",
   "ttl": 900
 }
+
+Response 400: the session is not live, or is past its expires_at (expiry is final), or the total TTL would exceed the maximum
 ```
 
 #### Get Session Details
@@ -408,12 +441,12 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | GET | `/api/ui/dashboard` | Pool status + session counts + avg boot time |
 | GET | `/api/ui/machines` | List all machines (filter: `?pool=hot`) |
 | GET | `/api/ui/machines/{id}` | Machine detail |
-| POST | `/api/ui/machines/{id}/stop` | Force stop a machine |
-| POST | `/api/ui/machines/{id}/start` | Force start a machine |
-| DELETE | `/api/ui/machines/{id}` | Queue machine for destruction |
+| POST | `/api/ui/machines/{id}/stop` | Stop a `hot` or `assigned` machine (409 for any other state, before any Fly call). An assigned machine's live session is ended as by a release; then cordon, stop, poll, `cold`. Returns `{"status": "stopped"}` once Fly reports it stopped, or `{"status": "stopping"}` when the poll bound is reached |
+| POST | `/api/ui/machines/{id}/start` | Start a `cold` machine and make it `hot`, with the warm-up helper (409 for any other state; 503 while the pool is paused; 502 if the start fails, leaving it `starting` for the dead watcher) |
+| DELETE | `/api/ui/machines/{id}` | Queue a machine for destruction (409 if it is already on the destroy path). An assigned machine's live session is ended and the machine moved to `destroy_queue` with its link cleared, in one transaction; never through `cold` |
 | GET | `/api/ui/sessions` | List sessions (filter: `?status=live`) |
 | POST | `/api/ui/sessions/create` | Admin-create a session |
-| DELETE | `/api/ui/sessions/{id}` | Admin-release a session |
+| DELETE | `/api/ui/sessions/{id}` | Admin-release a session, synchronously, like `DELETE /sessions/{id}` |
 | GET | `/api/ui/metrics` | Boot time metrics |
 | GET | `/api/ui/events` | Pool event log |
 | POST | `/api/ui/pool/stop` | Pause the pool, end every live session (`released`, reason `pool_stopped`) and queue every machine not already on the destroy path for the destroy processor, in one transaction committed before the response. Makes no Fly calls. Answers 503 with nothing changed if a lock wait runs out; machines keep running, and billing, until the processor reaches them (about one per second). Returns `{"status": "paused", "sessions_ended": n, "machines_queued": m}` |
@@ -430,7 +463,7 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 
 All internal endpoints require `Authorization: Bearer <INTERNAL_API_TOKEN>`. They are served by the same public app as the rest of the API, so the network is not treated as a trust boundary; with no token configured they return 503.
 
-The resolve endpoint returns `{"machine_id": "...", "status": "live"}` only while the session is live **and** its machine is still assigned to that session. Otherwise it returns 404 with an error code: `session_not_found`, `session_not_active` (final) or `session_machine_unbound`.
+The resolve endpoint returns `{"machine_id": "...", "status": "live"}` only while the session is live **and** its machine is still assigned to that session. Otherwise it returns 404 with an error code: `session_not_found`, `session_not_active` (final) or `session_machine_unbound`. A live session past its `expires_at` is `session_not_active` with status `expired`: expiry is final at that instant, before the TTL enforcer releases it.
 
 The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machine calls, but only when the request carries the same token in an `X-Fleet-Internal-Token` header. The header is stripped before the request reaches the machine.
 
@@ -588,6 +621,8 @@ fly deploy --app fleet-control
 cd proxy && fly deploy --app fleet-proxy && cd ..
 ```
 
+The state-change rework (the guarded transitions, the dead watcher and destroy queue, and the three-phase allocation, creation and release) is one deploy unit with no overlap of old and new code: stop the old instance before the new one starts. Before rolling back past it, queue every `provisioning` row for destroy (`UPDATE machines SET pool = 'destroy_queue' WHERE pool = 'provisioning'`): the older code does not know that state.
+
 ### Migrations
 The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server.
 
@@ -716,7 +751,7 @@ The control-plane image builds the dashboard itself, so `docker build -f backend
 - [x] **Pydantic Settings** configuration from environment variables (`config.py`)
 - [x] **Authentication layer** — API key verification + admin token verification (`auth/dependencies.py`)
 - [x] **Fly Machines API client** — Full CRUD: create, start, stop, destroy, get, list, wait_for_state, set_metadata, cordon, uncordon (`machine_service.py`)
-- [x] **Pool Manager** — Atomic machine claiming with `FOR UPDATE SKIP LOCKED`, cold machine fallback start, Steel session creation, proxy registration, session recording (`pool_manager.py`)
+- [x] **Pool Manager** — Three-phase session creation (hot claim with `FOR UPDATE SKIP LOCKED`, or a budgeted cold start on up to three machines), synchronous release, extension under the session row lock, admin stop/start/destroy, proxy registration with a claim re-check before each Fly call, all serialised with pool stop through the `pool_config` row (`pool_manager.py`, `machine_flows.py`)
 - [x] **Session Service** — Steel Browser session create/delete/get via HTTP (`session_service.py`)
 - [x] **Proxy Service** — Traffic routing via Fly cordon/uncordon + metadata tagging. Session-based URLs (`{session_id}.{domain}`) hide machine IDs from consumers (`proxy_service.py`)
 - [x] **Internal API router** — `GET /internal/resolve/{session_id}` for proxy→backend session validation (internal token auth; only resolves a session while its machine is still assigned to it) (`routers/internal.py`)
@@ -725,8 +760,8 @@ The control-plane image builds the dashboard itself, so `docker build -f backend
 - [x] **Admin UI router** — Full dashboard API: machines CRUD, sessions CRUD, metrics, events, pool pause/resume (`routers/ui.py`)
 - [x] **Analytics router** — Cost analytics (total cost, cost/session, hot time, utilization %), session analytics with daily breakdowns (`routers/analytics.py`)
 - [x] **Database layer** — SQLAlchemy 2.0 async ORM with 7 tables, all CRUD operations, atomic claiming (`db/`)
-- [x] **Replenisher worker** — Creates machines to maintain desired pool size, starts cold machines to maintain warm pool minimum
-- [x] **TTL enforcer worker** — Detects and releases expired sessions
+- [x] **Replenisher worker** — Creates machines to maintain desired pool size (registered `provisioning`, `cold` only once Fly reports them stopped and set up), starts cold machines to maintain warm pool minimum; each machine and step in its own short transactions
+- [x] **TTL enforcer worker** — Ends expired sessions one transaction each (expiry re-checked under the session lock), then stops their machines at most five at a time
 - [x] **Destroy processor worker** — Processes the destroy queue oldest first in three phases (pop to `destroying` and commit, delete with no transaction open, finalise guarded on the pop's generation). Only marks `destroyed` after Fly confirms deletion; a 404 counts as deleted. Re-checks its claim right before the delete, and ends the session of a machine still linked to one. A failed delete stays `destroying` for the dead watcher to requeue. Calculates cost from actual `total_hot_seconds`.
 - [x] **Dead watcher worker** — State drift reconciliation against the Fly Machines API, from a snapshot, one short transaction per repair, guarded on the snapshot's state and generation. Acts only on what a fresh read of the machine by ID confirms. Handles: orphan adoption into the destroy queue (60s grace, skips machines with no readable creation time, confirmed by a read by ID, no Fly mutation), billing leak prevention (claims cold-in-DB but running-on-Fly machines to `stopping`, then stops them), recovery of `provisioning`/`starting`/`stopping`/`destroying` rows past a 90-second deadline, a 10-minute bound on `stopping`, assigned-machine failure detection (ends the bound session as `lost` and clears the link in the same transaction), and health check failures.
 - [x] **Hot-time tracking** — `hot_since` and `total_hot_seconds` columns on machines with automatic accumulation on every state transition. Enables utilization analytics (session time / hot time).
