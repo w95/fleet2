@@ -242,6 +242,7 @@ def decide(
             return Repair(
                 FINALIZE,
                 "confirmed_destroyed",
+                session_reason="machine_destroyed",
                 event="machine_destroyed",
                 details=f"Fly says {seen}; finalised by the dead watcher",
             )
@@ -254,6 +255,7 @@ def decide(
             return Repair(
                 FINALIZE,
                 "confirmed_destroyed",
+                session_reason="machine_destroyed",
                 event="machine_destroyed",
                 details=f"Fly says {seen}; finalised by the dead watcher",
             )

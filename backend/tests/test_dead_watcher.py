@@ -99,10 +99,10 @@ TABLE = [
     ("stopping", "destroyed", FINALIZE, "destroyed", "destroyed_on_fly", "machine_destroyed", "machine_lost"),
     ("destroying", "started", MOVE, "destroy_queue", "retry_destroy", "machine_lost", "machine_state_reconciled"),
     ("destroying", "stopped", MOVE, "destroy_queue", "retry_destroy", "machine_lost", "machine_state_reconciled"),
-    ("destroying", None, FINALIZE, "destroyed", "confirmed_destroyed", "machine_lost", "machine_destroyed"),
-    ("destroying", "destroyed", FINALIZE, "destroyed", "confirmed_destroyed", "machine_lost", "machine_destroyed"),
-    ("destroy_queue", None, FINALIZE, "destroyed", "confirmed_destroyed", "machine_lost", "machine_destroyed"),
-    ("destroy_queue", "destroyed", FINALIZE, "destroyed", "confirmed_destroyed", "machine_lost", "machine_destroyed"),
+    ("destroying", None, FINALIZE, "destroyed", "confirmed_destroyed", "machine_destroyed", "machine_destroyed"),
+    ("destroying", "destroyed", FINALIZE, "destroyed", "confirmed_destroyed", "machine_destroyed", "machine_destroyed"),
+    ("destroy_queue", None, FINALIZE, "destroyed", "confirmed_destroyed", "machine_destroyed", "machine_destroyed"),
+    ("destroy_queue", "destroyed", FINALIZE, "destroyed", "confirmed_destroyed", "machine_destroyed", "machine_destroyed"),
     ("cold", "started", STOP, "stopping", "billing_leak", "machine_lost", "billing_leak_stopped"),
     ("cold", None, FINALIZE, "destroyed", GONE, "machine_disappeared", "machine_lost"),
     ("cold", "destroyed", FINALIZE, "destroyed", "destroyed_on_fly", "machine_destroyed", "machine_lost"),
@@ -712,7 +712,7 @@ async def test_finalising_a_linked_machine_ends_its_session(factory, pool):
     after = await row(factory, "m1")
     assert (after.pool, after.session_id) == ("destroyed", None)
     ended = await session_row(factory, "s1")
-    assert (ended.status, ended.release_reason) == ("lost", "machine_lost")
+    assert (ended.status, ended.release_reason) == ("lost", "machine_destroyed")
 
 
 async def test_a_fresh_provisioning_row_is_left_alone(factory):
