@@ -1734,6 +1734,7 @@ ODD_SHAPES = {
     "cpus-zero": (dict(config=dict(guest={**_GUEST, "cpus": 0})), {"size": "fallback-size"}),
     "cpus-negative": (dict(config=dict(guest={**_GUEST, "cpus": -1})), {"size": "fallback-size"}),
     "cpus-none": (dict(config=dict(guest={**_GUEST, "cpus": None})), {"size": "fallback-size"}),
+    "cpus-bool": (dict(config=dict(guest={**_GUEST, "cpus": True})), {"size": "fallback-size"}),
     "cpu-kind-number": (dict(config=dict(guest={**_GUEST, "cpu_kind": 7})), {"size": "fallback-size"}),
     "cpu-kind-empty": (dict(config=dict(guest={**_GUEST, "cpu_kind": ""})), {"size": "fallback-size"}),
     "size-too-long": (dict(config=dict(guest={**_GUEST, "cpu_kind": "k" * 50})), {"size": "fallback-size"}),

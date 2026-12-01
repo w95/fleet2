@@ -523,7 +523,7 @@ def _orphan_row(fly: dict) -> dict:
     cpu_kind, cpus = guest.get("cpu_kind"), guest.get("cpus")
     size = (
         f"{cpu_kind}-cpu-{cpus}x"
-        if isinstance(cpu_kind, str) and cpu_kind and isinstance(cpus, int) and cpus > 0
+        if isinstance(cpu_kind, str) and cpu_kind and isinstance(cpus, int) and not isinstance(cpus, bool) and cpus > 0
         else None
     )
     return dict(
