@@ -238,7 +238,9 @@ fleet2/
 │   │   │   └── dead_watcher.py     # Dead machine detection (15s)
 │   │   ├── db/
 │   │   │   ├── engine.py          # SQLAlchemy async engine + session factory
-│   │   │   ├── models.py          # ORM models (7 tables)
+│   │   │   ├── url.py             # DATABASE_URL handling shared with Alembic
+│   │   │   ├── migrate.py         # Migration runner (python -m app.db.migrate)
+│   │   │   ├── models.py          # ORM models (8 tables)
 │   │   │   └── operations.py      # All DB queries and mutations
 │   │   └── models/
 │   │       └── api.py             # Pydantic request/response models
@@ -255,6 +257,8 @@ fleet2/
 │   │   ├── test_hot_time.py       # Hot-time tracking accuracy stress tests (10 tests)
 │   │   ├── test_replenisher.py    # Replenisher pause guard stress tests (6 tests)
 │   │   └── test_integration.py   # Real Fly.io machine deployment integration tests (4 tests)
+│   ├── alembic/                   # Migrations: env.py and versions/ (0001 baseline, 0002, ...)
+│   ├── alembic.ini
 │   ├── Dockerfile                 # Production container (multi-stage, builds the dashboard)
 │   └── requirements.txt           # Python dependencies
 ├── frontend/                      # React admin dashboard
@@ -411,7 +415,7 @@ The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machin
 
 ## Database Schema
 
-7 tables managed by SQLAlchemy ORM (auto-created at startup):
+8 tables, defined by the SQLAlchemy models and created by the Alembic migrations (see [Migrations](#migrations)). The app does not create tables at startup.
 
 ### `machines`
 | Column | Type | Description |
@@ -429,6 +433,8 @@ The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machin
 | cost_cents | Integer | Calculated cost at destruction (based on hot seconds) |
 | hot_since | DateTime | When machine last entered a running state (hot/assigned) |
 | total_hot_seconds | Integer | Accumulated total running time in seconds |
+| state_changed_at | DateTime | When `pool` last changed (null for older rows). Not used yet |
+| generation | Integer | Incremented on every state transition; server default 0. Not used yet |
 
 ### `sessions`
 | Column | Type | Description |
@@ -458,7 +464,10 @@ General event log. Fields: `id`, `event_type`, `machine_id`, `session_id`, `deta
 Tracks machine start times. Fields: `id`, `machine_id`, `region`, `start_requested_at`, `started_at`, `health_ok_at`, `total_ms`, `created_at`.
 
 ### `pool_config`
-Single-row configuration. Fields: `id`, `desired_pool_size`, `warm_pool_min`, `max_burst_size`, `default_region`, `machine_size`, `machine_memory_mb`, `browser_image`, `paused`, `updated_at`.
+Single-row configuration (`id` = 1). Fields: `id`, `desired_pool_size`, `warm_pool_min`, `max_burst_size`, `default_region`, `machine_size`, `machine_memory_mb`, `browser_image`, `paused`, `updated_at`. Migration 0002 inserts the row if it is missing; see [Pool sizing and the `pool_config` row](#pool-sizing-and-the-pool_config-row).
+
+### `worker_leases`
+Named leases for the background workers. Fields: `name` (PK), `holder`, `expires_at`. Not used yet.
 
 ---
 
@@ -494,6 +503,9 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `API_PORT` | `8080` | Control plane listen port |
 | `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. **Required on Fly:** without it there is no per-session URL, so session creation returns 503. Leaving it empty is allowed for local development only, where every session shares the browser app's public URL. |
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
+
+### Pool sizing and the `pool_config` row
+`DESIRED_POOL_SIZE`, `WARM_POOL_MIN`, `MAX_BURST_SIZE`, `DEFAULT_REGION`, `MACHINE_SIZE` and `MACHINE_MEMORY_MB` seed the `pool_config` row once: migration 0002 inserts the row with their values at the time it runs, if the row does not exist yet (`browser_image` is left empty, `paused` false). From then on **the row wins**: the replenisher reads desired size, warm minimum, burst size and region from the row, and changing these variables has no effect until the row is changed or deleted. Pausing or resuming the pool has always created the row the same way; after the migration it always exists. `BROWSER_IMAGE` keeps applying for as long as the row's `browser_image` is empty, and `MACHINE_SIZE` is still read from the environment when machines are created.
 
 ---
 
@@ -539,7 +551,8 @@ fly secrets set --app fleet-control \
   BROWSER_IMAGE=ghcr.io/steel-dev/steel-browser-api:latest \
   BROWSER_PROXY_DOMAIN=vibesite.app
 
-# 7. Deploy (the image builds the dashboard itself)
+# 7. Deploy (the image builds the dashboard itself; the release command
+#    creates the schema before the app starts)
 fly deploy --app fleet-control
 ```
 
@@ -552,6 +565,30 @@ fly deploy --app fleet-control
 cd proxy && fly deploy --app fleet-proxy && cd ..
 ```
 
+### Migrations
+The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run.
+
+What the runner does with the database at `DATABASE_URL`:
+
+| It finds | It does |
+|----------|---------|
+| A recognised revision in `alembic_version` | Upgrades to the newest revision |
+| No application tables | Creates the schema by upgrading from empty |
+| Application tables but no revision (no `alembic_version`, or an empty one), matching the baseline | Stamps baseline revision `0001`, then upgrades. This adopts a database created by the old `create_all` startup with its data in place |
+| Application tables but no revision, differing from the baseline | Prints the differences and exits 3. Nothing is changed |
+| A revision this release does not know | Exits 4. Nothing is changed |
+
+The baseline comparison covers tables, columns, types, nullability, primary keys, indexes and foreign keys. Every migration runs with a 5-second `lock_timeout`; when a lock is not granted in time (for example behind a long worker transaction) the attempt is rolled back and retried, up to 5 attempts, then the runner exits 5. `python -m app.db.migrate --help` lists the options.
+
+Changing the schema:
+```bash
+cd backend
+# Against a scratch database at head, generate a revision and review it
+DATABASE_URL=postgresql+asyncpg://fleet:fleet@localhost:5432/fleet_scratch_test alembic revision --autogenerate -m "describe the change"
+# Fails if the models and the migrations disagree (CI runs this)
+DATABASE_URL=... alembic check
+```
+
 ### Local Development
 ```bash
 # 1. Start PostgreSQL via Docker Compose
@@ -561,10 +598,13 @@ make db-up
 make install
 make install-frontend
 
-# 3. Start backend (http://localhost:8080)
+# 3. Create or upgrade the schema (DATABASE_URL from backend/.env); run again after pulling new migrations
+make migrate
+
+# 4. Start backend (http://localhost:8080)
 make dev
 
-# 4. Start frontend dev server with HMR (http://localhost:5173)
+# 5. Start frontend dev server with HMR (http://localhost:5173)
 make dev-frontend
 
 # Run unit + stress tests (fast, no credentials, never touches Fly)
@@ -580,7 +620,7 @@ make test-integration
 make db-down
 ```
 
-Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, matching the proxy's) before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance.
+Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, matching the proxy's) before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance. The backend no longer creates tables at startup: run `make migrate` first.
 
 If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`).
 
@@ -682,13 +722,13 @@ cd backend && pytest -m integration -v
 #### Postgres Tier (`tests/pg/`)
 The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and its tests often share one session, so locking and concurrency go untested there. The Postgres tier runs against a real Postgres with independent connections and committed data. Every test under `tests/pg/` is marked `postgres` automatically.
 
-- **Safety guard** — the fixtures drop, create and truncate tables, so they refuse any database whose name does not end in `_test`. The name is checked before connecting (on the database the driver will actually be given, so a `?database=` override counts) and again on `current_database()` after connecting. Without `TEST_DATABASE_URL` the tier skips.
-- **Fixtures** (`tests/pg/conftest.py`) — `pg_engine` (clean database per test; schema from `Base.metadata.create_all` for now), `pg_sessions` (session factory, one connection per session), `pg_seed` (inserts rows and commits them).
+- **Safety guard** — the fixtures drop, migrate and truncate tables, so they refuse any database whose name does not end in `_test`. The name is checked before connecting (on the database the driver will actually be given, so a `?database=` override counts) and again on `current_database()` after connecting. Without `TEST_DATABASE_URL` the tier skips.
+- **Fixtures** (`tests/pg/conftest.py`) — `pg_engine` (clean database per test; the schema is built once per run by the migration runner from an empty database), `pg_sessions` (session factory, one connection per session), `pg_seed` (inserts rows and commits them).
 - **Helpers** (`tests/pg/helpers.py`) — `make_machine` row builder; `Gate` and `gated` to hold a call at a chosen point while the test arranges an interleaving; `run_together` to start N callers at the same moment.
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI
-`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). Deploys stay manual.
+`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). Deploys stay manual.
 
 #### Integration Tests (4 tests — real Fly.io deployments)
 These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run. They run only with `make test-integration` (or `pytest -m integration`).
@@ -706,7 +746,7 @@ These tests create **real Fly machines**, deploy the Steel Browser image, and ex
 
 - [ ] **Successful Fly.io deployment** — `fly deploy` has been failing due to Depot remote builder connectivity issues. The app needs a clean deploy (try `fly deploy --local-only` or wait for Fly builder infra to stabilize).
 - [ ] **Steel Browser image on Fly** — The public image `ghcr.io/steel-dev/steel-browser-api:latest` is configured as the default. Verify it is accessible from your Fly org or push a copy to your Fly registry if needed.
-- [ ] **Database migrations (Alembic)** — The `alembic/` directory is referenced but not yet created. Currently tables are auto-created via `Base.metadata.create_all`. For production, set up proper Alembic migrations.
+- [x] **Database migrations (Alembic)** — Baseline revision plus migration runner that adopts a database created by the old `create_all` startup. See [Migrations](#migrations).
 - [x] **~~End-to-end testing with real Fly Machines~~** — 4 integration tests validate the full flow (create machine → start → health check → Steel session → proxy → release → stop → destroy) against the real Fly Machines API. Run with `pytest -m integration -v`.
 - [ ] **Browser app setup** — The `fleet-browsers` Fly app needs to be created. The Steel Browser image (`ghcr.io/steel-dev/steel-browser-api:latest`) exposes a health check at `/v1/health` on port 3000.
 
@@ -721,7 +761,7 @@ These tests create **real Fly machines**, deploy the Steel Browser image, and ex
 
 ### Low Priority — Nice to Have
 
-- [ ] **Alembic in deploy pipeline** — Add `release_command` in fly.toml or SSH-based migration step.
+- [x] **Alembic in deploy pipeline** — `release_command = "python -m app.db.migrate"` in `fly.toml`.
 - [ ] **Frontend error boundaries** — Unhandled React errors crash the whole dashboard.
 - [ ] **Machine detail page** — Click a machine to see state transition history, session history, and live Fly API state.
 - [ ] **Session viewer embedding** — Embed the Steel Browser `viewer_url` in an iframe for live session viewing in the dashboard.

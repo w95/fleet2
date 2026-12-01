@@ -20,7 +20,7 @@ TEST_DATABASE_URL := postgresql+asyncpg://fleet:fleet@localhost:$(FLEET_DB_PORT)
 # never selects the real-Fly tests, whatever the environment holds.
 UNIT_MARKERS := not integration and not postgres
 
-.PHONY: test test-pg test-integration pg-test-db lint dev dev-frontend build-frontend db-up db-down db-logs install install-frontend
+.PHONY: test test-pg test-integration pg-test-db migrate lint dev dev-frontend build-frontend db-up db-down db-logs install install-frontend
 
 install:
 	python3 -m venv $(VENV)
@@ -54,6 +54,11 @@ pg-test-db:
 		sleep 1; \
 	done; \
 	echo "could not create database $(PG_TEST_DB)" >&2; exit 1
+
+# Create or upgrade the schema of the database at DATABASE_URL (backend/.env
+# or the environment). The same runner is Fly's release command.
+migrate:
+	cd backend && $(PYTHON) -m app.db.migrate
 
 lint:
 	cd backend && $(PYTHON) -m py_compile app/main.py

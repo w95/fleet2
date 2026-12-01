@@ -27,6 +27,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY backend/app/ app/
 
+# Migrations, run by the release command: python -m app.db.migrate
+COPY backend/alembic.ini alembic.ini
+COPY backend/alembic/ alembic/
+
 # Copy the dashboard bundle built above
 COPY --from=frontend /frontend/dist/ ./static/
 

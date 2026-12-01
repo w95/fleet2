@@ -51,6 +51,19 @@ jobs:
       - name: Unit tests
         run: python -m pytest tests/ -v -m "not integration and not postgres"
 
+      # The release command, on the still-empty service database.
+      - name: Migrations from empty
+        env:
+          DATABASE_URL: postgresql+asyncpg://fleet:fleet@localhost:5432/fleet_test
+        run: python -m app.db.migrate
+
+      # Fails when the models and the migrations disagree, so a model
+      # change without a migration fails the build.
+      - name: Models match migrations
+        env:
+          DATABASE_URL: postgresql+asyncpg://fleet:fleet@localhost:5432/fleet_test
+        run: python -m alembic check
+
       # Same selection as `make test-pg`, against the service container.
       - name: Postgres tier
         env:
@@ -124,6 +137,20 @@ jobs:
           assert r.status_code == 200, r.status_code
           assert "<div id=\"root\">" in r.text, r.text[:500]
           print("dashboard served at /")
+          '
+
+      # The release command needs the Alembic files in the image. Resolving
+      # the revision history needs no database.
+      - name: Check the image carries the migrations
+        run: |
+          docker run --rm --network none fleet-control:ci python -c '
+          from alembic.script import ScriptDirectory
+          from app.db.migrate import alembic_config, baseline_metadata
+          script = ScriptDirectory.from_config(alembic_config("postgresql+asyncpg://unused/x"))
+          heads = script.get_heads()
+          assert len(heads) == 1, heads
+          assert len(baseline_metadata(script).tables) == 7
+          print("migrations in image, head", heads[0])
           '
 
       - name: Build proxy image

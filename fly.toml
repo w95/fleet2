@@ -4,6 +4,12 @@ primary_region = "iad"
 [build]
   dockerfile = "backend/Dockerfile"
 
+# Runs in a temporary machine, with the app's secrets, before the new version
+# starts. A non-zero exit stops the deploy and leaves the running version as
+# it is. See "Migrations" in README.md.
+[deploy]
+  release_command = "python -m app.db.migrate"
+
 [http_service]
   internal_port = 8080
   force_https = false
