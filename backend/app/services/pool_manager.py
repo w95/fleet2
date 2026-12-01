@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db import operations as ops
+from app.db import states
 from app.services.machine_service import MachineService
 from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
@@ -59,15 +60,19 @@ class PoolManager:
         session_id = secrets.token_hex(16)
 
         # Step 1: Try hot machine
-        machine = await ops.claim_hot_machine(db)
+        claim = await ops.claim_hot_machine(db, reason="session_claim")
+        machine = claim.machine if claim else None
 
         # Step 2: Fall back to cold machines (try up to 3)
         if not machine:
             last_error = None
             for _attempt in range(3):
-                cold = await ops.claim_cold_machine(db)
-                if not cold:
+                cold_claim = await ops.claim_cold_machine(
+                    db, reason="session_cold_start"
+                )
+                if not cold_claim:
                     break
+                cold, generation = cold_claim
                 start_time = datetime.utcnow()
                 try:
                     await self.machine_svc.start_machine(cold.id)
@@ -75,17 +80,35 @@ class PoolManager:
                         cold.id, "started", timeout=30
                     )
                     if not started:
-                        await ops.update_machine_pool(
-                            db, cold.id, "cold", "start_timeout"
+                        await ops.transition_machine(
+                            db,
+                            cold.id,
+                            states.COLD,
+                            {states.STARTING},
+                            expected_generation=generation,
+                            reason="start_timeout",
                         )
                         last_error = f"Machine {cold.id} failed to start in time"
                         logger.warning(last_error)
                         continue
 
-                    cold.pool = "assigned"
-                    await ops.record_state_transition(
-                        db, cold.id, "starting", "assigned", "session_claim"
+                    assigned = await ops.transition_machine(
+                        db,
+                        cold.id,
+                        states.ASSIGNED,
+                        {states.STARTING},
+                        expected_generation=generation,
+                        reason="session_claim",
                     )
+                    if not assigned.applied:
+                        # Someone else moved it on while it started; it is
+                        # not ours to hand out.
+                        last_error = (
+                            f"Machine {cold.id} changed state while starting "
+                            f"(now {assigned.from_state})"
+                        )
+                        logger.warning(last_error)
+                        continue
 
                     # Record boot metric
                     end_time = datetime.utcnow()
@@ -103,8 +126,13 @@ class PoolManager:
                 except Exception as e:
                     last_error = f"Failed to start cold machine {cold.id}: {e}"
                     logger.error(last_error)
-                    await ops.update_machine_pool(
-                        db, cold.id, "cold", f"start_failed: {e}"
+                    await ops.transition_machine(
+                        db,
+                        cold.id,
+                        states.COLD,
+                        {states.STARTING},
+                        expected_generation=generation,
+                        reason=f"start_failed: {e}",
                     )
 
         if not machine:
@@ -197,13 +225,21 @@ class PoolManager:
 
             try:
                 await self.machine_svc.stop_machine(machine_id)
-                await ops.update_machine_pool(
-                    db, machine_id, "cold", f"session_released: {reason}"
+                await ops.transition_machine(
+                    db,
+                    machine_id,
+                    states.COLD,
+                    {states.ASSIGNED},
+                    reason=f"session_released: {reason}",
                 )
             except Exception as e:
                 logger.error(f"Failed to stop machine {machine_id}: {e}")
-                await ops.update_machine_pool(
-                    db, machine_id, "destroy_queue", f"stop_failed: {e}"
+                await ops.transition_machine(
+                    db,
+                    machine_id,
+                    states.DESTROY_QUEUE,
+                    {states.ASSIGNED},
+                    reason=f"stop_failed: {e}",
                 )
 
             if machine:

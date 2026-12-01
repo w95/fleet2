@@ -66,6 +66,7 @@ class PoolStatusResponse(BaseModel):
     stopping: int = 0
     destroy_queue: int = 0
     destroying: int = 0
+    provisioning: int = 0
     paused: bool = False
 
 

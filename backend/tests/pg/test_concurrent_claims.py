@@ -34,8 +34,8 @@ async def _claim_concurrently(pg_sessions, claim, *, hold: bool) -> list[str | N
 
     async def one(_: int) -> str | None:
         async with pg_sessions() as db:
-            machine = await claim(db)
-            machine_id = machine.id if machine else None
+            claimed = await claim(db)
+            machine_id = claimed.machine.id if claimed else None
             if hold:
                 # A caller that blocks on another's row lock never gets here,
                 # so the barrier times out instead of hanging the run.

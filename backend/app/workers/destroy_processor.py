@@ -2,16 +2,14 @@
 
 import asyncio
 import logging
-from datetime import datetime
-from math import ceil
 
-from app.config import settings
+from app.db import states
 from app.db.engine import async_session_factory
 from app.db.operations import (
+    finalize_destroyed,
     pop_destroy_queue,
     record_pool_event,
-    record_state_transition,
-    update_machine_pool,
+    transition_machine,
 )
 from app.services.machine_service import MachineService
 
@@ -23,8 +21,9 @@ async def destroy_processor_loop(machine_svc: MachineService) -> None:
     while True:
         try:
             async with async_session_factory() as db:
-                machine = await pop_destroy_queue(db)
-                if machine:
+                claim = await pop_destroy_queue(db, reason="destroy_processor")
+                if claim:
+                    machine, generation = claim
                     try:
                         await machine_svc.destroy_machine(machine.id)
                         logger.info(f"Destroyed machine {machine.id}")
@@ -32,45 +31,41 @@ async def destroy_processor_loop(machine_svc: MachineService) -> None:
                         logger.error(
                             f"Failed to destroy machine {machine.id} via API: {e}"
                         )
-                        # Return to destroy_queue so we retry next cycle
-                        machine.pool = "destroy_queue"
+                        # Return to destroy_queue so we retry next cycle. The
+                        # fresh state_changed_at puts it behind the others.
+                        await transition_machine(
+                            db,
+                            machine.id,
+                            states.DESTROY_QUEUE,
+                            {states.DESTROYING},
+                            expected_generation=generation,
+                            reason=f"destroy_failed: {e}",
+                        )
                         await db.commit()
                         await asyncio.sleep(1)
                         continue
 
-                    # Fly API confirmed deletion — now finalize in DB
-                    now = datetime.utcnow()
-                    machine.destroyed_at = now
-
-                    # Accumulate any remaining hot-time before marking destroyed
-                    if machine.hot_since:
-                        elapsed = int((now - machine.hot_since).total_seconds())
-                        machine.total_hot_seconds = (machine.total_hot_seconds or 0) + elapsed
-                        machine.hot_since = None
-
-                    machine.pool = "destroyed"
-
-                    # Calculate cost based on actual running time (hot seconds)
-                    hot_secs = machine.total_hot_seconds or 0
-                    if hot_secs > 0:
-                        cost = ceil(hot_secs * (settings.hourly_rate / 3600) * 100)
-                        machine.cost_cents = cost
-                    else:
-                        machine.cost_cents = 0
-
-                    await record_state_transition(
+                    # Fly API confirmed deletion — now finalize in DB: close
+                    # the running time and compute the cost from it.
+                    result = await finalize_destroyed(
                         db,
                         machine.id,
-                        "destroying",
-                        "destroyed",
-                        "destroy_processor",
+                        {states.DESTROYING},
+                        expected_generation=generation,
+                        reason="destroy_processor",
                     )
-                    await record_pool_event(
-                        db,
-                        event_type="machine_destroyed",
-                        machine_id=machine.id,
-                        details=f"cost_cents={machine.cost_cents}",
-                    )
+                    if result.applied:
+                        await record_pool_event(
+                            db,
+                            event_type="machine_destroyed",
+                            machine_id=machine.id,
+                            details=f"cost_cents={machine.cost_cents}",
+                        )
+                    else:
+                        logger.warning(
+                            f"Machine {machine.id} destroyed on Fly but moved "
+                            f"to {result.from_state} meanwhile; not finalised"
+                        )
                     await db.commit()
         except Exception as e:
             logger.error(f"Destroy processor error: {e}")

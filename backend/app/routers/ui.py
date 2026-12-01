@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import verify_admin_token
+from app.db import states
 from app.db.engine import get_db
 from app.db.models import BootTimeMetric, Machine, PoolEvent, Session
 from app.db.operations import (
@@ -21,7 +22,7 @@ from app.db.operations import (
     list_machines,
     list_pool_events,
     list_sessions,
-    update_machine_pool,
+    transition_machine,
     update_session_status,
     upsert_pool_config,
 )
@@ -37,6 +38,26 @@ from app.services.machine_service import MachineService
 from app.services.pool_manager import PoolManager
 
 router = APIRouter(prefix="/api/ui", tags=["ui"])
+
+# States each admin machine action accepts. Everything a machine can be in
+# except provisioning (not set up yet) and the destroy path, which an admin
+# stop or start would otherwise pull a machine back out of.
+ADMIN_STOP_FROM = frozenset(
+    {states.COLD, states.STARTING, states.HOT, states.ASSIGNED, states.STOPPING}
+)
+ADMIN_START_FROM = ADMIN_STOP_FROM
+# Destroy accepts every state not already on the destroy path.
+ADMIN_DESTROY_FROM = states.NOT_DESTROYED - {states.DESTROY_QUEUE, states.DESTROYING}
+
+
+def _not_in_state(machine_id: str, found: str | None, accepted) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail=(
+            f"Machine {machine_id} is {found}; this action needs one of "
+            f"{', '.join(sorted(accepted))}"
+        ),
+    )
 
 _machine_svc: MachineService | None = None
 _pool_manager: PoolManager | None = None
@@ -89,6 +110,7 @@ async def dashboard(
             stopping=counts.get("stopping", 0),
             destroy_queue=counts.get("destroy_queue", 0),
             destroying=counts.get("destroying", 0),
+            provisioning=counts.get("provisioning", 0),
             paused=config.paused if config else False,
         ),
         active_sessions=len(active),
@@ -133,8 +155,14 @@ async def force_stop_machine(
     machine = await get_machine(db, machine_id)
     if not machine:
         raise HTTPException(status_code=404, detail="Machine not found")
+    if machine.pool not in ADMIN_STOP_FROM:
+        raise _not_in_state(machine_id, machine.pool, ADMIN_STOP_FROM)
     await _machine_svc.stop_machine(machine_id)
-    await update_machine_pool(db, machine_id, "cold", "admin_stop")
+    result = await transition_machine(
+        db, machine_id, states.COLD, ADMIN_STOP_FROM, reason="admin_stop"
+    )
+    if not result.applied:
+        raise _not_in_state(machine_id, result.from_state, ADMIN_STOP_FROM)
     return {"status": "stopped"}
 
 
@@ -149,8 +177,14 @@ async def force_start_machine(
     machine = await get_machine(db, machine_id)
     if not machine:
         raise HTTPException(status_code=404, detail="Machine not found")
+    if machine.pool not in ADMIN_START_FROM:
+        raise _not_in_state(machine_id, machine.pool, ADMIN_START_FROM)
     await _machine_svc.start_machine(machine_id)
-    await update_machine_pool(db, machine_id, "hot", "admin_start")
+    result = await transition_machine(
+        db, machine_id, states.HOT, ADMIN_START_FROM, reason="admin_start"
+    )
+    if not result.applied:
+        raise _not_in_state(machine_id, result.from_state, ADMIN_START_FROM)
     return {"status": "started"}
 
 
@@ -163,7 +197,15 @@ async def destroy_machine(
     machine = await get_machine(db, machine_id)
     if not machine:
         raise HTTPException(status_code=404, detail="Machine not found")
-    await update_machine_pool(db, machine_id, "destroy_queue", "admin_destroy")
+    result = await transition_machine(
+        db,
+        machine_id,
+        states.DESTROY_QUEUE,
+        ADMIN_DESTROY_FROM,
+        reason="admin_destroy",
+    )
+    if not result.applied:
+        raise _not_in_state(machine_id, result.from_state, ADMIN_DESTROY_FROM)
     return {"status": "queued_for_destroy"}
 
 
@@ -267,7 +309,13 @@ async def pause_pool(
             machine.session_id = None
         # Queue for destruction rather than marking destroyed immediately.
         # The destroy_processor handles the actual Fly API deletion.
-        await update_machine_pool(db, machine.id, "destroy_queue", "pool_stopped")
+        await transition_machine(
+            db,
+            machine.id,
+            states.DESTROY_QUEUE,
+            states.NOT_DESTROYED - {states.DESTROYING},
+            reason="pool_stopped",
+        )
 
     # Step 3: Also destroy any Fly machines that might not be in DB (orphans)
     destroyed = 0
