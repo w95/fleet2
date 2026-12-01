@@ -505,7 +505,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
 
 ### Pool sizing and the `pool_config` row
-`DESIRED_POOL_SIZE`, `WARM_POOL_MIN`, `MAX_BURST_SIZE`, `DEFAULT_REGION`, `MACHINE_SIZE` and `MACHINE_MEMORY_MB` seed the `pool_config` row once: migration 0002 inserts the row with their values at the time it runs, if the row does not exist yet (`browser_image` is left empty, `paused` false). From then on **the row wins**: the replenisher reads desired size, warm minimum, burst size and region from the row, and changing these variables has no effect until the row is changed or deleted. Pausing or resuming the pool has always created the row the same way; after the migration it always exists. `BROWSER_IMAGE` keeps applying for as long as the row's `browser_image` is empty, and `MACHINE_SIZE` is still read from the environment when machines are created.
+`DESIRED_POOL_SIZE`, `WARM_POOL_MIN`, `MAX_BURST_SIZE`, `DEFAULT_REGION`, `MACHINE_SIZE` and `MACHINE_MEMORY_MB` seed the `pool_config` row once: migration 0002 inserts the row with their values at the time it runs, if the row does not exist yet (`browser_image` is left empty, `paused` false). From then on **the row wins**: the replenisher reads desired size, warm minimum, burst size and region from the row, and changing these variables has no effect until the row is changed or deleted. Before this migration the row existed only if someone had paused or resumed the pool, and those endpoints created it with the model defaults (20, 5, 5, `iad`), not with the environment's values; such a row is kept as it is. After the migration the row always exists. `BROWSER_IMAGE` keeps applying for as long as the row's `browser_image` is empty, and `MACHINE_SIZE` is still read from the environment when machines are created.
 
 ---
 
@@ -572,13 +572,24 @@ What the runner does with the database at `DATABASE_URL`:
 
 | It finds | It does |
 |----------|---------|
-| A recognised revision in `alembic_version` | Upgrades to the newest revision |
+| The newest revision in `alembic_version` | Nothing: reports `current` |
+| An older revision this release knows | Upgrades to the newest revision |
 | No application tables | Creates the schema by upgrading from empty |
 | Application tables but no revision (no `alembic_version`, or an empty one), matching the baseline | Stamps baseline revision `0001` and upgrades, in one transaction. This adopts a database created by the old `create_all` startup with its data in place |
 | Application tables but no revision, differing from the baseline | Prints the differences and exits 3. Nothing is changed |
 | A revision this release does not know | Exits 4. Nothing is changed |
 
-The baseline comparison covers tables, columns, types, nullability, primary keys, indexes and foreign keys. Every migration runs with a 5-second `lock_timeout`; when a lock is not granted in time (for example behind a long worker transaction) the attempt is rolled back and retried, up to 5 attempts, then the runner exits 5. `python -m app.db.migrate --help` lists the options.
+The baseline comparison covers tables, columns, types, nullability, server defaults (each integer `id` with a SERIAL sequence must still be backed by a sequence owned by the column, or be an identity column; no other column may have a default), primary keys, indexes (columns, uniqueness, access method, ordering, operator class, collation, partial predicate, validity), foreign keys (columns, target, `ON DELETE`/`ON UPDATE` actions, match type, deferrability, validity), and anything else attached to a baseline table: unique, check or exclusion constraints, triggers, rules, row-level security and policies.
+
+Before it changes anything, the migration transaction takes a Postgres advisory lock, so only one runner migrates at a time, and reads the state again on its own connection. If it differs from what the first inspection saw (another runner got there first, or someone altered the schema in between), the runner exits 6 and nothing is changed. The lock timeout (5 seconds) is set inside that transaction, so it also holds behind a transaction-mode connection pooler. When a lock is not granted in time (for example behind a long worker transaction), or Postgres cancels the migration to break a deadlock, the attempt is rolled back and retried, up to 5 attempts, then the runner exits 5. `python -m app.db.migrate --help` lists the options.
+
+During a release that runs migration 0002:
+- **Do not pause or resume the pool while the release command runs.** The previous release's pause and resume read the `pool_config` row and insert it if it is missing. If the migration inserts the row in between, that one pause or resume request fails with a unique-key error and has to be repeated.
+- `machines` is altered last, so its exclusive lock is held only for the two `ALTER TABLE` statements and the version update, and the lock timeout bounds how long machine queries can queue behind it.
+
+Adopting an existing production database: the runner only adopts a database that matches the baseline exactly. An older live schema may lack `machines.hot_since` and `machines.total_hot_seconds` (added to the models after the first tables were created), or have them with a server default if they were added by hand. The runner then refuses (exit 3) and lists the differences; reconcile the schema by hand with the baseline (`backend/tests/pg/sql/create_all_f367f33.sql` shows it exactly) and deploy again.
+
+Downgrading below the baseline (`alembic downgrade base`) is refused: it would drop every table and its data.
 
 Changing the schema:
 ```bash
