@@ -38,10 +38,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Any, TypeVar
 from pathlib import Path
 
 from alembic import command
@@ -90,6 +92,10 @@ EXIT_SCHEMA_DRIFT = 3
 EXIT_UNKNOWN_REVISION = 4
 EXIT_LOCK_TIMEOUT = 5
 EXIT_STATE_CHANGED = 6
+EXIT_POSTCONDITION = 7
+
+# The catalog queries need Postgres 12 (pg_attribute.attgenerated).
+MIN_SERVER_VERSION = (12,)
 
 
 class MigrationError(Exception):
@@ -120,6 +126,42 @@ class StateChanged(MigrationError):
     """The database changed between inspection and migration. Nothing was changed."""
 
     exit_code = EXIT_STATE_CHANGED
+
+
+class PostconditionFailed(MigrationError):
+    """After migrating, the database was not at head with every model table
+    and column in place. The migration transaction was rolled back."""
+
+    exit_code = EXIT_POSTCONDITION
+
+
+class UnsupportedServer(MigrationError):
+    """The Postgres server is older than MIN_SERVER_VERSION. Nothing was changed."""
+
+    exit_code = EXIT_FAILED
+
+
+T = TypeVar("T")
+
+# A Postgres duration: a number with an optional unit (milliseconds without).
+_DURATION = re.compile(r"^\s*(\d+(?:\.\d*)?|\.\d+)\s*(us|ms|s|min|h|d)?\s*$")
+_MS_PER_UNIT = {None: 1.0, "us": 0.001, "ms": 1.0, "s": 1e3, "min": 6e4, "h": 3.6e6, "d": 8.64e7}
+
+
+def validate_lock_timeout(value: str) -> str:
+    """Return ``value`` if it is a lock timeout of at least 1ms.
+
+    Raises ValueError otherwise. A timeout of 0 (or one Postgres would round
+    to 0) disables the bound altogether, which the runner must never do.
+    """
+    match = _DURATION.match(value)
+    if not match:
+        raise ValueError(f"lock timeout {value!r} is not a Postgres duration such as 5s or 500ms")
+    if float(match[1]) * _MS_PER_UNIT[match[2]] < 1:
+        raise ValueError(
+            f"lock timeout {value!r} is below 1ms; Postgres treats 0 as no timeout at all"
+        )
+    return value.strip()
 
 
 @dataclass(frozen=True)
@@ -240,12 +282,18 @@ def metadata_snapshot(metadata: MetaData) -> dict[str, dict]:
     return snapshot
 
 
-_TABLE_SQL = text(
+# Each application table is resolved the way Postgres resolves the app's
+# unqualified names: by search-path visibility. Everything after works on the
+# resolved relation's OID (or its explicitly named schema), never on
+# current_schema(), which is only the first schema of the search path.
+_RESOLVE_SQL = text(
     """
-    SELECT c.oid, c.relkind::text AS relkind, c.relpersistence::text AS relpersistence,
+    SELECT t.name, c.oid, n.nspname AS schema,
+           c.relkind::text AS relkind, c.relpersistence::text AS relpersistence,
            c.relrowsecurity, c.relforcerowsecurity
-    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = current_schema() AND c.relname = :table
+    FROM unnest(CAST(:names AS text[])) AS t(name)
+    JOIN pg_class c ON c.oid = to_regclass(quote_ident(t.name))
+    JOIN pg_namespace n ON n.oid = c.relnamespace
     """
 )
 
@@ -307,7 +355,8 @@ _FOREIGN_KEYS_SQL = text(
                JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
                ORDER BY k.ord
            ) AS columns,
-           ref.relname AS referred_table,
+           con.confrelid AS referred_oid,
+           format('%I.%I', refns.nspname, ref.relname) AS referred_qualified,
            ARRAY(
                SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
                JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
@@ -321,6 +370,7 @@ _FOREIGN_KEYS_SQL = text(
            con.convalidated AS valid
     FROM pg_constraint con
     JOIN pg_class ref ON ref.oid = con.confrelid
+    JOIN pg_namespace refns ON refns.oid = ref.relnamespace
     WHERE con.conrelid = :oid AND con.contype = 'f'
     """
 )
@@ -343,6 +393,12 @@ _EXTRAS_SQL = text(
     FROM pg_rewrite WHERE ev_class = :oid AND rulename <> '_RETURN'
     UNION ALL
     SELECT 'policy ' || polname FROM pg_policy WHERE polrelid = :oid
+    UNION ALL
+    SELECT 'inheritance child ' || inhrelid::regclass::text
+    FROM pg_inherits WHERE inhparent = :oid
+    UNION ALL
+    SELECT 'inherits from ' || inhparent::regclass::text
+    FROM pg_inherits WHERE inhrelid = :oid
     """
 )
 
@@ -357,8 +413,16 @@ def _column_default(row) -> str | None:
     return row.default_expr
 
 
-def _table_snapshot(conn: Connection, inspector, name: str) -> dict:
-    table = conn.execute(_TABLE_SQL, {"table": name}).one()
+def resolve_tables(conn: Connection, names: Iterable[str]) -> dict[str, Any]:
+    """The relations the given unqualified names resolve to, as the app's
+    queries would resolve them; names that resolve to nothing are left out."""
+    rows = conn.execute(_RESOLVE_SQL, {"names": sorted(names)})
+    return {row.name: row for row in rows}
+
+
+def _table_snapshot(
+    conn: Connection, inspector, name: str, table, app_names_by_oid: dict[int, str]
+) -> dict:
     oid = table.oid
 
     defaults = {
@@ -382,9 +446,11 @@ def _table_snapshot(conn: Connection, inspector, name: str) -> dict:
                 "nullable": bool(column["nullable"]),
                 "default": defaults.get(column["name"]),
             }
-            for column in inspector.get_columns(name)
+            for column in inspector.get_columns(name, schema=table.schema)
         },
-        "primary_key": tuple(inspector.get_pk_constraint(name)["constrained_columns"]),
+        "primary_key": tuple(
+            inspector.get_pk_constraint(name, schema=table.schema)["constrained_columns"]
+        ),
         "indexes": {
             row.name: {
                 "columns": tuple(row.columns),
@@ -399,7 +465,10 @@ def _table_snapshot(conn: Connection, inspector, name: str) -> dict:
         "foreign_keys": sorted(
             (
                 tuple(row.columns),
-                row.referred_table,
+                # The application table itself, by OID; anything else under
+                # its qualified name, so that a same-named table elsewhere
+                # does not pass for it.
+                app_names_by_oid.get(row.referred_oid, row.referred_qualified),
                 tuple(row.referred_columns),
                 _fk_options(
                     _FK_ACTIONS.get(row.on_delete, row.on_delete),
@@ -417,10 +486,14 @@ def _table_snapshot(conn: Connection, inspector, name: str) -> dict:
 
 
 def database_snapshot(conn: Connection, tables: Iterable[str]) -> dict[str, dict]:
-    """Snapshot of those of ``tables`` that exist in the connected database."""
+    """Snapshot of those of ``tables`` that the search path resolves to."""
+    resolved = resolve_tables(conn, tables)
+    app_names_by_oid = {row.oid: name for name, row in resolved.items()}
     inspector = inspect(conn)
-    present = set(inspector.get_table_names())
-    return {name: _table_snapshot(conn, inspector, name) for name in sorted(present.intersection(tables))}
+    return {
+        name: _table_snapshot(conn, inspector, name, resolved[name], app_names_by_oid)
+        for name in sorted(resolved)
+    }
 
 
 def _describe_column(shape: dict) -> str:
@@ -518,13 +591,29 @@ class DatabaseState:
     schema: dict[str, dict]
 
 
+def _version_table_exists(conn: Connection) -> bool:
+    # Resolved like Alembic's own unqualified name for it.
+    return conn.execute(text(f"SELECT to_regclass('{VERSION_TABLE}') IS NOT NULL")).scalar_one()
+
+
+def _read_revisions(conn: Connection) -> tuple[str, ...] | None:
+    if not _version_table_exists(conn):
+        return None
+    rows = conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}"))
+    return tuple(sorted(row[0] for row in rows))
+
+
 def _read_state(conn: Connection, app_tables: set[str]) -> DatabaseState:
-    tables = set(inspect(conn).get_table_names())
-    revisions = None
-    if VERSION_TABLE in tables:
-        rows = conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}"))
-        revisions = tuple(sorted(row[0] for row in rows))
-    return DatabaseState(revisions=revisions, schema=database_snapshot(conn, app_tables))
+    return DatabaseState(revisions=_read_revisions(conn), schema=database_snapshot(conn, app_tables))
+
+
+def _require_supported_server(version_info: tuple | None) -> None:
+    if version_info is None or tuple(version_info[: len(MIN_SERVER_VERSION)]) < MIN_SERVER_VERSION:
+        found = ".".join(str(part) for part in version_info or ()) or "unknown"
+        raise UnsupportedServer(
+            f"Postgres {found} is not supported: the runner needs Postgres "
+            f"{'.'.join(map(str, MIN_SERVER_VERSION))} or newer. Nothing was changed."
+        )
 
 
 async def _inspect(
@@ -534,6 +623,8 @@ async def _inspect(
     engine = create_async_engine(url, poolclass=NullPool, connect_args=connect_args)
     try:
         async with engine.connect() as conn:
+            # Known from connecting; no statement has run in the transaction yet.
+            _require_supported_server(conn.dialect.server_version_info)
             if read_only:
                 # The transaction's first statement: from here on the server
                 # refuses any write in it. It is rolled back on exit anyway.
@@ -578,6 +669,76 @@ def _revalidator(expected: DatabaseState, app_tables: set[str]) -> Callable[[Con
     return revalidate
 
 
+def _before_migrations(expected: DatabaseState, app_tables: set[str]) -> Callable[[Connection], None]:
+    """What alembic/env.py runs after the advisory lock, before any migration.
+
+    Re-validates the state, then takes the locks the version update at the
+    end of the transaction will need, on the table and its row. Any wait for
+    them, and any lock timeout, then happens before machines is altered, so
+    nothing queues behind the exclusive lock on machines while the runner
+    waits for the version table.
+    """
+    revalidate = _revalidator(expected, app_tables)
+
+    def before(conn: Connection) -> None:
+        revalidate(conn)
+        if _version_table_exists(conn):
+            conn.execute(text(f"LOCK TABLE {VERSION_TABLE} IN ROW EXCLUSIVE MODE"))
+            conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE} FOR UPDATE"))
+
+    return before
+
+
+def _postcondition(script: ScriptDirectory) -> Callable[[Connection], None]:
+    """What alembic/env.py runs after the migrations, before committing.
+
+    Raises PostconditionFailed, rolling the whole transaction back, unless
+    the recorded revision is the head and every table and column the models
+    define exists with the expected type and nullability. Anything extra (an
+    index, a column) is not checked here, so it never blocks a deploy.
+    """
+    heads = tuple(sorted(script.get_heads()))
+    expected = metadata_snapshot(Base.metadata)
+
+    def verify(conn: Connection) -> None:
+        problems: list[str] = []
+        revisions = _read_revisions(conn)
+        if revisions != heads:
+            problems.append(
+                f"{VERSION_TABLE} is {_describe_revisions(revisions)}, expected {', '.join(heads)}"
+            )
+
+        resolved = resolve_tables(conn, expected)
+        inspector = inspect(conn)
+        for table, shape in sorted(expected.items()):
+            if table not in resolved:
+                problems.append(f"table {table} is missing")
+                continue
+            actual = {
+                column["name"]: (column["type"].compile(dialect=conn.dialect), bool(column["nullable"]))
+                for column in inspector.get_columns(table, schema=resolved[table].schema)
+            }
+            for column, want in sorted(shape["columns"].items()):
+                wanted = (want["type"], want["nullable"])
+                have = actual.get(column)
+                if have is None:
+                    problems.append(f"column {table}.{column} is missing")
+                elif have != wanted:
+                    problems.append(
+                        f"column {table}.{column} is {have[0]} {'NULL' if have[1] else 'NOT NULL'}, "
+                        f"expected {wanted[0]} {'NULL' if wanted[1] else 'NOT NULL'}"
+                    )
+
+        if problems:
+            raise PostconditionFailed(
+                "after the migrations ran, the database did not have the schema they should "
+                "produce; the transaction was rolled back and nothing was changed.\n"
+                + "\n".join(f"  - {line}" for line in problems)
+            )
+
+    return verify
+
+
 def _describe_revisions(revisions: tuple[str, ...] | None) -> str:
     if revisions is None:
         return "absent"
@@ -605,9 +766,15 @@ def baseline_metadata(script: ScriptDirectory) -> MetaData:
     return script.get_revision(BASELINE_REVISION).module.baseline_metadata()
 
 
-def _upgrade(config: Config, revalidate: Callable[[Connection], None], stamp: str | None) -> None:
+def _upgrade(
+    config: Config,
+    before: Callable[[Connection], None],
+    after: Callable[[Connection], None],
+    stamp: str | None,
+) -> None:
     """alembic upgrade head, with the runner's checks inside its transaction."""
-    config.attributes["revalidate"] = revalidate
+    config.attributes["before_migrations"] = before
+    config.attributes["after_migrations"] = after
     if stamp:
         # alembic/env.py stamps inside the upgrade's transaction, so if the
         # upgrade fails the database is left unversioned, exactly as found.
@@ -615,7 +782,8 @@ def _upgrade(config: Config, revalidate: Callable[[Connection], None], stamp: st
     try:
         command.upgrade(config, "head")
     finally:
-        config.attributes.pop("revalidate", None)
+        config.attributes.pop("before_migrations", None)
+        config.attributes.pop("after_migrations", None)
         config.attributes.pop("stamp_before_upgrade", None)
 
 
@@ -682,29 +850,41 @@ def _migrate_once(config: Config, script: ScriptDirectory, database_url: str, lo
 
     if plan.action != "current":
         stamp = BASELINE_REVISION if plan.action == "adopted" else None
-        _upgrade(config, _revalidator(state, app_tables), stamp=stamp)
+        _upgrade(
+            config,
+            _before_migrations(state, app_tables),
+            _postcondition(script),
+            stamp=stamp,
+        )
     return plan.action
 
 
-def check(database_url: str, *, lock_timeout: str = LOCK_TIMEOUT) -> Plan:
-    """What a real run would do with the database, without changing it.
+def check(
+    database_url: str,
+    *,
+    lock_timeout: str = LOCK_TIMEOUT,
+    attempts: int = MAX_ATTEMPTS,
+    retry_delay: float = RETRY_DELAY,
+) -> Plan:
+    """An initial classification: what a real run would do with the database
+    as it is now, without changing it.
 
-    Reads the database once, in a read-only transaction, and classifies it
-    exactly as ``migrate`` does. Never calls Alembic, never takes the
-    migration lock. Raises SchemaDrift or UnknownRevision as a real run
-    would, and LockTimeout if the read itself waited too long for a lock.
+    Reads the database in a read-only transaction and classifies it exactly
+    as ``migrate`` does, retrying a read blocked by a lock the same way.
+    Never calls Alembic, never takes the migration lock. It does not prove
+    that a real run has the rights to alter tables, or that it will not meet
+    lock contention. Raises SchemaDrift or UnknownRevision as a real run
+    would, and LockTimeout when every read waited too long for a lock.
     """
+    lock_timeout = validate_lock_timeout(lock_timeout)
     script = ScriptDirectory.from_config(alembic_config(database_url, lock_timeout))
     baseline = baseline_metadata(script)
-    try:
-        state = asyncio.run(
-            _inspect(database_url, lock_timeout, _app_tables(baseline), read_only=True)
-        )
-    except DBAPIError as exc:
-        reason = _retry_reason(exc)
-        if reason is None:
-            raise
-        raise LockTimeout(f"{reason} while reading the database. Nothing was changed.") from exc
+    app_tables = _app_tables(baseline)
+
+    def read() -> DatabaseState:
+        return asyncio.run(_inspect(database_url, lock_timeout, app_tables, read_only=True))
+
+    state, _ = _with_retries(read, lock_timeout=lock_timeout, attempts=attempts, retry_delay=retry_delay)
     return _plan(state, script, baseline)
 
 
@@ -731,13 +911,29 @@ def migrate(
     Synchronous: it starts event loops of its own, so call it from a thread
     when an event loop is already running.
     """
+    lock_timeout = validate_lock_timeout(lock_timeout)
     config = alembic_config(database_url, lock_timeout)
     script = ScriptDirectory.from_config(config)
 
+    action, attempt = _with_retries(
+        lambda: _migrate_once(config, script, database_url, lock_timeout),
+        lock_timeout=lock_timeout,
+        attempts=attempts,
+        retry_delay=retry_delay,
+    )
+    return MigrationResult(action=action, attempts=attempt)
+
+
+def _with_retries(
+    operation: Callable[[], T], *, lock_timeout: str, attempts: int, retry_delay: float
+) -> tuple[T, int]:
+    """Run ``operation``, again after a lock timeout or deadlock, up to
+    ``attempts`` times. Returns its result and the attempt that succeeded."""
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
     for attempt in range(1, attempts + 1):
         try:
-            action = _migrate_once(config, script, database_url, lock_timeout)
-            return MigrationResult(action=action, attempts=attempt)
+            return operation(), attempt
         except DBAPIError as exc:
             reason = _retry_reason(exc)
             if reason is None:
@@ -758,8 +954,7 @@ def migrate(
                 delay,
             )
             time.sleep(delay)
-
-    raise MigrationError("attempts must be at least 1")
+    raise AssertionError("unreachable")
 
 
 def _redacted(database_url: str) -> str:
@@ -769,10 +964,12 @@ def _redacted(database_url: str) -> str:
         return "<unparseable DATABASE_URL>"
 
 
-def _run_check(database_url: str, lock_timeout: str) -> int:
+def _run_check(database_url: str, lock_timeout: str, attempts: int, retry_delay: float) -> int:
     logger.info("checking %s (read-only: nothing will be changed)", _redacted(database_url))
     try:
-        plan = check(database_url, lock_timeout=lock_timeout)
+        plan = check(
+            database_url, lock_timeout=lock_timeout, attempts=attempts, retry_delay=retry_delay
+        )
     except MigrationError as exc:
         logger.error("%s", exc)
         logger.error("check: a real run would stop here (exit %d)", exc.exit_code)
@@ -785,6 +982,13 @@ def _run_check(database_url: str, lock_timeout: str) -> int:
     return EXIT_OK
 
 
+def _lock_timeout_argument(value: str) -> str:
+    try:
+        return validate_lock_timeout(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m app.db.migrate",
@@ -793,7 +997,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--lock-timeout",
         default=LOCK_TIMEOUT,
-        help=f"Postgres lock_timeout for each attempt (default {LOCK_TIMEOUT})",
+        type=_lock_timeout_argument,
+        help=f"Postgres lock_timeout for each attempt, at least 1ms (default {LOCK_TIMEOUT})",
     )
     parser.add_argument(
         "--attempts",
@@ -812,7 +1017,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="only inspect, in a read-only transaction, and report what a real run would "
         "do; change nothing. Exits 0 if a real run would go ahead, 3 on schema drift, "
-        "4 on an unknown revision, 5 if the read waited too long for a lock",
+        "4 on an unknown revision, 5 if every read waited too long for a lock. Retries "
+        "a blocked read like a real run",
     )
     args = parser.parse_args(argv)
     if args.attempts < 1:
@@ -825,7 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
 
     database_url = settings.database_url
     if args.check:
-        return _run_check(database_url, args.lock_timeout)
+        return _run_check(database_url, args.lock_timeout, args.attempts, args.retry_delay)
 
     logger.info("migrating %s", _redacted(database_url))
     try:

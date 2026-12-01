@@ -15,12 +15,13 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from alembic import command
+import sqlalchemy as sa
+from alembic import command, op
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import text
-from sqlalchemy.engine import URL
+from sqlalchemy import event, text
+from sqlalchemy.engine import URL, Engine
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -29,8 +30,11 @@ from app.db.migrate import (
     MIGRATION_LOCK_KEY,
     LockTimeout,
     MigrationResult,
+    PostconditionFailed,
     StateChanged,
+    UnsupportedServer,
     alembic_config,
+    check,
     migrate,
 )
 from app.db.models import Base
@@ -250,14 +254,65 @@ async def test_identity_primary_key_is_accepted_for_adoption(scratch_url):
     _assert_old_rows_intact(before, await table_rows(scratch_url))
 
 
+# --- Non-default search path ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "start, action",
+    [("old", "adopted"), ("old-empty-version-table", "adopted"), ("baseline", "upgraded")],
+)
+async def test_tables_are_found_through_the_search_path(scratch_url, start, action):
+    """The tables are in public, behind an empty schema earlier in the path."""
+    if start == "baseline":
+        await _alembic(scratch_url, command.upgrade, BASELINE)
+    else:
+        await _create_old_schema(scratch_url)
+        if start == "old-empty-version-table":
+            await execute_script(scratch_url, EMPTY_VERSION_TABLE)
+    before = await table_rows(scratch_url)
+    # Affects connections made from now on, the runner's included.
+    await execute_script(
+        scratch_url,
+        "CREATE SCHEMA frontline;"
+        f"ALTER DATABASE {scratch_url.database} SET search_path = frontline, public",
+    )
+
+    checked = await _cli(scratch_url, "--check")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert checked.stderr.strip().endswith(f"check: {action}"), checked.stderr
+
+    result = await _migrate(scratch_url)
+
+    assert result == MigrationResult(action=action, attempts=1)
+    schemas = {
+        row["tablename"]: row["schemaname"]
+        for row in await fetch(
+            scratch_url,
+            "SELECT schemaname, tablename FROM pg_tables "
+            "WHERE schemaname IN ('public', 'frontline')",
+        )
+    }
+    # Unqualified CREATEs land in the first schema of the path; an existing
+    # version table is used where it is.
+    assert schemas["worker_leases"] == "frontline"
+    assert schemas["alembic_version"] == ("frontline" if start == "old" else "public")
+    assert schemas["machines"] == "public"
+    assert await fetch(scratch_url, "SELECT version_num FROM alembic_version") == [
+        {"version_num": HEAD}
+    ]
+    if start != "baseline":
+        _assert_old_rows_intact(before, await table_rows(scratch_url))
+    assert (await _migrate(scratch_url)).action == "current"
+
+
 # --- 4. Drift ---------------------------------------------------------------
 
-def _recreate_transitions_fk(options: str) -> str:
+def _recreate_transitions_fk(options: str, target: str = "machines") -> str:
     name = "machine_state_transitions_machine_id_fkey"
     return (
         f"ALTER TABLE machine_state_transitions DROP CONSTRAINT {name};"
         f"ALTER TABLE machine_state_transitions ADD CONSTRAINT {name} "
-        f"FOREIGN KEY (machine_id) REFERENCES machines(id) {options}"
+        f"FOREIGN KEY (machine_id) REFERENCES {target}(id) {options}"
     )
 
 
@@ -402,6 +457,31 @@ DRIFTS = {
     "unlogged-table": (
         "ALTER TABLE boot_time_metrics SET UNLOGGED",
         "unexpected persistence 'u' instead of a permanent table on boot_time_metrics",
+    ),
+    # A foreign key to a same-named table in another schema.
+    "fk-other-schema": (
+        "CREATE SCHEMA archive;"
+        "CREATE TABLE archive.machines (id varchar(50) PRIMARY KEY);"
+        "TRUNCATE machine_state_transitions;" + _recreate_transitions_fk("", "archive.machines"),
+        "unexpected foreign key on machine_state_transitions: "
+        "(machine_id) REFERENCES archive.machines(id) ",
+    ),
+    # Inheritance and partitioning.
+    "inheritance-child": (
+        "CREATE TABLE machines_archive () INHERITS (machines)",
+        "unexpected inheritance child machines_archive on machines",
+    ),
+    "inherits-from-parent": (
+        "CREATE TABLE events_base (details text); ALTER TABLE pool_events INHERIT events_base",
+        "unexpected inherits from events_base on pool_events",
+    ),
+    "partitioned-table": (
+        "DROP TABLE pool_events;"
+        "CREATE TABLE pool_events (id serial NOT NULL, event_type varchar(50) NOT NULL, "
+        "machine_id varchar(50), session_id varchar(50), details text, "
+        "created_at timestamp NOT NULL, PRIMARY KEY (id)) PARTITION BY RANGE (id);"
+        "CREATE INDEX ix_pool_events_event_type ON pool_events (event_type)",
+        "unexpected relation kind 'p' instead of an ordinary table on pool_events",
     ),
 }
 
@@ -654,7 +734,7 @@ async def test_lock_never_released_makes_the_cli_exit_5(scratch_url):
 # --- Locks beyond the first ALTER -------------------------------------------
 
 
-async def test_lock_on_version_table_blocks_the_stamp_and_rolls_back(
+async def test_lock_on_version_table_stops_the_adoption(
     scratch_url, first_failed_attempt
 ):
     await _create_old_schema(scratch_url)
@@ -671,20 +751,19 @@ async def test_lock_on_version_table_blocks_the_stamp_and_rolls_back(
         "LOCK TABLE alembic_version IN SHARE MODE",
     )
 
-    assert "INSERT INTO alembic_version" in str(first_failed_attempt.errors[0])
+    assert "LOCK TABLE alembic_version" in str(first_failed_attempt.errors[0])
     assert result.action == "adopted"
     assert result.attempts >= 2
     assert await revisions(scratch_url) == [HEAD]
 
 
-async def test_failure_at_the_final_version_update_rolls_everything_back(
+async def test_locked_version_row_stops_the_upgrade_before_it_changes_anything(
     scratch_url, first_failed_attempt
 ):
     await _alembic(scratch_url, command.upgrade, BASELINE)
     before = await database_picture(scratch_url)
 
-    async def nothing_left_behind():
-        # The seed, the new table and both ALTERs had all run.
+    async def nothing_changed():
         await _assert_still_at_baseline(scratch_url)
         assert await fetch(scratch_url, "SELECT * FROM pool_config") == []
         assert await database_picture(scratch_url) == before
@@ -692,15 +771,208 @@ async def test_failure_at_the_final_version_update_rolls_everything_back(
     result = await _migrate_while_locked_then_release(
         scratch_url,
         first_failed_attempt,
-        nothing_left_behind,
+        nothing_changed,
         "SELECT * FROM alembic_version FOR UPDATE",
     )
 
-    assert "UPDATE alembic_version" in str(first_failed_attempt.errors[0])
+    assert "FROM alembic_version FOR UPDATE" in str(first_failed_attempt.errors[0])
     assert result.action == "upgraded"
     assert result.attempts >= 2
     assert await revisions(scratch_url) == [HEAD]
     assert len(await fetch(scratch_url, "SELECT * FROM pool_config")) == 1
+
+
+# id: (database at 0001 or unversioned with an empty version table, blocker)
+VERSION_TABLE_BLOCKERS = {
+    "adoption-table-lock": ("old", "LOCK TABLE alembic_version IN SHARE MODE"),
+    "upgrade-table-lock": ("baseline", "LOCK TABLE alembic_version IN SHARE MODE"),
+    "upgrade-row-lock": ("baseline", "SELECT * FROM alembic_version FOR UPDATE"),
+}
+
+
+@pytest.mark.parametrize(
+    "start, blocker", VERSION_TABLE_BLOCKERS.values(), ids=VERSION_TABLE_BLOCKERS.keys()
+)
+async def test_waiting_on_the_version_table_holds_nothing_on_machines(
+    scratch_url, start, blocker
+):
+    if start == "baseline":
+        await _alembic(scratch_url, command.upgrade, BASELINE)
+    else:
+        await _create_old_schema(scratch_url)
+        await execute_script(scratch_url, EMPTY_VERSION_TABLE)
+
+    async with _holding(scratch_url, blocker) as release:
+        async with _runner_thread(scratch_url, lock_timeout="10s", attempts=1) as run:
+            try:
+                await _wait_until_lock_wait(scratch_url, "a.query LIKE '%alembic_version%'")
+                held = await fetch(
+                    scratch_url,
+                    "SELECT l.mode FROM pg_locks l "
+                    "WHERE l.relation = 'public.machines'::regclass AND l.pid IN "
+                    "(SELECT pid FROM pg_locks WHERE NOT granted)",
+                )
+                assert held == []
+                async with connect(scratch_url) as reader:
+                    await reader.execute(text("SET LOCAL statement_timeout = '2s'"))
+                    await reader.execute(text("SELECT * FROM machines"))
+                assert not run.done()
+            finally:
+                await release()
+
+    assert run.result().attempts == 1
+    assert await revisions(scratch_url) == [HEAD]
+
+
+# --- Postcondition -----------------------------------------------------------
+
+
+async def test_rewritten_stamp_that_skips_a_migration_is_rolled_back(scratch_url):
+    """A trigger turns the stamp of 0001 into 0002, so 0002 never runs."""
+    await _create_old_schema(scratch_url)
+    await execute_script(
+        scratch_url,
+        f"{EMPTY_VERSION_TABLE};"
+        "CREATE FUNCTION skip_ahead() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN NEW.version_num := '0002'; RETURN NEW; END $$;"
+        "CREATE TRIGGER tr_skip BEFORE INSERT ON alembic_version "
+        "FOR EACH ROW EXECUTE FUNCTION skip_ahead()",
+    )
+    before = await database_picture(scratch_url)
+
+    completed = await _cli(scratch_url)
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 7, output
+    assert "table worker_leases is missing" in output
+    assert "column machines.generation is missing" in output
+    assert "column machines.state_changed_at is missing" in output
+    assert await database_picture(scratch_url) == before
+
+
+def _lose_column(monkeypatch) -> None:
+    add_column = op.add_column
+
+    def skipping(table, column, **kwargs):
+        if column.name != "generation":
+            add_column(table, column, **kwargs)
+
+    monkeypatch.setattr(op, "add_column", skipping)
+
+
+def _lose_table(monkeypatch) -> None:
+    monkeypatch.setattr(op, "create_table", lambda *args, **kwargs: None)
+
+
+def _change_column(name: str, **changes):
+    def apply(monkeypatch) -> None:
+        add_column = op.add_column
+
+        def altered(table, column, **kwargs):
+            if column.name == name:
+                column = sa.Column(
+                    name,
+                    changes.get("type_", column.type),
+                    nullable=changes.get("nullable", column.nullable),
+                    server_default=column.server_default,
+                )
+            add_column(table, column, **kwargs)
+
+        monkeypatch.setattr(op, "add_column", altered)
+
+    return apply
+
+
+def _lose_revision(monkeypatch) -> None:
+    postcondition = runner._postcondition
+
+    def rewound(script):
+        verify = postcondition(script)
+
+        def after(conn):
+            conn.execute(text("UPDATE alembic_version SET version_num = '0001'"))
+            verify(conn)
+
+        return after
+
+    monkeypatch.setattr(runner, "_postcondition", rewound)
+
+
+# id: (how the migration is made to go wrong, what the error must name)
+BROKEN_MIGRATIONS = {
+    "column-skipped": (_lose_column, "column machines.generation is missing"),
+    "table-skipped": (_lose_table, "table worker_leases is missing"),
+    "wrong-type": (
+        _change_column("state_changed_at", type_=sa.Text()),
+        "column machines.state_changed_at is TEXT NULL, "
+        "expected TIMESTAMP WITHOUT TIME ZONE NULL",
+    ),
+    "wrong-nullability": (
+        _change_column("generation", nullable=True),
+        "column machines.generation is INTEGER NULL, expected INTEGER NOT NULL",
+    ),
+    "revision-not-head": (_lose_revision, "alembic_version is 0001, expected 0002"),
+}
+
+
+@pytest.mark.parametrize(
+    "sabotage, named", BROKEN_MIGRATIONS.values(), ids=BROKEN_MIGRATIONS.keys()
+)
+async def test_migration_that_does_not_produce_the_schema_is_rolled_back(
+    scratch_url, monkeypatch, sabotage, named
+):
+    await _alembic(scratch_url, command.upgrade, BASELINE)
+    before = await database_picture(scratch_url)
+    sabotage(monkeypatch)
+
+    with pytest.raises(PostconditionFailed) as raised:
+        await _migrate(scratch_url)
+
+    assert raised.value.exit_code == 7
+    assert named in str(raised.value)
+    assert await database_picture(scratch_url) == before
+
+
+async def test_extra_index_and_column_do_not_fail_the_postcondition(scratch_url):
+    await _alembic(scratch_url, command.upgrade, BASELINE)
+    await execute_script(
+        scratch_url,
+        "CREATE INDEX ix_operator ON machines (region);"
+        "ALTER TABLE sessions ADD COLUMN note text",
+    )
+
+    completed = await _cli(scratch_url)
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert await revisions(scratch_url) == [HEAD]
+    assert "generation" in await column_names(scratch_url, "machines")
+    assert "note" in await column_names(scratch_url, "sessions")
+
+
+# --- Unsupported server ------------------------------------------------------
+
+
+@pytest.mark.parametrize("call", [migrate, check], ids=["migrate", "check"])
+async def test_old_server_is_refused_before_any_statement(scratch_url, monkeypatch, call):
+    await _create_old_schema(scratch_url)
+    before = await database_picture(scratch_url)
+    # As if the server were older than the minimum.
+    monkeypatch.setattr(runner, "MIN_SERVER_VERSION", (999,))
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        with pytest.raises(UnsupportedServer, match="is not supported") as raised:
+            await asyncio.wait_for(asyncio.to_thread(call, _dsn(scratch_url)), TIMEOUT)
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+
+    assert raised.value.exit_code == 1
+    assert statements == []
+    assert await database_picture(scratch_url) == before
 
 
 # --- machines is locked last, and deadlocks are retried ---------------------

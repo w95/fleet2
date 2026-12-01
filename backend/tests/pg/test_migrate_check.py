@@ -160,11 +160,55 @@ async def test_check_that_cannot_read_in_time_exits_5(scratch_url):
     await _at_baseline(scratch_url)
 
     async with _holding(scratch_url, "LOCK TABLE alembic_version IN ACCESS EXCLUSIVE MODE"):
-        completed = await _cli(scratch_url, "--check", "--lock-timeout", "300ms")
+        completed = await _cli(
+            scratch_url,
+            "--check",
+            "--lock-timeout", "300ms",
+            "--attempts", "3",
+            "--retry-delay", "0.05",
+        )
 
     output = completed.stdout + completed.stderr
     assert completed.returncode == LockTimeout.exit_code == 5, output
+    assert "attempt 1 of 3" in output
+    assert "attempt 2 of 3" in output
+    assert "any of 3 attempts" in output
     _assert_last_line(output, "check: a real run would stop here (exit 5)")
+
+
+async def test_check_retries_a_blocked_read_and_then_succeeds(scratch_url, monkeypatch):
+    await _at_baseline(scratch_url)
+    inspect_database = runner._inspect
+    loop = asyncio.get_running_loop()
+    first_failure = asyncio.Event()
+    reads = []
+
+    async def reporting(*args, **kwargs):
+        reads.append(None)
+        try:
+            return await inspect_database(*args, **kwargs)
+        except Exception:
+            loop.call_soon_threadsafe(first_failure.set)
+            raise
+
+    monkeypatch.setattr(runner, "_inspect", reporting)
+
+    async with _holding(
+        scratch_url, "LOCK TABLE alembic_version IN ACCESS EXCLUSIVE MODE"
+    ) as release:
+        run = asyncio.create_task(
+            asyncio.to_thread(
+                check, _dsn(scratch_url), lock_timeout="300ms", attempts=20, retry_delay=0.05
+            )
+        )
+        try:
+            await asyncio.wait_for(first_failure.wait(), 10)
+        finally:
+            await release()
+            await asyncio.wait({run}, timeout=TIMEOUT)
+
+    assert run.result().action == "upgraded"
+    assert len(reads) >= 2
 
 
 # --- 2. The operator's workflow ----------------------------------------------

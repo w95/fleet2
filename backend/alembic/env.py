@@ -3,7 +3,7 @@
 The database URL is DATABASE_URL (app settings), normalised exactly as the
 app normalises it (app/db/url.py). The migration runner (app.db.migrate)
 passes its own URL and lock timeout through ``config.attributes`` instead,
-with a check to run inside the migration transaction.
+with checks to run inside the migration transaction.
 
 Every migration transaction starts the same way, before it touches any
 table, the version table included:
@@ -14,7 +14,11 @@ table, the version table included:
    to the transaction, it holds behind a transaction-mode pooler too;
 2. a transaction-level advisory lock, so that only one migration runs at a
    time;
-3. the runner's check that the database is still as it first found it.
+3. the runner's check that the database is still as it first found it,
+   which also takes the version table's locks before anything is altered.
+
+After the migrations and before the commit, the runner's postcondition
+checks the result; if it fails, the whole transaction rolls back.
 """
 
 import asyncio
@@ -78,9 +82,9 @@ def do_run_migrations(connection):
         connection.execute(
             text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY}
         )
-        revalidate = config.attributes.get("revalidate")
-        if revalidate is not None:
-            revalidate(connection)
+        before = config.attributes.get("before_migrations")
+        if before is not None:
+            before(connection)
 
         # Adoption (set by the runner): record the baseline in the same
         # transaction as the upgrade, so a failed upgrade leaves the database
@@ -89,6 +93,10 @@ def do_run_migrations(connection):
         if stamp:
             context.get_context().stamp(context.script, stamp)
         context.run_migrations()
+
+        after = config.attributes.get("after_migrations")
+        if after is not None:
+            after(connection)
 
 
 async def run_async_migrations() -> None:
