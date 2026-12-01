@@ -15,12 +15,14 @@ from app.db.operations import (
     get_machine,
     get_pool_config,
     get_session,
+    is_lock_timeout,
     list_machines,
     list_sessions,
     lock_pool_config,
     pop_destroy_queue,
     record_pool_event,
     record_state_transition,
+    set_lock_timeout,
     transition_machine,
     update_session_status,
     upsert_pool_config,
@@ -256,3 +258,42 @@ async def test_upsert_pool_config_updates_the_row(db_session):
 
     config = await get_pool_config(db_session)
     assert (config.paused, config.warm_pool_min) == (True, 3)
+
+
+# ---------------------------------------------------------------------------
+# Lock waits (the Postgres side is in tests/pg/)
+# ---------------------------------------------------------------------------
+
+
+class _PgError(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+def _wrapped(sqlstate: str, how: str) -> Exception:
+    outer = Exception("wrapped")
+    if how == "orig":
+        outer.orig = _PgError(sqlstate)
+    elif how == "cause":
+        outer.__cause__ = _PgError(sqlstate)
+    else:
+        outer.orig = Exception("dbapi")
+        outer.orig.__cause__ = _PgError(sqlstate)
+    return outer
+
+
+@pytest.mark.parametrize("how", ["orig", "cause", "orig-then-cause"])
+def test_is_lock_timeout_looks_through_wrappers(how):
+    assert is_lock_timeout(_wrapped("55P03", how))
+    assert not is_lock_timeout(_wrapped("23505", how))
+
+
+def test_is_lock_timeout_on_other_errors():
+    assert is_lock_timeout(_PgError("55P03"))
+    assert not is_lock_timeout(RuntimeError("lock timeout"))
+    assert not is_lock_timeout(TimeoutError())
+
+
+async def test_set_lock_timeout_does_nothing_on_sqlite(db_session):
+    await set_lock_timeout(db_session)

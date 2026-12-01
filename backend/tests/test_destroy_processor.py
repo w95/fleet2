@@ -1,6 +1,7 @@
 """The destroy processor: pop and commit, delete with nothing open, finalise
 guarded on the pop's generation."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,7 +10,7 @@ import pytest_asyncio
 from sqlalchemy import update
 
 from app.db.models import Machine
-from app.workers import destroy_processor
+from app.workers import destroy_processor, phases
 from app.workers.destroy_processor import process_one
 from tests.worker_support import (
     ago,
@@ -20,6 +21,8 @@ from tests.worker_support import (
     fly_service,
     machine,
     row,
+    session,
+    session_row,
     sessions_for,
     transitions,
 )
@@ -194,3 +197,128 @@ async def test_the_loop_processes_one_machine_per_step(factory, monkeypatch):
 
     svc.destroy_machine.assert_awaited_once()
     assert sleeps == [destroy_processor.INTERVAL_SECONDS]
+
+
+# ---------------------------------------------------------------------------
+# A claim lost, or a phase out of time
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "takeover",
+    [dict(pool="destroy_queue"), dict(generation=9), dict(pool="cold", generation=9)],
+    ids=["other-state-same-generation", "same-state-other-generation", "both"],
+)
+async def test_a_pop_taken_over_before_the_delete_sends_nothing(
+    factory, monkeypatch, caplog, takeover
+):
+    await commit(factory, machine("m1", "destroy_queue"))
+    real = phases.read_machine_state
+
+    async def take_over_then_read(db, machine_id):
+        async with factory() as other:
+            await other.execute(update(Machine).values(**takeover))
+            await other.commit()
+        return await real(db, machine_id)
+
+    monkeypatch.setattr(phases, "read_machine_state", take_over_then_read)
+    svc = fly_service()
+
+    assert await process_one(svc, factory) == "m1"
+
+    svc.destroy_machine.assert_not_called()
+    after = await row(factory, "m1")
+    assert after.pool == takeover.get("pool", "destroying")
+    assert after.generation == takeover.get("generation", 1)
+    assert after.destroyed_at is None
+    assert await events(factory) == []
+    assert "not deleting it" in caplog.text
+    # It does not go on as if the delete had happened.
+    assert "destroyed on Fly" not in caplog.text
+
+
+async def test_a_delete_that_hangs_is_abandoned(factory, monkeypatch):
+    await commit(factory, machine("m1", "destroy_queue"))
+    monkeypatch.setattr(phases, "FLY_PHASE_SECONDS", 0.1)
+    never = asyncio.Event()
+    svc = fly_service()
+
+    async def hang(machine_id):
+        await never.wait()
+
+    svc.destroy_machine = AsyncMock(side_effect=hang)
+
+    assert await asyncio.wait_for(process_one(svc, factory), 5) == "m1"
+
+    assert (await row(factory, "m1")).pool == "destroying"
+    assert await events(factory) == []
+
+
+# ---------------------------------------------------------------------------
+# The session of a destroyed machine
+# ---------------------------------------------------------------------------
+
+
+async def test_the_live_session_of_a_destroyed_machine_is_lost(factory):
+    # What an admin destroy of an assigned machine leaves behind.
+    await commit(
+        factory,
+        machine("m1", "destroy_queue", session_id="s1"),
+        session("s1", "m1"),
+        session("s_unlinked", "m1"),
+    )
+
+    await process_one(fly_service(), factory)
+
+    after = await row(factory, "m1")
+    assert (after.pool, after.session_id) == ("destroyed", None)
+    ended = await session_row(factory, "s1")
+    assert (ended.status, ended.release_reason) == ("lost", "machine_destroyed")
+    assert ended.released_at is not None
+    assert (await session_row(factory, "s_unlinked")).status == "live"
+    assert await events(factory) == [
+        ("session_lost", "m1", "s1"),
+        ("machine_destroyed", "m1", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "status, bound_to",
+    [("released", "m1"), ("pending", "m1"), ("live", "m_other")],
+    ids=["released", "pending", "bound-elsewhere"],
+)
+async def test_other_sessions_are_not_touched(factory, status, bound_to):
+    await commit(
+        factory,
+        machine("m1", "destroy_queue", session_id="s1"),
+        session("s1", bound_to, status),
+    )
+    before = await session_row(factory, "s1")
+
+    await process_one(fly_service(), factory)
+
+    assert await session_row(factory, "s1") == before
+    assert (await row(factory, "m1")).session_id is None
+    assert await events(factory) == [("machine_destroyed", "m1", None)]
+
+
+async def test_a_refused_finalise_leaves_the_session(factory):
+    await commit(
+        factory,
+        machine("m1", "destroy_queue", session_id="s1"),
+        session("s1", "m1"),
+    )
+    svc = fly_service()
+
+    async def move_on(machine_id):
+        async with factory() as db:
+            await db.execute(update(Machine).values(generation=9))
+            await db.commit()
+
+    svc.destroy_machine = AsyncMock(side_effect=move_on)
+
+    await process_one(svc, factory)
+
+    assert (await session_row(factory, "s1")).status == "live"
+    assert (await row(factory, "m1")).session_id == "s1"
+    assert await events(factory) == []

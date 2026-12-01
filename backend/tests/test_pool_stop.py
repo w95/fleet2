@@ -223,3 +223,15 @@ async def test_stop_then_start(client, factory):
     assert response.status_code == 200
     assert response.json() == {"status": "resumed"}
     assert await _paused(factory) is False
+
+
+async def test_an_error_that_is_not_a_lock_timeout_is_not_a_503(
+    client, factory, monkeypatch
+):
+    async def broken(*args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ui, "end_live_sessions", broken)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await client.post("/api/ui/pool/stop", headers=ADMIN)
