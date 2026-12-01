@@ -74,55 +74,15 @@ class PoolManager:
                     break
                 cold, generation = cold_claim
                 start_time = datetime.utcnow()
+                # Only the Fly calls are retried on another machine. A database
+                # or metric error after the claim aborts the allocation (and
+                # the request's transaction with it) rather than leaving this
+                # machine assigned with no session.
                 try:
                     await self.machine_svc.start_machine(cold.id)
                     started = await self.machine_svc.wait_for_state(
                         cold.id, "started", timeout=30
                     )
-                    if not started:
-                        await ops.transition_machine(
-                            db,
-                            cold.id,
-                            states.COLD,
-                            {states.STARTING},
-                            expected_generation=generation,
-                            reason="start_timeout",
-                        )
-                        last_error = f"Machine {cold.id} failed to start in time"
-                        logger.warning(last_error)
-                        continue
-
-                    assigned = await ops.transition_machine(
-                        db,
-                        cold.id,
-                        states.ASSIGNED,
-                        {states.STARTING},
-                        expected_generation=generation,
-                        reason="session_claim",
-                    )
-                    if not assigned.applied:
-                        # Someone else moved it on while it started; it is
-                        # not ours to hand out.
-                        last_error = (
-                            f"Machine {cold.id} changed state while starting "
-                            f"(now {assigned.from_state})"
-                        )
-                        logger.warning(last_error)
-                        continue
-
-                    # Record boot metric
-                    end_time = datetime.utcnow()
-                    total_ms = int((end_time - start_time).total_seconds() * 1000)
-                    await ops.record_boot_metric(
-                        db,
-                        cold.id,
-                        cold.region,
-                        start_requested_at=start_time,
-                        started_at=end_time,
-                        total_ms=total_ms,
-                    )
-                    machine = cold
-                    break
                 except Exception as e:
                     last_error = f"Failed to start cold machine {cold.id}: {e}"
                     logger.error(last_error)
@@ -134,6 +94,52 @@ class PoolManager:
                         expected_generation=generation,
                         reason=f"start_failed: {e}",
                     )
+                    continue
+
+                if not started:
+                    await ops.transition_machine(
+                        db,
+                        cold.id,
+                        states.COLD,
+                        {states.STARTING},
+                        expected_generation=generation,
+                        reason="start_timeout",
+                    )
+                    last_error = f"Machine {cold.id} failed to start in time"
+                    logger.warning(last_error)
+                    continue
+
+                assigned = await ops.transition_machine(
+                    db,
+                    cold.id,
+                    states.ASSIGNED,
+                    {states.STARTING},
+                    expected_generation=generation,
+                    reason="session_claim",
+                )
+                if not assigned.applied:
+                    # Someone else moved it on while it started; it is
+                    # not ours to hand out.
+                    last_error = (
+                        f"Machine {cold.id} changed state while starting "
+                        f"(now {assigned.from_state})"
+                    )
+                    logger.warning(last_error)
+                    continue
+
+                # Record boot metric
+                end_time = datetime.utcnow()
+                total_ms = int((end_time - start_time).total_seconds() * 1000)
+                await ops.record_boot_metric(
+                    db,
+                    cold.id,
+                    cold.region,
+                    start_requested_at=start_time,
+                    started_at=end_time,
+                    total_ms=total_ms,
+                )
+                machine = cold
+                break
 
         if not machine:
             raise RuntimeError(
