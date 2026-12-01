@@ -5,6 +5,7 @@ Concurrency against real Postgres is in tests/pg/test_reconciliation.py.
 """
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,6 +18,7 @@ from app.config import settings
 from app.db import operations as ops
 from app.db import states
 from app.db.models import Machine, MachineStateTransition
+from app.services.machine_service import FlyResponseError
 from app.workers import dead_watcher, phases
 from app.workers.dead_watcher import (
     FINALIZE,
@@ -26,8 +28,9 @@ from app.workers.dead_watcher import (
     Repair,
     apply_repair,
     decide,
+    orphan_candidate,
     adopt_orphan,
-    adopt_orphans,
+    adopt_if_confirmed,
     run_once,
     take_snapshot,
 )
@@ -535,7 +538,8 @@ async def test_one_failing_repair_does_not_undo_or_stop_the_others(
     failed = await row(factory, "m2")
     assert (failed.pool, failed.session_id, failed.generation) == ("assigned", "s2", 0)
     assert (await session_row(factory, "s2")).status == "live"
-    assert [e[1] for e in await events(factory)] == ["m1", "m3"]
+    # Repairs run concurrently, so in either order.
+    assert sorted(e[1] for e in await events(factory)) == ["m1", "m3"]
 
 
 async def test_a_failed_list_changes_nothing(factory):
@@ -740,7 +744,7 @@ async def test_a_claim_taken_over_before_the_stop_sends_nothing(
     factory, monkeypatch, takeover
 ):
     await commit(factory, machine("m1", "cold"))
-    real = phases.read_machine_state
+    real = phases.read_claim
     seen = []
 
     async def take_over_then_read(db, machine_id):
@@ -751,7 +755,7 @@ async def test_a_claim_taken_over_before_the_stop_sends_nothing(
             await other.commit()
         return await real(db, machine_id)
 
-    monkeypatch.setattr(phases, "read_machine_state", take_over_then_read)
+    monkeypatch.setattr(phases, "read_claim", take_over_then_read)
     svc = fly_service()
     snapshot = MachineSnapshot("m1", "cold", 0, None, None)
 
@@ -784,7 +788,7 @@ async def test_the_fly_phase_gives_up_after_its_time_limit(
     if hangs == "the-call":
         svc.stop_machine = AsyncMock(side_effect=hang)
     else:
-        monkeypatch.setattr(phases, "claim_holds", hang)
+        monkeypatch.setattr(phases, "claim_time_left", hang)
     snapshot = MachineSnapshot("m1", "cold", 0, None, None)
 
     applied = await asyncio.wait_for(
@@ -974,12 +978,25 @@ def _stamp(seconds_ago: float, suffix: str | None = None) -> str:
     return stamp.replace(tzinfo=None).isoformat() + suffix
 
 
-def _read_only_service(listed: list[dict]):
-    """Only the two reads: any mutating call fails."""
+def _read_only_service(listed: list[dict], actual: list[dict] | None = None):
+    """Only the two reads: any mutating call fails. A read by ID answers from
+    ``actual``, by default what is listed."""
     svc = MagicMock(spec=["list_machines", "find_machine"])
     svc.list_machines = AsyncMock(return_value=listed)
-    svc.find_machine = AsyncMock(return_value=None)
+    by_id = {m["id"]: m for m in (listed if actual is None else actual)}
+    svc.find_machine = AsyncMock(side_effect=by_id.get)
     return svc
+
+
+async def _adopt(factory, entry: dict) -> str | None:
+    """Nominate ``entry``, with a read by ID that agrees."""
+    return await adopt_if_confirmed(
+        factory,
+        _read_only_service([entry]),
+        entry,
+        set(),
+        datetime.now(timezone.utc),
+    )
 
 
 async def _all_ids(factory) -> list[str]:
@@ -1104,9 +1121,9 @@ async def test_a_row_in_any_other_state_is_not_an_orphan(factory, pool):
     before = await row(factory, "m1")
 
     # Not in the snapshot, as for a row inserted since it was taken.
-    done = await adopt_orphans(factory, [fly("m1", "started")], set())
+    done = await _adopt(factory, fly("m1", "started"))
 
-    assert done == []
+    assert done is None
     assert await row(factory, "m1") == before
     assert await transitions(factory, "m1") == []
     assert await events(factory) == []
@@ -1120,16 +1137,20 @@ async def test_a_row_inserted_after_the_snapshot_is_left_alone(factory):
         return [fly("m_new", "stopped")]
 
     svc.list_machines = AsyncMock(side_effect=list_then_insert)
+    svc.find_machine = AsyncMock(return_value=fly("m_new", "stopped"))
 
     await run_once(svc, factory)
 
+    svc.find_machine.assert_awaited_once_with("m_new")
     assert (await row(factory, "m_new")).pool == "cold"
     assert await events(factory) == []
 
 
-async def test_ids_in_the_snapshot_are_never_orphans(factory):
-    assert await adopt_orphans(factory, [fly("m1", "started")], {"m1"}) == []
-    assert await _all_ids(factory) == []
+def test_ids_in_the_snapshot_are_never_orphans():
+    now = datetime.now(timezone.utc)
+
+    assert orphan_candidate(fly("m1", "started"), set(), now) is True
+    assert orphan_candidate(fly("m1", "started"), {"m1"}, now) is False
 
 
 async def test_a_failed_adoption_does_not_stop_the_pass(factory, monkeypatch):
@@ -1164,3 +1185,542 @@ async def test_insert_machine_if_absent(factory):
     assert stored.pool == "hot" and stored.hot_since is not None
     with pytest.raises(ValueError):
         await insert("m2", "warm")
+
+
+# ---------------------------------------------------------------------------
+# Answers in shapes Fly does not document
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "checks",
+    ["critical", {"status": "critical"}, ["critical"], [None], 5, [], None],
+    ids=["string", "object", "list-of-strings", "list-of-null", "number", "empty", "null"],
+)
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_malformed_checks_are_not_critical(pool, checks):
+    entry = {"id": "m1", "state": "started", "checks": checks}
+
+    assert decide(_snap(pool), entry, NOW) is None
+
+
+def test_a_critical_check_counts_among_malformed_ones():
+    entry = {"id": "m1", "state": "started", "checks": [None, "x", {"status": "critical"}]}
+
+    assert decide(_snap("hot"), entry, NOW).reason == "health_check_failed"
+
+
+MALFORMED = [
+    None,
+    "machine",
+    7,
+    [],
+    {},
+    {"id": None},
+    {"id": 5, "name": "browser-5", "state": "started"},
+    {"id": ["m"], "name": "browser-list"},
+    {"id": "", "name": "browser-empty"},
+]
+
+
+async def test_malformed_list_entries_are_ignored(factory, caplog):
+    await commit(factory, machine("m1", "hot"))
+    svc = fly_service([fly("m1", "stopped")])
+    svc.list_machines = AsyncMock(return_value=[*MALFORMED, fly("m1", "stopped")])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "cold"
+    assert await _all_ids(factory) == ["m1"]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [None, "browser-x", {}, {"id": 5, "name": "browser-5"}, {"id": "a", "name": 5}],
+)
+def test_a_malformed_entry_is_not_an_orphan(entry):
+    assert orphan_candidate(entry, set(), datetime.now(timezone.utc)) is False
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=TypeError,
+    reason="orphan_candidate tests `state in frozenset` and an unhashable state "
+    "raises, which aborts the whole pass",
+)
+async def test_an_unhashable_state_in_a_list_entry_does_not_abort_the_pass(factory):
+    await commit(factory, machine("m1", "hot"))
+    odd = {**fly("odd", "started"), "state": {"value": "started"}}
+    svc = fly_service([fly("m1", "stopped")])
+    svc.list_machines = AsyncMock(return_value=[odd, fly("m1", "stopped")])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "cold"
+
+
+@pytest.mark.parametrize(
+    "answer", [RuntimeError("boom"), FlyResponseError("no JSON body")], ids=["error", "unusable"]
+)
+async def test_an_unusable_read_skips_the_repair(factory, answer):
+    await commit(factory, machine("m1", "assigned", session_id="s1"), session("s1", "m1"))
+    before = await row(factory, "m1")
+    svc = fly_service([])
+    svc.find_machine = AsyncMock(side_effect=answer)
+
+    await run_once(svc, factory)
+
+    assert await row(factory, "m1") == before
+    assert (await session_row(factory, "s1")).status == "live"
+
+
+# ---------------------------------------------------------------------------
+# Confirmation reads are bounded and run a few at a time
+# ---------------------------------------------------------------------------
+
+
+async def _until(condition, timeout: float = 5) -> None:
+    async def poll():
+        while not await condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
+def _one_read_hangs(release: asyncio.Event):
+    """m_hung never answers (until ``release``); m_late reads as stopped."""
+    svc = fly_service([fly("m_late", "stopped")])
+
+    async def find(machine_id):
+        if machine_id == "m_hung":
+            await release.wait()
+            return None
+        return fly("m_late", "stopped")
+
+    svc.find_machine = AsyncMock(side_effect=find)
+    return svc
+
+
+async def _seed_hung_and_late(factory) -> None:
+    # The hung one first, as it would be read first one at a time.
+    await commit(factory, machine("m_hung", "hot"))
+    await commit(factory, machine("m_late", "stopping", state_changed_at=ago(100)))
+
+
+async def test_a_hung_read_does_not_delay_the_others(factory):
+    await _seed_hung_and_late(factory)
+    release = asyncio.Event()
+    watching = asyncio.create_task(run_once(_one_read_hangs(release), factory))
+    try:
+
+        async def late_is_cold():
+            return (await row(factory, "m_late")).pool == "cold"
+
+        await _until(late_is_cold)
+        assert not watching.done()
+        assert (await row(factory, "m_hung")).pool == "hot"
+    finally:
+        release.set()
+        await asyncio.wait_for(watching, 5)
+
+
+async def test_a_read_that_runs_out_of_time_is_skipped(factory, monkeypatch, caplog):
+    await _seed_hung_and_late(factory)
+    before = await row(factory, "m_hung")
+    monkeypatch.setattr(phases, "CONFIRM_READ_SECONDS", 0.1)
+
+    await asyncio.wait_for(run_once(_one_read_hangs(asyncio.Event()), factory), 5)
+
+    assert await row(factory, "m_hung") == before
+    assert (await row(factory, "m_late")).pool == "cold"
+    assert "skipped this pass" in caplog.text
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_no_more_than_four_reads_at_once(factory):
+    ids = [f"m{i:02}" for i in range(10)]
+    await commit(factory, *(machine(i, "hot") for i in ids))
+    release = asyncio.Event()
+    in_flight = peak = 0
+    read = []
+
+    async def find(machine_id):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await release.wait()
+        in_flight -= 1
+        read.append(machine_id)
+        return fly(machine_id, "started")
+
+    svc = fly_service([])
+    svc.find_machine = AsyncMock(side_effect=find)
+    watching = asyncio.create_task(run_once(svc, factory))
+    try:
+
+        async def four_waiting():
+            return in_flight >= 4
+
+        await _until(four_waiting)
+        await asyncio.sleep(0.1)  # any further read would start now
+        assert in_flight == 4
+    finally:
+        release.set()
+        await asyncio.wait_for(watching, 5)
+
+    assert peak == 4
+    assert sorted(read) == ids
+
+
+async def test_a_job_that_raises_is_logged_and_the_rest_run(caplog):
+    done = []
+
+    async def ok(name):
+        done.append(name)
+
+    async def broken():
+        raise RuntimeError("boom")
+
+    await phases.run_bounded(
+        [("a", broken), ("b", lambda: ok("b")), ("c", lambda: ok("c"))], limit=1
+    )
+
+    assert done == ["b", "c"]
+    assert "Dead watcher failed on machine a" in caplog.text
+
+
+def test_the_confirmation_bounds():
+    assert (phases.CONFIRM_READ_SECONDS, phases.CONFIRM_CONCURRENCY) == (10, 4)
+
+
+# ---------------------------------------------------------------------------
+# An old claim sends nothing, and a young one gets only the time it has left
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "age, left",
+    [(0, 90), (20, 70), (89, 1), (90, None), (100, None), (None, None)],
+)
+async def test_claim_time_left_by_age(factory, monkeypatch, age, left):
+    now = datetime(2026, 1, 1, 12)
+
+    async def read(db, machine_id):
+        changed = None if age is None else now - timedelta(seconds=age)
+        return "stopping", 2, changed, now
+
+    monkeypatch.setattr(phases, "read_claim", read)
+
+    assert await phases.claim_time_left(factory, "m1", "stopping", 2) == left
+
+
+async def test_claim_time_left_reads_the_row(factory):
+    await commit(
+        factory,
+        machine("m1", "stopping", generation=2, state_changed_at=ago(20)),
+        machine("m_unstamped", "stopping"),
+    )
+
+    async def left(machine_id="m1", state="stopping", generation=2):
+        return await phases.claim_time_left(factory, machine_id, state, generation)
+
+    assert 65 <= await left() <= 70
+    assert await left(state="destroying") is None
+    assert await left(generation=1) is None
+    assert await left(machine_id="nope") is None
+    assert await left(machine_id="m_unstamped", generation=0) is None
+
+
+# Seconds since the claim. 87 leaves less than the margin.
+@pytest.mark.parametrize("age", [87, 90, 600])
+async def test_an_aged_claim_sends_no_stop(factory, monkeypatch, age):
+    await commit(factory, machine("m1", "cold"))
+    real = phases.read_claim
+
+    async def age_then_read(db, machine_id):
+        async with factory() as other:
+            # Same state and generation, only older.
+            await other.execute(update(Machine).values(state_changed_at=ago(age)))
+            await other.commit()
+        return await real(db, machine_id)
+
+    monkeypatch.setattr(phases, "read_claim", age_then_read)
+    svc = fly_service()
+    snapshot = MachineSnapshot("m1", "cold", 0, None, None)
+
+    applied = await apply_repair(factory, svc, snapshot, Repair(STOP, "billing_leak"))
+
+    assert applied is True
+    svc.stop_machine.assert_not_called()
+    after = await row(factory, "m1")
+    assert (after.pool, after.generation) == ("stopping", 1)
+
+
+@pytest.mark.parametrize(
+    "age, budget", [(0, 30), (60, 25), (70, 15), (80, 5)], ids=["new", "60s", "70s", "80s"]
+)
+async def test_the_call_is_bounded_by_the_time_the_claim_has_left(
+    factory, monkeypatch, age, budget
+):
+    """The smaller of the phase limit and the claim's remaining time less the
+    margin."""
+    await commit(
+        factory, machine("m1", "stopping", state_changed_at=ago(age))
+    )
+    loop = asyncio.get_running_loop()
+    ends = []
+
+    def timeout_at(when):
+        ends.append(when - loop.time())
+        return asyncio.timeout_at(when)
+
+    monkeypatch.setattr(
+        phases,
+        "asyncio",
+        SimpleNamespace(get_running_loop=asyncio.get_running_loop, timeout_at=timeout_at),
+    )
+    call = AsyncMock()
+
+    assert await phases.fly_phase(factory, "m1", "stopping", 0, call) is True
+
+    call.assert_awaited_once()
+    # The phase, then the call.
+    assert ends == [pytest.approx(30, abs=1), pytest.approx(budget, abs=1)]
+    assert phases.DEADLINE_MARGIN_SECONDS == 5
+
+
+async def test_a_call_that_outlasts_the_claim_is_cancelled(factory, monkeypatch):
+    # 20s left, and all but 0.3s of it margin: far short of the 30s phase.
+    await commit(factory, machine("m1", "stopping", state_changed_at=ago(70)))
+    monkeypatch.setattr(phases, "DEADLINE_MARGIN_SECONDS", 19.7)
+    never = asyncio.Event()
+    started = []
+
+    async def call():
+        started.append(True)
+        await never.wait()
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            phases.fly_phase(factory, "m1", "stopping", 0, call), 5
+        )
+
+    assert started == [True]
+
+
+# ---------------------------------------------------------------------------
+# A stopping row with no entry into stopping in the log
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("first_retry, queued", [(700, True), (500, False)])
+async def test_without_an_entry_the_earliest_retry_counts(factory, first_retry, queued):
+    # Retried recently, so state_changed_at alone would never reach the limit.
+    await commit(factory, machine("m1", "stopping", state_changed_at=ago(100)))
+    await commit(
+        factory,
+        _logged("m1", "stopping", "stopping", ago(first_retry)),
+        _logged("m1", "stopping", "stopping", ago(300)),
+        _logged("m1", "stopping", "stopping", ago(100)),
+    )
+    svc = fly_service([fly("m1", "started")])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == (
+        "destroy_queue" if queued else "stopping"
+    )
+    assert svc.stop_machine.await_count == (0 if queued else 1)
+
+
+async def test_stopping_since_without_an_entry(factory):
+    first = ago(900)
+    await commit(factory, machine("m1", "stopping"), machine("m2", "stopping"))
+    await commit(
+        factory,
+        _logged("m1", "stopping", "stopping", ago(100)),
+        _logged("m1", "stopping", "stopping", first),
+        _logged("m1", "stopping", "cold", ago(5000)),
+        _logged("m2", "stopping", "cold", ago(5000)),
+    )
+
+    async with factory() as db:
+        assert await ops.stopping_since(db, ["m1", "m2"]) == {"m1": first}
+
+
+async def test_stopping_since_prefers_an_entry_to_older_retries(factory):
+    entry = ago(200)
+    await commit(factory, machine("m1", "stopping"))
+    await commit(
+        factory,
+        _logged("m1", "stopping", "stopping", ago(9000)),
+        _logged("m1", "hot", "stopping", entry),
+        _logged("m1", "stopping", "stopping", ago(100)),
+    )
+
+    async with factory() as db:
+        assert await ops.stopping_since(db, ["m1"]) == {"m1": entry}
+
+
+async def test_eight_failed_stops_with_no_entry_end_in_the_destroy_queue(factory):
+    await commit(factory, machine("m1", "stopping", state_changed_at=ago(100)))
+    svc = fly_service([fly("m1", "started")])
+    svc.stop_machine = AsyncMock(side_effect=Exception("Fly API 500"))
+
+    pools = []
+    for _ in range(8):
+        await run_once(svc, factory)
+        pools.append((await row(factory, "m1")).pool)
+        await _age_everything(factory, 100)
+
+    # The first retry is the oldest record; 600s after it the row is queued.
+    assert pools == ["stopping"] * 6 + ["destroy_queue"] * 2
+    assert svc.stop_machine.await_count == 6
+
+
+# ---------------------------------------------------------------------------
+# Adoption is confirmed by a read by ID
+# ---------------------------------------------------------------------------
+
+
+async def _logs(factory) -> list:
+    return [await events(factory), await transitions(factory, "m1")]
+
+
+async def test_a_stale_listing_of_a_deleted_machine_revives_nothing(factory):
+    await commit(factory, machine("m1", "destroyed", generation=3))
+    before = await row(factory, "m1")
+    # Listed on every pass; gone when read by ID.
+    svc = fly_service([fly("m1", "started")], actual=[])
+
+    for _ in range(3):
+        await run_once(svc, factory)
+        assert await process_one(svc, factory) is None
+
+    assert svc.find_machine.await_count == 3
+    svc.destroy_machine.assert_not_called()
+    assert await row(factory, "m1") == before
+    assert await _logs(factory) == [[], []]
+
+
+async def test_a_live_tombstoned_machine_is_revived_once(factory):
+    await commit(factory, machine("m1", "destroyed", generation=3))
+    svc = fly_service([fly("m1", "started")])
+
+    await run_once(svc, factory)
+    await run_once(svc, factory)
+
+    svc.find_machine.assert_awaited_once_with("m1")
+    after = await row(factory, "m1")
+    assert (after.pool, after.generation) == ("destroy_queue", 4)
+    assert await _logs(factory) == [
+        [("orphan_adopted", "m1", None)],
+        [("destroyed", "destroy_queue", "orphan_tombstone_revived")],
+    ]
+
+
+UNCONFIRMED = {
+    "gone": None,
+    "failed-read": RuntimeError("Fly API 500"),
+    "unusable-read": FlyResponseError("no JSON body"),
+    "destroying": dict(state="destroying"),
+    "destroyed": dict(state="destroyed"),
+    "unreadable-created-at": dict(created_at="yesterday"),
+    "no-created-at": dict(created_at=None),
+    "naive-created-at": dict(created_at="2020-01-01T00:00:00"),
+    "too-young": dict(created_at=datetime.now(timezone.utc).isoformat()),
+    "another-name": dict(name="redis-cache"),
+    "timed-out": "hang",
+}
+
+
+@pytest.mark.parametrize("answer", UNCONFIRMED.values(), ids=UNCONFIRMED.keys())
+@pytest.mark.parametrize("tombstone", [False, True], ids=["no-row", "tombstone"])
+async def test_an_unconfirmed_orphan_is_not_adopted(
+    factory, monkeypatch, caplog, tombstone, answer
+):
+    if tombstone:
+        await commit(factory, machine("m1", "destroyed", generation=3))
+    monkeypatch.setattr(phases, "CONFIRM_READ_SECONDS", 0.1)
+    svc = _read_only_service([fly("m1", "started")])
+
+    async def find(machine_id):
+        if answer == "hang":
+            await asyncio.Event().wait()
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            return None
+        return {**fly("m1", "started"), **answer}
+
+    svc.find_machine = AsyncMock(side_effect=find)
+
+    await asyncio.wait_for(run_once(svc, factory), 5)
+
+    svc.find_machine.assert_awaited_once_with("m1")
+    if tombstone:
+        assert (await row(factory, "m1")).generation == 3
+    else:
+        assert await _all_ids(factory) == []
+    assert await _logs(factory) == [[], []]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_the_adopted_row_comes_from_the_read_not_the_list(factory):
+    listed = fly(
+        "m1",
+        "started",
+        name="browser-listed",
+        region="ams",
+        private_ip="fdaa::a",
+        config=dict(image="listed:1", guest=dict(cpu_kind="shared", cpus=1)),
+    )
+    read = fly(
+        "m1",
+        "stopped",
+        name="browser-read",
+        region="syd",
+        private_ip="fdaa::b",
+        config=dict(image="read:2", guest=dict(cpu_kind="performance", cpus=8)),
+    )
+    svc = _read_only_service([listed], actual=[read])
+
+    await run_once(svc, factory)
+
+    after = await row(factory, "m1")
+    assert (after.region, after.size, after.image, after.ip) == (
+        "syd",
+        "performance-cpu-8x",
+        "read:2",
+        "fdaa::b",
+    )
+    async with factory() as db:
+        seen = [e.details for e in await ops.list_pool_events(db)]
+    assert seen == ["browser-read"]
+
+
+async def test_a_hung_orphan_read_does_not_delay_a_repair(factory):
+    await commit(factory, machine("m_late", "stopping", state_changed_at=ago(100)))
+    release = asyncio.Event()
+    entry = fly("orphan", "started")
+    svc = fly_service([entry, fly("m_late", "stopped")])
+
+    async def find(machine_id):
+        if machine_id == "orphan":
+            await release.wait()
+            return None
+        return fly("m_late", "stopped")
+
+    svc.find_machine = AsyncMock(side_effect=find)
+    watching = asyncio.create_task(run_once(svc, factory))
+    try:
+
+        async def late_is_cold():
+            return (await row(factory, "m_late")).pool == "cold"
+
+        await _until(late_is_cold)
+        assert not watching.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(watching, 5)

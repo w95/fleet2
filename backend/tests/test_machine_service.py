@@ -3,10 +3,10 @@
 import pytest
 import pytest_asyncio
 
-from httpx import AsyncClient, HTTPStatusError, Request, Response
+from httpx import AsyncClient, HTTPStatusError, MockTransport, Request, Response
 from unittest.mock import AsyncMock, patch
 
-from app.services.machine_service import MachineService
+from app.services.machine_service import FlyResponseError, MachineService
 
 
 @pytest_asyncio.fixture
@@ -181,3 +181,71 @@ async def test_find_machine_raises_on_other_errors(machine_svc, status_code):
 
     with pytest.raises(HTTPStatusError):
         await machine_svc.find_machine("m_1")
+
+
+def _service(handler) -> MachineService:
+    """The real service and a real httpx client over a mocked transport."""
+    return MachineService(http_client=AsyncClient(transport=MockTransport(handler)))
+
+
+def _answering(status_code: int, content: bytes) -> MachineService:
+    return _service(lambda request: Response(status_code, content=content))
+
+
+GOOD = b'{"id": "m_1", "state": "started"}'
+# Successful answers that say nothing about the machine asked for.
+UNUSABLE = {
+    "null": b"null",
+    "list": b"[]",
+    "machine-in-a-list": b"[" + GOOD + b"]",
+    "string": b'"x"',
+    "number": b"0",
+    "empty-object": b"{}",
+    "not-json": b"<html>bad gateway</html>",
+    "empty-body": b"",
+    "wrong-id": b'{"id": "m_2", "state": "started"}',
+    "no-id": b'{"state": "started"}',
+    "no-state": b'{"id": "m_1"}',
+    "empty-state": b'{"id": "m_1", "state": ""}',
+    "null-state": b'{"id": "m_1", "state": null}',
+    "state-not-a-string": b'{"id": "m_1", "state": 3}',
+}
+
+
+@pytest.mark.parametrize("content", UNUSABLE.values(), ids=UNUSABLE.keys())
+@pytest.mark.parametrize("status_code", [200, 204])
+async def test_find_machine_refuses_an_unusable_success(status_code, content):
+    if status_code == 204:
+        content = b""
+
+    with pytest.raises(FlyResponseError):
+        await _answering(status_code, content).find_machine("m_1")
+
+
+async def test_find_machine_reads_none_only_from_a_404():
+    assert await _answering(404, b"").find_machine("m_1") is None
+    assert await _answering(200, GOOD).find_machine("m_1") == {
+        "id": "m_1",
+        "state": "started",
+    }
+    with pytest.raises(HTTPStatusError):
+        await _answering(500, GOOD).find_machine("m_1")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"null", b"{}", b'{"machines": []}', b'"x"', b"0", b"nope", b""],
+    ids=["null", "object", "wrapped", "string", "number", "not-json", "empty"],
+)
+async def test_list_machines_refuses_what_is_not_a_list(content):
+    with pytest.raises(FlyResponseError):
+        await _answering(200, content).list_machines()
+
+
+async def test_list_machines_returns_the_array():
+    assert await _answering(200, b"[]").list_machines() == []
+    assert await _answering(200, b"[" + GOOD + b"]").list_machines() == [
+        {"id": "m_1", "state": "started"}
+    ]
+    with pytest.raises(HTTPStatusError):
+        await _answering(500, b"[]").list_machines()

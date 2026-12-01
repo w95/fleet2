@@ -213,7 +213,7 @@ async def test_a_pop_taken_over_before_the_delete_sends_nothing(
     factory, monkeypatch, caplog, takeover
 ):
     await commit(factory, machine("m1", "destroy_queue"))
-    real = phases.read_machine_state
+    real = phases.read_claim
 
     async def take_over_then_read(db, machine_id):
         async with factory() as other:
@@ -221,7 +221,7 @@ async def test_a_pop_taken_over_before_the_delete_sends_nothing(
             await other.commit()
         return await real(db, machine_id)
 
-    monkeypatch.setattr(phases, "read_machine_state", take_over_then_read)
+    monkeypatch.setattr(phases, "read_claim", take_over_then_read)
     svc = fly_service()
 
     assert await process_one(svc, factory) == "m1"
@@ -322,3 +322,44 @@ async def test_a_refused_finalise_leaves_the_session(factory):
     assert (await session_row(factory, "s1")).status == "live"
     assert (await row(factory, "m1")).session_id == "s1"
     assert await events(factory) == []
+
+
+# Seconds since the pop. 87 leaves less than the margin.
+@pytest.mark.parametrize("age", [87, 90, 600])
+async def test_an_aged_pop_sends_no_delete(factory, monkeypatch, age):
+    await commit(factory, machine("m1", "destroy_queue"))
+    real = phases.read_claim
+
+    async def age_then_read(db, machine_id):
+        async with factory() as other:
+            # Same state and generation, only older.
+            await other.execute(update(Machine).values(state_changed_at=ago(age)))
+            await other.commit()
+        return await real(db, machine_id)
+
+    monkeypatch.setattr(phases, "read_claim", age_then_read)
+    svc = fly_service()
+
+    assert await process_one(svc, factory) == "m1"
+
+    svc.destroy_machine.assert_not_called()
+    after = await row(factory, "m1")
+    assert (after.pool, after.generation) == ("destroying", 1)
+    assert await events(factory) == []
+
+
+async def test_a_delete_that_outlasts_the_claim_is_cancelled(factory, monkeypatch):
+    await commit(factory, machine("m1", "destroy_queue"))
+    # The new claim has 90s; all but 0.3s of it margin.
+    monkeypatch.setattr(phases, "DEADLINE_MARGIN_SECONDS", 89.7)
+    svc = fly_service()
+
+    async def hang(machine_id):
+        await asyncio.Event().wait()
+
+    svc.destroy_machine = AsyncMock(side_effect=hang)
+
+    assert await asyncio.wait_for(process_one(svc, factory), 5) == "m1"
+
+    svc.destroy_machine.assert_awaited_once()
+    assert (await row(factory, "m1")).pool == "destroying"
