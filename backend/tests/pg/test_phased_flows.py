@@ -1372,3 +1372,545 @@ async def test_a_release_never_calls_fly_for_a_machine_rebound_after_its_binding
     )
     assert (await _session(pg_sessions, "s1")).status == "released"
     assert (await _session(pg_sessions, "s_other")).status == "live"
+
+
+# ===========================================================================
+# Fixup 1
+# ===========================================================================
+
+INTERNAL = {"Authorization": "Bearer internal-secret"}
+
+
+@pytest_asyncio.fixture
+async def internal_client(pg_sessions, monkeypatch):
+    """GET /internal/resolve/{id} on its own connection per request, recording
+    each request's backend pid. Rolls back at the end: only what the route
+    commits itself would survive."""
+    pids: list[int] = []
+
+    async def override_get_db():
+        async with pg_sessions() as db:
+            pids.append(await backend_pid(db))
+            try:
+                yield db
+            finally:
+                await db.rollback()
+
+    monkeypatch.setattr(settings, "internal_api_token", "internal-secret")
+    app.dependency_overrides[get_db] = override_get_db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as http:
+        http.pids = pids
+        yield http
+    app.dependency_overrides.clear()
+
+
+# --- 1. Resolve confirms an expiry under the session lock ---
+
+
+async def test_resolve_does_not_expire_a_session_extended_between_its_read_and_its_clock(
+    pg_seed, pg_sessions, pm, internal_client, monkeypatch
+):
+    """The read finds the old expiry; an extend commits; the old expiry passes
+    before resolve reads the clock. Resolve then confirms under the lock,
+    sees the extension and answers 200, not the 404 the proxy would cache."""
+    from app.routers import internal as internal_router
+
+    await pg_seed(
+        make_machine("m1", pool="assigned", session_id="s1"),
+        _live("s1", "m1", expires_in=1.5),
+    )
+    gate = Gate()
+    monkeypatch.setattr(
+        internal_router, "get_session", gated(internal_router.get_session, after=gate)
+    )
+
+    resolve = asyncio.create_task(
+        internal_client.get("/internal/resolve/s1", headers=INTERNAL)
+    )
+    try:
+        await gate.reached()
+        await pm.extend_session("s1", 300)
+        await asyncio.sleep(1.8)
+        gate.open()
+        response = await asyncio.wait_for(resolve, DEFAULT_TIMEOUT)
+    finally:
+        resolve.cancel()
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"machine_id": "m1", "status": "live"}
+
+
+async def test_resolve_waits_for_an_extend_holding_the_session_lock(
+    pg_seed, pg_sessions, rec, internal_client, monkeypatch
+):
+    """The extend has written its new expiry and holds the row, uncommitted;
+    the committed expiry is already past. Resolve must wait for the extend,
+    then answer 200."""
+    await pg_seed(
+        make_machine("m1", pool="assigned", session_id="s1"),
+        _live("s1", "m1", expires_in=1.5),
+    )
+    gate = Gate()
+    extend_pids: list[int] = []
+    monkeypatch.setattr(
+        ops, "create_session_extension", gated(ops.create_session_extension, after=gate)
+    )
+    extender = PoolManager(
+        rec.svc, MagicMock(), MagicMock(),
+        session_factory=recording_factory(pg_sessions, extend_pids),
+    )
+
+    extend = asyncio.create_task(extender.extend_session("s1", 300))
+    resolve = None
+    try:
+        await gate.reached()
+        await asyncio.sleep(1.8)
+        resolve = asyncio.create_task(
+            internal_client.get("/internal/resolve/s1", headers=INTERNAL)
+        )
+        await wait_until_blocked(
+            pg_sessions, resolve, internal_client.pids, extend_pids[-1]
+        )
+        gate.open()
+        await asyncio.wait_for(extend, DEFAULT_TIMEOUT)
+        response = await asyncio.wait_for(resolve, DEFAULT_TIMEOUT)
+    finally:
+        extend.cancel()
+        if resolve is not None:
+            resolve.cancel()
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"machine_id": "m1", "status": "live"}
+
+
+async def test_resolve_answers_503_session_busy_when_the_lock_is_held_too_long(
+    pg_seed, pg_sessions, internal_client
+):
+    """A lock held beyond resolve's 2s bound is retryable (the proxy caches
+    only final answers), never session_not_active."""
+    await pg_seed(
+        make_machine("m1", pool="assigned", session_id="s1"),
+        _live("s1", "m1", expires_in=-5),
+    )
+    loop = asyncio.get_running_loop()
+
+    async with holding(pg_sessions, lock_session_row("s1")):
+        started = loop.time()
+        response = await asyncio.wait_for(
+            internal_client.get("/internal/resolve/s1", headers=INTERNAL), 8
+        )
+        elapsed = loop.time() - started
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == {"error": "session_busy"}
+    assert 1.5 <= elapsed < 3.5, elapsed
+    # Once the lock is free the expiry is confirmed and final.
+    again = await internal_client.get("/internal/resolve/s1", headers=INTERNAL)
+    assert again.status_code == 404
+    assert again.json()["detail"] == {"error": "session_not_active", "status": "expired"}
+
+
+# --- 2. Pool resume is bounded ---
+
+
+async def test_pool_resume_behind_a_shared_lock_answers_503_and_changes_nothing(
+    pg_sessions, stop_client, monkeypatch
+):
+    async with pg_sessions() as db:
+        await db.execute(update(PoolConfig).values(paused=True))
+        await db.commit()
+    monkeypatch.setattr(
+        ui, "set_lock_timeout", functools.partial(ops.set_lock_timeout, timeout=SHORT)
+    )
+
+    # An allocation's shared lock on the configuration row.
+    async with holding(pg_sessions, lock_config_shared_row()):
+        response = await asyncio.wait_for(
+            stop_client.post("/api/ui/pool/start", headers=ADMIN), 5
+        )
+
+    assert response.status_code == 503
+    async with pg_sessions() as db:
+        assert await db.scalar(select(PoolConfig.paused).where(PoolConfig.id == 1)) is True
+    # Retryable once the allocation is done.
+    retry = await stop_client.post("/api/ui/pool/start", headers=ADMIN)
+    assert retry.status_code == 200
+    async with pg_sessions() as db:
+        assert await db.scalar(select(PoolConfig.paused).where(PoolConfig.id == 1)) is False
+
+
+def lock_config_shared_row():
+    return select(PoolConfig.id).where(PoolConfig.id == 1).with_for_update(read=True)
+
+
+# --- 3. The replenisher reads the pause flag before each create ---
+
+
+async def test_the_replenisher_sends_no_create_after_pool_stop_commits(
+    pg_sessions, rec, stop_client, monkeypatch
+):
+    """The first creation completes. Held before the second, pool stop
+    commits. The second must not be sent to Fly at all."""
+    async with pg_sessions() as db:
+        await db.execute(
+            update(PoolConfig).values(desired_pool_size=3, warm_pool_min=0, max_burst_size=3)
+        )
+        await db.commit()
+    gate = Gate()
+    real_sleep = asyncio.sleep
+
+    async def pause_between_creations(seconds):
+        await gate.wait()
+        await real_sleep(0)
+
+    monkeypatch.setattr(
+        replenisher, "asyncio", SimpleNamespace(sleep=pause_between_creations)
+    )
+
+    cycle = asyncio.create_task(replenisher.run_once(rec.svc, pg_sessions))
+    try:
+        await gate.reached()
+        assert rec.names.count("create_machine") == 1
+        assert (await _machine(pg_sessions, "m_new")).pool == "cold"
+        await pool_stop(stop_client)
+        gate.open()
+        await asyncio.wait_for(cycle, DEFAULT_TIMEOUT)
+    finally:
+        cycle.cancel()
+
+    assert rec.names.count("create_machine") == 1
+
+
+# --- 4. A failed uncordon ---
+
+
+@pytest.fixture
+def no_backoff(monkeypatch):
+    monkeypatch.setattr(machine_flows, "UNCORDON_BACKOFF_SECONDS", 0)
+
+
+async def test_a_transient_uncordon_failure_succeeds_on_retry(
+    pg_seed, pm, rec, no_backoff
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    attempts = []
+
+    async def fail_once(*args):
+        attempts.append(args)
+        if len(attempts) == 1:
+            raise RuntimeError("Fly hiccup")
+
+    rec.hooks["uncordon"] = fail_once
+
+    view = await pm.create_session(ttl=600, api_key="k")
+
+    assert view["status"] == "live"
+    assert rec.names.count("uncordon") == 2
+    assert rec.names.count("set_metadata") == 2
+
+
+async def test_a_persistent_uncordon_failure_ends_the_session_stops_the_machine_and_answers_502(
+    pg_seed, pg_sessions, api, rec, no_backoff
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+
+    async def always(*args):
+        raise RuntimeError("Fly refuses")
+
+    rec.hooks["uncordon"] = always
+
+    response = await api.post("/sessions", json={"ttl": 300}, headers=KEY)
+
+    assert response.status_code == 502
+    assert rec.names.count("uncordon") == 3
+    assert "set_metadata" not in rec.names
+    # The machine was released through the normal flow: cordon, stop, poll.
+    assert rec.names[-3:] == ["cordon", "stop_machine", "find_machine"]
+    assert (await _machine(pg_sessions, "m1")).pool == "cold"
+    assert await _live_session_ids(pg_sessions) == []
+    async with pg_sessions() as db:
+        session = (await db.scalars(select(Session))).one()
+    assert (session.status, session.release_reason) == ("released", "allocation_failed")
+
+
+async def test_a_takeover_between_uncordon_attempts_sends_nothing_further(
+    pg_seed, pg_sessions, pm, rec, no_backoff
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    gate = Gate()
+    attempts = []
+
+    async def fail_after_the_gate(*args):
+        attempts.append(args)
+        await gate.wait()
+        raise RuntimeError("Fly refuses")
+
+    rec.hooks["uncordon"] = fail_after_the_gate
+
+    request = asyncio.create_task(pm.create_session(ttl=600, api_key="k"))
+    try:
+        await gate.reached()
+        await _take_over(pg_sessions, "m1", states.ASSIGNED)
+        gate.open()
+        with pytest.raises(pool_manager.AllocationFailed):
+            await asyncio.wait_for(request, DEFAULT_TIMEOUT)
+    finally:
+        request.cancel()
+
+    assert rec.names == ["uncordon"]
+    assert await _live_session_ids(pg_sessions) == []
+    assert (await _machine(pg_sessions, "m1")).pool == "destroy_queue"
+
+
+# --- 5. The sweep of unbound live sessions ---
+
+
+async def _sweep_svc():
+    return fly_service([fly("m1", "started")])
+
+
+async def test_the_watcher_ends_the_older_of_two_live_sessions_naming_one_machine(
+    pg_seed, pg_sessions
+):
+    """The legacy state: the old release left a session live; a later
+    allocation reused the machine and linked only the new session."""
+    await pg_seed(
+        make_machine("m1", pool="assigned", session_id="s_new"),
+        _live("s_old", "m1"),
+        _live("s_new", "m1"),
+    )
+    before = await _machine(pg_sessions, "m1")
+    svc = await _sweep_svc()
+
+    await dead_watcher.run_once(svc, pg_sessions)
+
+    old = await _session(pg_sessions, "s_old")
+    assert (old.status, old.release_reason) == ("lost", "unbound")
+    assert (await _session(pg_sessions, "s_new")).status == "live"
+    after = await _machine(pg_sessions, "m1")
+    assert (after.pool, after.session_id, after.generation) == (
+        before.pool, before.session_id, before.generation,
+    )
+    svc.stop_machine.assert_not_called()
+    svc.destroy_machine.assert_not_called()
+    async with pg_sessions() as db:
+        events = (
+            await db.execute(
+                select(PoolEvent.event_type, PoolEvent.session_id, PoolEvent.details)
+                .where(PoolEvent.event_type == "session_lost")
+            )
+        ).all()
+    assert [tuple(e) for e in events] == [("session_lost", "s_old", "unbound")]
+
+
+@pytest.mark.parametrize(
+    "machine_row",
+    [
+        make_machine("m_x", pool="cold"),
+        make_machine("m_x", pool="assigned", session_id=None),
+        make_machine("m_x", pool="assigned", session_id="s_someone_else"),
+        None,
+    ],
+    ids=["cold", "assigned-linked-to-nobody", "linked-to-another", "missing"],
+)
+async def test_a_live_session_without_an_exact_binding_is_swept(
+    pg_seed, pg_sessions, machine_row
+):
+    rows = [_live("s_x", "m_x")]
+    if machine_row is not None:
+        rows.insert(0, machine_row)
+    await pg_seed(*rows)
+
+    ended = await dead_watcher.sweep_unbound_sessions(pg_sessions)
+
+    assert ended == ["s_x"]
+    session = await _session(pg_sessions, "s_x")
+    assert (session.status, session.release_reason) == ("lost", "unbound")
+
+
+async def test_the_sweep_leaves_a_healthy_bound_session_alone(pg_seed, pg_sessions):
+    await pg_seed(
+        make_machine("m1", pool="assigned", session_id="s1"), _live("s1", "m1")
+    )
+
+    assert await dead_watcher.sweep_unbound_sessions(pg_sessions) == []
+
+    assert (await _session(pg_sessions, "s1")).status == "live"
+    assert await _events(pg_sessions, "session_lost") == 0
+
+
+async def test_a_sweep_racing_a_normal_release_does_not_end_the_session_twice(
+    pg_seed, pg_sessions, pm, rec, monkeypatch
+):
+    """An unbound live session is released normally; held after the release's
+    UPDATE, with the session lock. The sweep (it listed the session) waits on
+    the lock and, after the release commits, finds the session ended."""
+    await pg_seed(make_machine("m_x", pool="cold"), _live("s_x", "m_x"))
+    gate = Gate()
+    release_pids: list[int] = []
+    sweep_pids: list[int] = []
+    monkeypatch.setattr(
+        ops, "record_pool_event", gated(ops.record_pool_event, after=gate)
+    )
+    releaser = PoolManager(
+        rec.svc, MagicMock(), ProxyService(rec.svc),
+        session_factory=recording_factory(pg_sessions, release_pids),
+    )
+
+    release = asyncio.create_task(releaser.release_session("s_x"))
+    sweep = None
+    try:
+        await gate.reached()
+        sweep = asyncio.create_task(
+            dead_watcher.sweep_unbound_sessions(recording_factory(pg_sessions, sweep_pids))
+        )
+        await wait_until_blocked(pg_sessions, sweep, sweep_pids, release_pids[-1])
+        gate.open()
+        await asyncio.wait_for(release, DEFAULT_TIMEOUT)
+        ended = await asyncio.wait_for(sweep, DEFAULT_TIMEOUT)
+    finally:
+        release.cancel()
+        if sweep is not None:
+            sweep.cancel()
+
+    assert ended == []
+    assert (await _session(pg_sessions, "s_x")).status == "released"
+    assert await _events(pg_sessions, "session_released") == 1
+    assert await _events(pg_sessions, "session_lost") == 0
+
+
+async def test_extend_refuses_a_live_session_that_is_not_bound_to_its_machine(
+    pg_seed, pg_sessions, pm, api
+):
+    await pg_seed(make_machine("m_x", pool="cold"), _live("s_x", "m_x"))
+
+    with pytest.raises(ValueError, match="not attached"):
+        await pm.extend_session("s_x", 300)
+    response = await api.patch("/sessions/s_x/extend", json={"extend_by": 300}, headers=KEY)
+
+    assert response.status_code == 400
+    assert (await _session(pg_sessions, "s_x")).ttl == 600
+
+
+# --- 6. The release has one overall limit ---
+
+
+@pytest.fixture
+def short_release_limit(monkeypatch):
+    monkeypatch.setattr(machine_flows, "RELEASE_LIMIT_SECONDS", 3)
+    monkeypatch.setattr(machine_flows, "_PHASE3_RESERVE_SECONDS", 0.5)
+
+
+async def test_delete_returns_within_the_release_limit_when_fly_never_reports_stopped(
+    assigned, pg_sessions, api, rec, short_release_limit
+):
+    rec.fly_state["m1"] = "stopping"
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 8)
+    elapsed = loop.time() - started
+
+    assert response.json() == {"status": "released"}
+    assert elapsed < 4.5, elapsed
+    assert (await _machine(pg_sessions, "m1")).pool == "stopping"
+    assert (await _session(pg_sessions, "s1")).status == "released"
+
+
+async def test_a_stop_that_hangs_is_cut_at_the_release_limit(
+    assigned, pg_sessions, api, rec, short_release_limit
+):
+    async def hang(*args):
+        await asyncio.sleep(60)
+
+    rec.hooks["stop_machine"] = hang
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 8)
+    elapsed = loop.time() - started
+
+    assert response.json() == {"status": "released"}
+    assert elapsed < 4.5, elapsed
+    assert (await _machine(pg_sessions, "m1")).pool == "stopping"
+
+
+async def test_a_cold_start_phase_three_timeout_says_what_is_true(
+    pg_seed, pg_sessions, pm, rec, short_lock_wait
+):
+    await pg_seed(make_machine("m1", pool="cold"))
+    holder = pg_sessions()
+    await holder.__aenter__()
+
+    async def lock_after_the_start(*args, **kwargs):
+        await holder.execute(lock_config_row())
+
+    rec.hooks["wait_for_state"] = lock_after_the_start
+    try:
+        with pytest.raises(LockBusy) as busy:
+            await asyncio.wait_for(pm.create_session(ttl=600, api_key="k"), 5)
+    finally:
+        await holder.rollback()
+        await holder.__aexit__(None, None, None)
+
+    message = str(busy.value)
+    assert "nothing was changed" not in message
+    assert "no session was created" in message and "dead watcher" in message
+
+
+async def test_an_admin_start_phase_three_timeout_says_what_is_true(
+    pg_seed, pg_sessions, pm, rec, short_lock_wait
+):
+    await pg_seed(make_machine("c1", pool="cold"))
+    holder = pg_sessions()
+    await holder.__aenter__()
+
+    async def lock_after_the_start(*args, **kwargs):
+        await holder.execute(lock_config_row())
+
+    rec.hooks["wait_for_state"] = lock_after_the_start
+    try:
+        with pytest.raises(LockBusy) as busy:
+            await asyncio.wait_for(pm.admin_start_machine("c1"), 5)
+    finally:
+        await holder.rollback()
+        await holder.__aexit__(None, None, None)
+
+    assert "nothing was changed" not in str(busy.value)
+    assert "left starting" in str(busy.value)
+    assert (await _machine(pg_sessions, "c1")).pool == "starting"
+
+
+# --- 7. A missing configuration row fails closed ---
+
+
+async def test_an_allocation_fails_closed_when_the_configuration_row_is_missing(
+    pg_seed, pg_sessions, pm, rec
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    async with pg_sessions() as db:
+        await db.execute(PoolConfig.__table__.delete())
+        await db.commit()
+
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await pm.create_session(ttl=600, api_key="k")
+
+    assert (await _machine(pg_sessions, "m1")).pool == "hot"
+    assert await _live_session_ids(pg_sessions) == []
+    assert rec.calls == []
+
+
+async def test_the_replenisher_registers_nothing_when_the_configuration_row_is_missing(
+    pg_sessions, rec
+):
+    async with pg_sessions() as db:
+        await db.execute(PoolConfig.__table__.delete())
+        await db.commit()
+
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await replenisher.create_machine(pg_sessions, rec.svc, "iad", "img:1")
+
+    # The machine exists on Fly and is left for the watcher's orphan adoption.
+    assert rec.names == ["create_machine"]
+    async with pg_sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Machine)) == 0

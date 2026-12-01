@@ -219,6 +219,7 @@ func TestNonFinalAnswersAreNotCached(t *testing.T) {
 		"backend 500":     {backendReply{500, "boom"}, http.StatusBadGateway},
 		"backend 403":     {backendReply{403, `{"detail":"Invalid internal token"}`}, http.StatusBadGateway},
 		"backend 503":     {backendReply{503, `{"detail":"Internal API token not configured"}`}, http.StatusBadGateway},
+		"resolve busy":    {backendReply{503, `{"detail":{"error":"session_busy"}}`}, http.StatusBadGateway},
 		"foreign 404":     {backendReply{404, `{"detail":"Not Found"}`}, http.StatusBadGateway},
 		"machine unbound": {unbound, http.StatusGone},
 		"unknown session": {unknown, http.StatusNotFound},

@@ -403,3 +403,44 @@ async def test_a_pause_during_a_warm_up_queues_the_machine_instead_of_making_it_
 
     assert outcome == replenisher.PAUSED
     assert (await row(factory, "c1")).pool == states.DESTROY_QUEUE
+
+
+# --- Counts are read again before each warm claim ---
+
+
+async def test_warm_up_recounts_before_each_claim(factory):
+    """Three warm-ups are needed at the start of the cycle. Two machines
+    become hot while the first one starts (a session was released, another
+    worker warmed them); the stale count would still start three."""
+    await commit(
+        factory,
+        config(desired_pool_size=6, warm_pool_min=3),
+        *(machine(f"c{i}", "cold") for i in range(4)),
+    )
+    svc = flow_service()
+    first = []
+
+    async def start(machine_id):
+        if not first:
+            first.append(machine_id)
+            await commit(factory, machine("h1", "hot"), machine("h2", "hot"))
+
+    svc.start_machine.side_effect = start
+
+    await replenisher.run_once(svc, factory)
+
+    assert svc.start_machine.await_count == 1
+
+
+async def test_warm_up_with_no_change_in_the_counts_starts_as_many_as_needed(factory):
+    """The control: with nothing changing mid-cycle all three are started."""
+    await commit(
+        factory,
+        config(desired_pool_size=6, warm_pool_min=3),
+        *(machine(f"c{i}", "cold") for i in range(4)),
+    )
+    svc = flow_service()
+
+    await replenisher.run_once(svc, factory)
+
+    assert svc.start_machine.await_count == 3

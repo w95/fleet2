@@ -8,7 +8,7 @@ it was called. Row locks and interleavings are in tests/pg/test_phased_flows.py.
 
 import asyncio
 from datetime import datetime, timedelta
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -740,3 +740,49 @@ async def test_admin_stop_reports_stopping_at_the_poll_bound(api, factory):
     response = await api.post("/api/ui/machines/m1/stop", headers=ADMIN)
 
     assert response.json() == {"status": "stopping"}
+
+
+# ---------------------------------------------------------------------------
+# fly_phase is built on the one re-check
+# ---------------------------------------------------------------------------
+
+
+async def test_fly_phase_goes_through_the_one_claim_window(factory, monkeypatch):
+    """Changing the re-check (claim_window) changes fly_phase too: with a
+    claim that no longer holds it returns False and sends nothing."""
+    await commit(factory, machine("m1", "stopping", generation=1, state_changed_at=ago(0)))
+    monkeypatch.setattr(phases, "claim_window", AsyncMock(return_value=None))
+    call = AsyncMock()
+
+    assert await phases.fly_phase(factory, "m1", "stopping", 1, call) is False
+
+    call.assert_not_called()
+
+
+async def test_fly_phase_keeps_the_calls_own_error_type(factory):
+    await commit(factory, machine("m1", "stopping", generation=1, state_changed_at=ago(0)))
+
+    async def refused():
+        raise ValueError("Fly said no")
+
+    with pytest.raises(ValueError, match="Fly said no"):
+        await phases.fly_phase(factory, "m1", "stopping", 1, refused)
+
+
+async def test_fly_phase_raises_timeout_error_for_a_call_that_hangs(factory, monkeypatch):
+    await commit(factory, machine("m1", "stopping", generation=1, state_changed_at=ago(0)))
+    monkeypatch.setattr(phases, "FLY_PHASE_SECONDS", 0.3)
+
+    async def hang():
+        await asyncio.sleep(60)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(phases.fly_phase(factory, "m1", "stopping", 1, hang), 5)
+
+
+async def test_fly_phase_sends_when_the_claim_holds(factory):
+    await commit(factory, machine("m1", "stopping", generation=1, state_changed_at=ago(0)))
+    call = AsyncMock()
+
+    assert await phases.fly_phase(factory, "m1", "stopping", 1, call) is True
+    call.assert_awaited_once()

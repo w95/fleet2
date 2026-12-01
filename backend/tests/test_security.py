@@ -286,6 +286,43 @@ async def test_resolve_refuses_a_live_session_past_its_expiry(client, seeded):
     assert resp.json()["detail"] == {"error": "session_not_active", "status": "expired"}
 
 
+@pytest.mark.asyncio
+@patch("app.config.settings.internal_api_token", INTERNAL_TOKEN)
+async def test_resolve_takes_no_lock_for_a_session_clearly_not_expired(
+    client, monkeypatch
+):
+    """The normal path costs nothing extra: the lock is only for confirming
+    an expiry."""
+    from app.routers import internal
+
+    lock = AsyncMock(side_effect=AssertionError("locked an unexpired session"))
+    monkeypatch.setattr(internal, "lock_session_shared", lock)
+
+    resp = await client.get("/internal/resolve/s_live", headers=INTERNAL_AUTH)
+
+    assert resp.status_code == 200
+    lock.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("app.config.settings.internal_api_token", INTERNAL_TOKEN)
+async def test_resolve_confirms_a_real_expiry_under_the_lock(client, seeded, monkeypatch):
+    from app.routers import internal
+
+    async with seeded() as db:
+        session = await db.get(Session, "s_live")
+        session.expires_at = datetime.utcnow() - timedelta(seconds=1)
+        await db.commit()
+    lock = AsyncMock(wraps=internal.lock_session_shared)
+    monkeypatch.setattr(internal, "lock_session_shared", lock)
+
+    resp = await client.get("/internal/resolve/s_live", headers=INTERNAL_AUTH)
+
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == {"error": "session_not_active", "status": "expired"}
+    lock.assert_awaited_once()
+
+
 # ---------------------------------------------------------------------------
 # Session ownership (public API)
 # ---------------------------------------------------------------------------
