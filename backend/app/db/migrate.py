@@ -23,6 +23,9 @@ advisory lock, so only one runner migrates at a time, and reads the state
 again on its own connection. If anything changed since the first look, it
 stops with nothing changed.
 
+``--check`` only inspects and reports what a real run would do, in a
+read-only transaction: no Alembic command, no advisory lock, no writes.
+
 Every migration transaction runs with a short lock timeout (alembic/env.py).
 When a lock is not granted in time, or Postgres breaks a deadlock by
 cancelling the migration, the whole attempt is rolled back and retried after
@@ -524,11 +527,17 @@ def _read_state(conn: Connection, app_tables: set[str]) -> DatabaseState:
     return DatabaseState(revisions=revisions, schema=database_snapshot(conn, app_tables))
 
 
-async def _inspect(database_url: str, lock_timeout: str, app_tables: set[str]) -> DatabaseState:
+async def _inspect(
+    database_url: str, lock_timeout: str, app_tables: set[str], *, read_only: bool = False
+) -> DatabaseState:
     url, connect_args = normalize_database_url(database_url)
     engine = create_async_engine(url, poolclass=NullPool, connect_args=connect_args)
     try:
         async with engine.connect() as conn:
+            if read_only:
+                # The transaction's first statement: from here on the server
+                # refuses any write in it. It is rolled back on exit anyway.
+                await conn.execute(text("SET TRANSACTION READ ONLY"))
             # Transaction-local: the reads below run in this same transaction.
             await conn.execute(
                 text("SELECT set_config('lock_timeout', :timeout, true)"),
@@ -610,33 +619,41 @@ def _upgrade(config: Config, revalidate: Callable[[Connection], None], stamp: st
         config.attributes.pop("stamp_before_upgrade", None)
 
 
-def _migrate_once(config: Config, script: ScriptDirectory, database_url: str, lock_timeout: str) -> str:
-    baseline = baseline_metadata(script)
-    app_tables = set(baseline.tables) | set(Base.metadata.tables)
-    state = asyncio.run(_inspect(database_url, lock_timeout, app_tables))
-    revalidate = _revalidator(state, app_tables)
+@dataclass(frozen=True)
+class Plan:
+    """What a run does with the database it found.
+
+    ``action`` is the result a run reports: "current", "upgraded",
+    "created" or "adopted". ``description`` says it in words.
+    """
+
+    action: str
+    description: str
+
+
+def _plan(state: DatabaseState, script: ScriptDirectory, baseline: MetaData) -> Plan:
+    """Decide from the first inspection. Raises UnknownRevision or SchemaDrift."""
+    heads = tuple(sorted(script.get_heads()))
+    newest = ", ".join(heads)
 
     if state.revisions:
         known = {rev.revision for rev in script.walk_revisions()}
         unknown = [rev for rev in state.revisions if rev not in known]
-        heads = tuple(sorted(script.get_heads()))
         if unknown:
             raise UnknownRevision(
                 f"{VERSION_TABLE} records revision(s) {', '.join(unknown)}, which this "
-                f"release does not have (newest known: {', '.join(heads)}). "
+                f"release does not have (newest known: {newest}). "
                 "Is the database ahead of this code? Nothing was changed."
             )
         if state.revisions == heads:
-            logger.info("database is at the newest revision, %s; nothing to do", ", ".join(heads))
-            return "current"
-        logger.info("database is at revision %s; upgrading to head", ", ".join(state.revisions))
-        _upgrade(config, revalidate, stamp=None)
-        return "upgraded"
+            return Plan("current", f"the database is at the newest revision, {newest}: nothing to do")
+        return Plan(
+            "upgraded",
+            f"the database is at revision {', '.join(state.revisions)}: upgrade it to {newest}",
+        )
 
     if not state.schema:
-        logger.info("no application tables; creating the schema from empty")
-        _upgrade(config, revalidate, stamp=None)
-        return "created"
+        return Plan("created", f"no application tables: create the schema from empty, up to {newest}")
 
     differences = diff_snapshots(metadata_snapshot(baseline), state.schema)
     if differences:
@@ -645,13 +662,50 @@ def _migrate_once(config: Config, script: ScriptDirectory, database_url: str, lo
             f"differ from baseline revision {BASELINE_REVISION}. Nothing was changed.\n"
             + "\n".join(f"  - {line}" for line in differences)
         )
-    logger.info(
-        "unversioned tables match baseline revision %s; stamping it and upgrading to head "
-        "in one transaction",
-        BASELINE_REVISION,
+    return Plan(
+        "adopted",
+        f"unversioned tables match baseline revision {BASELINE_REVISION}: stamp it and "
+        f"upgrade to {newest}, in one transaction",
     )
-    _upgrade(config, revalidate, stamp=BASELINE_REVISION)
-    return "adopted"
+
+
+def _app_tables(baseline: MetaData) -> set[str]:
+    return set(baseline.tables) | set(Base.metadata.tables)
+
+
+def _migrate_once(config: Config, script: ScriptDirectory, database_url: str, lock_timeout: str) -> str:
+    baseline = baseline_metadata(script)
+    app_tables = _app_tables(baseline)
+    state = asyncio.run(_inspect(database_url, lock_timeout, app_tables))
+    plan = _plan(state, script, baseline)
+    logger.info("%s", plan.description)
+
+    if plan.action != "current":
+        stamp = BASELINE_REVISION if plan.action == "adopted" else None
+        _upgrade(config, _revalidator(state, app_tables), stamp=stamp)
+    return plan.action
+
+
+def check(database_url: str, *, lock_timeout: str = LOCK_TIMEOUT) -> Plan:
+    """What a real run would do with the database, without changing it.
+
+    Reads the database once, in a read-only transaction, and classifies it
+    exactly as ``migrate`` does. Never calls Alembic, never takes the
+    migration lock. Raises SchemaDrift or UnknownRevision as a real run
+    would, and LockTimeout if the read itself waited too long for a lock.
+    """
+    script = ScriptDirectory.from_config(alembic_config(database_url, lock_timeout))
+    baseline = baseline_metadata(script)
+    try:
+        state = asyncio.run(
+            _inspect(database_url, lock_timeout, _app_tables(baseline), read_only=True)
+        )
+    except DBAPIError as exc:
+        reason = _retry_reason(exc)
+        if reason is None:
+            raise
+        raise LockTimeout(f"{reason} while reading the database. Nothing was changed.") from exc
+    return _plan(state, script, baseline)
 
 
 def _retry_reason(exc: DBAPIError) -> str | None:
@@ -715,6 +769,22 @@ def _redacted(database_url: str) -> str:
         return "<unparseable DATABASE_URL>"
 
 
+def _run_check(database_url: str, lock_timeout: str) -> int:
+    logger.info("checking %s (read-only: nothing will be changed)", _redacted(database_url))
+    try:
+        plan = check(database_url, lock_timeout=lock_timeout)
+    except MigrationError as exc:
+        logger.error("%s", exc)
+        logger.error("check: a real run would stop here (exit %d)", exc.exit_code)
+        return exc.exit_code
+    except Exception:
+        logger.exception("check failed")
+        return EXIT_FAILED
+    logger.info("a real run would find %s", plan.description)
+    logger.info("check: %s", plan.action)
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m app.db.migrate",
@@ -737,6 +807,13 @@ def main(argv: list[str] | None = None) -> int:
         default=RETRY_DELAY,
         help=f"seconds before the next attempt, times the attempts so far (default {RETRY_DELAY})",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="only inspect, in a read-only transaction, and report what a real run would "
+        "do; change nothing. Exits 0 if a real run would go ahead, 3 on schema drift, "
+        "4 on an unknown revision, 5 if the read waited too long for a lock",
+    )
     args = parser.parse_args(argv)
     if args.attempts < 1:
         parser.error("--attempts must be at least 1")
@@ -747,6 +824,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     database_url = settings.database_url
+    if args.check:
+        return _run_check(database_url, args.lock_timeout)
+
     logger.info("migrating %s", _redacted(database_url))
     try:
         result = migrate(

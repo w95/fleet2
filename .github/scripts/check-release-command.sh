@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs the release command, python -m app.db.migrate, from a built
 # control-plane image against a throwaway Postgres container. The first run
-# must create the schema; the second must find nothing to do and change
-# nothing.
+# must create the schema; the second must find nothing to do, and the
+# read-only check mode must agree; neither may change anything.
 #
 #   .github/scripts/check-release-command.sh fleet-control:ci
 #
@@ -47,7 +47,7 @@ done
 
 release() {
   docker run --rm --network "$network" -e DATABASE_URL="$url" "$image" \
-    python -m app.db.migrate
+    python -m app.db.migrate "$@"
 }
 
 # Schema (without pg_dump's per-run \restrict keys) and the rows the
@@ -71,4 +71,11 @@ grep -q "done: current" "$workdir/second.log"
 picture > "$workdir/after.txt"
 
 diff -u "$workdir/before.txt" "$workdir/after.txt"
-echo "release command: created the schema, then found nothing to do"
+
+echo "--- check mode: expect current, read-only"
+release --check 2>&1 | tee "$workdir/check.log"
+grep -q "check: current" "$workdir/check.log"
+picture > "$workdir/after-check.txt"
+
+diff -u "$workdir/before.txt" "$workdir/after-check.txt"
+echo "release command: created the schema, then found nothing to do; check mode agreed"

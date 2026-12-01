@@ -587,7 +587,42 @@ During a release that runs migration 0002:
 - **Do not pause or resume the pool while the release command runs.** The previous release's pause and resume read the `pool_config` row and insert it if it is missing. If the migration inserts the row in between, that one pause or resume request fails with a unique-key error and has to be repeated.
 - `machines` is altered last, so its exclusive lock is held only for the two `ALTER TABLE` statements and the version update, and the lock timeout bounds how long machine queries can queue behind it.
 
-Adopting an existing production database: the runner only adopts a database that matches the baseline exactly. An older live schema may lack `machines.hot_since` and `machines.total_hot_seconds` (added to the models after the first tables were created), or have them with a server default if they were added by hand. The runner then refuses (exit 3) and lists the differences; reconcile the schema by hand with the baseline (`backend/tests/pg/sql/create_all_f367f33.sql` shows it exactly) and deploy again.
+Adopting an existing production database: the runner only adopts a database that matches the baseline exactly. An older live schema may lack `machines.hot_since` and `machines.total_hot_seconds` (added to the models after the first tables were created), or have them with a server default if they were added by hand. The runner then refuses (exit 3) and lists the differences; reconcile the schema by hand with the baseline (`backend/tests/pg/sql/create_all_f367f33.sql` shows it exactly) and deploy again. Find this out before deploying with `--check`.
+
+#### Checking a database before the first deploy
+Run the release's runner in check mode against the production database before the first deploy that includes migrations:
+
+```bash
+cd backend
+DATABASE_URL=<a URL that reaches the database> python -m app.db.migrate --check
+```
+
+Use the code of the release you are about to deploy (a checkout of it, or its image), so the runner knows the same revisions. `DATABASE_URL` must be in the form the app uses (`postgresql+asyncpg://...`) and reach the database from wherever you run it. Check mode changes nothing: it reads the database once in a read-only transaction (the server refuses any write in it), calls no Alembic command, stamps nothing and takes no migration lock.
+
+How to read the result:
+
+| Exit | Last line | Meaning |
+|------|-----------|---------|
+| 0 | `check: adopted` | The tables match the baseline. The deploy will stamp `0001` and upgrade, in one transaction |
+| 0 | `check: upgraded` / `check: current` / `check: created` | Already versioned (an older revision, or the newest one), or no application tables at all. The deploy will go ahead |
+| 3 | `check: a real run would stop here (exit 3)` | Schema drift. The lines starting with `-` list each difference from the baseline; the deploy would stop with nothing changed |
+| 4 | `check: a real run would stop here (exit 4)` | `alembic_version` names a revision this release does not know. Is the database ahead of this code? |
+| 5 | `check: a real run would stop here (exit 5)` | The read waited longer than the lock timeout, behind a transaction holding a table exclusively (a migration running at that moment?). Run the check again |
+| 1 | a traceback | The check could not run, for example the database is unreachable |
+
+The most likely drift on a database whose hot-time columns were added by hand is a leftover default, because a `NOT NULL` column cannot be added to a table with rows without one:
+
+```
+  - column machines.total_hot_seconds is INTEGER NOT NULL DEFAULT 0, expected INTEGER NOT NULL
+```
+
+Clear it, then run the check again until it reports `adopted`:
+
+```sql
+ALTER TABLE machines ALTER COLUMN total_hot_seconds DROP DEFAULT;
+```
+
+This is safe while the current release runs: it always writes `total_hot_seconds` itself. Reconcile any other reported difference against the baseline the same way, and take the backup the rollout plan asks for first.
 
 Downgrading below the baseline (`alembic downgrade base`) is refused: it would drop every table and its data.
 
