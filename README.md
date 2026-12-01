@@ -260,7 +260,10 @@ fleet2/
 │   ├── alembic/                   # Migrations: env.py and versions/ (0001 baseline, 0002, ...)
 │   ├── alembic.ini
 │   ├── Dockerfile                 # Production container (multi-stage, builds the dashboard)
-│   └── requirements.txt           # Python dependencies
+│   ├── requirements.in            # Runtime dependency ranges (edit these, then make lock)
+│   ├── requirements.txt           # Runtime lock with hashes: what the image installs
+│   ├── requirements-test.in       # Test dependency ranges
+│   └── requirements-test.txt      # Test lock with hashes (CI and local development)
 ├── frontend/                      # React admin dashboard
 │   ├── src/
 │   │   ├── main.tsx               # React entry point + router
@@ -652,7 +655,9 @@ DATABASE_URL=... alembic check
 # 1. Start PostgreSQL via Docker Compose
 make db-up
 
-# 2. Install Python + frontend dependencies (the backend needs Python 3.11)
+# 2. Install Python + frontend dependencies. make install creates
+#    backend/.venv with python3.11 (the version the image runs) and installs
+#    both hash-locked requirement files
 make install
 make install-frontend
 
@@ -683,7 +688,10 @@ Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, 
 
 If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`).
 
-The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build. The image serves it from `/app/static`. A checkout has no bundle (`backend/static/` is ignored), so `make dev` serves the API only and the dashboard comes from the Vite dev server.
+The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build. The image serves it from `/app/static`. A checkout has no bundle (`backend/static/` is ignored), so `make dev` serves the API only and the dashboard comes from the Vite dev server. Both images run as an unprivileged user (uid 10001) and write nothing to disk.
+
+#### Dependencies
+Python dependencies are locked with hashes. The ranges live in `backend/requirements.in` (runtime) and `backend/requirements-test.in` (tests); `make lock` compiles them with [uv](https://docs.astral.sh/uv/) into `backend/requirements.txt` and `backend/requirements-test.txt`. Never edit the lock files by hand. The image installs `requirements.txt` only, with `--require-hashes`, so it holds no test package and every build of a commit installs the same files; CI and `make install` install both. Runtime and test packages are resolved together, so a package both need gets one version and the image runs what the tests ran. `make lock` keeps the versions already locked; `make lock LOCK_ARGS=--upgrade` moves every package to the newest version its range allows. The base images in both Dockerfiles are pinned by digest too.
 
 ---
 
@@ -788,7 +796,7 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI
-`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). Deploys stay manual.
+`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). The image checks run each image as built: both must run as a non-root user, the control-plane image must hold exactly the runtime lock and no test package, its release command must create the schema on a throwaway Postgres, and the server must then serve the dashboard from that database. Deploys stay manual. Deploys stay manual.
 
 #### Integration Tests (4 tests — real Fly.io deployments)
 These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run. They run only with `make test-integration` (or `pytest -m integration`).
