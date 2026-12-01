@@ -1243,12 +1243,6 @@ def test_a_malformed_entry_is_not_an_orphan(entry):
     assert orphan_candidate(entry, set(), datetime.now(timezone.utc)) is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TypeError,
-    reason="orphan_candidate tests `state in frozenset` and an unhashable state "
-    "raises, which aborts the whole pass",
-)
 async def test_an_unhashable_state_in_a_list_entry_does_not_abort_the_pass(factory):
     await commit(factory, machine("m1", "hot"))
     odd = {**fly("odd", "started"), "state": {"value": "started"}}

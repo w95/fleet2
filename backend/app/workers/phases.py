@@ -112,11 +112,12 @@ async def confirm(machine_svc: MachineService, machine_id: str) -> dict | None:
 
 async def run_bounded(
     jobs: Iterable[tuple[str, Callable[[], Awaitable[object]]]],
-    limit: int = CONFIRM_CONCURRENCY,
+    limit: int | None = None,
 ) -> None:
-    """Run ``(machine_id, job)`` pairs at most ``limit`` at a time. A job that
+    """Run ``(machine_id, job)`` pairs at most ``limit`` at a time
+    (``CONFIRM_CONCURRENCY`` by default, read at call time). A job that
     raises is logged and does not affect the others."""
-    semaphore = asyncio.Semaphore(limit)
+    semaphore = asyncio.Semaphore(limit or CONFIRM_CONCURRENCY)
 
     async def one(machine_id: str, job: Callable[[], Awaitable[object]]) -> None:
         async with semaphore:

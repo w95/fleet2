@@ -504,21 +504,35 @@ def _created_at(fly: dict) -> datetime | None:
     return created
 
 
+def _text(value: object, limit: int) -> str | None:
+    """A non-empty string that fits its column, or None."""
+    if isinstance(value, str) and value and len(value) <= limit:
+        return value
+    return None
+
+
 def _orphan_row(fly: dict) -> dict:
-    """Columns for an adopted orphan's row, from Fly's list entry, with the
-    settings the replenisher would have used where Fly gives nothing."""
-    config = fly.get("config") or {}
-    guest = config.get("guest") or {}
+    """Columns for an adopted orphan's row, from Fly's confirmed read, with
+    the settings the replenisher would have used wherever Fly gives nothing
+    usable. Never raises on an odd shape: an orphan that cannot be adopted
+    would keep running, and billing, for ever."""
+    config = fly.get("config")
+    config = config if isinstance(config, dict) else {}
+    guest = config.get("guest")
+    guest = guest if isinstance(guest, dict) else {}
     cpu_kind, cpus = guest.get("cpu_kind"), guest.get("cpus")
+    size = (
+        f"{cpu_kind}-cpu-{cpus}x"
+        if isinstance(cpu_kind, str) and cpu_kind and isinstance(cpus, int) and cpus > 0
+        else None
+    )
     return dict(
         machine_id=fly["id"],
         fly_app=settings.fly_browser_app,
-        region=fly.get("region") or settings.default_region,
-        size=(
-            f"{cpu_kind}-cpu-{cpus}x" if cpu_kind and cpus else settings.machine_size
-        ),
-        image=config.get("image") or "unknown",
-        ip=fly.get("private_ip"),
+        region=_text(fly.get("region"), 10) or settings.default_region,
+        size=_text(size, 50) or settings.machine_size,
+        image=_text(config.get("image"), 10_000) or "unknown",
+        ip=_text(fly.get("private_ip"), 100),
     )
 
 
@@ -585,9 +599,14 @@ def orphan_candidate(fly: object, known_ids: set[str], now: datetime) -> bool:
     name = fly.get("name")
     if not isinstance(machine_id, str) or not machine_id or machine_id in known_ids:
         return False
+    if len(machine_id) > Machine.id.type.length:
+        return False  # cannot be one of ours: no row could hold it
     if not isinstance(name, str) or not name.startswith(ORPHAN_NAME_PREFIX):
         return False
-    if fly.get("state") in _FLY_GOING:
+    state = fly.get("state")
+    # A state that is not a string says nothing; the read by ID that every
+    # candidate gets before adoption requires a real one.
+    if isinstance(state, str) and state in _FLY_GOING:
         return False
     created = _created_at(fly)
     if created is None:
