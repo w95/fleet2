@@ -8,6 +8,9 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Seconds Fly waits after SIGTERM before it kills a stopping machine.
+DEFAULT_STOP_KILL_TIMEOUT = 10
+
 
 class MachineService:
     """Manages Fly.io machine lifecycle via Machines API."""
@@ -132,23 +135,39 @@ class MachineService:
         )
         resp.raise_for_status()
 
-    async def stop_machine(self, machine_id: str) -> None:
-        """Stop a running machine."""
+    async def stop_machine(
+        self, machine_id: str, kill_timeout: int = DEFAULT_STOP_KILL_TIMEOUT
+    ) -> None:
+        """Ask Fly to stop a running machine.
+
+        Fly sends SIGTERM, then SIGKILL after ``kill_timeout`` seconds.
+        Without a timeout Chromium can take over 90 seconds to exit on its
+        own. A successful call means Fly accepted the stop, not that the
+        machine has stopped.
+        """
         resp = await self.client.post(
             self._url(f"machines/{machine_id}/stop"),
+            json={"timeout": f"{kill_timeout}s"},
             headers=self._headers(),
             timeout=30.0,
         )
         resp.raise_for_status()
 
     async def destroy_machine(self, machine_id: str) -> None:
-        """Delete/destroy a machine permanently."""
+        """Delete/destroy a machine permanently.
+
+        A 404 means the machine no longer exists, which is the outcome asked
+        for, so it counts as success. Any other error status raises.
+        """
         resp = await self.client.delete(
             self._url(f"machines/{machine_id}"),
             headers=self._headers(),
             params={"force": "true"},
             timeout=30.0,
         )
+        if resp.status_code == 404:
+            logger.info(f"Machine {machine_id} was already gone from Fly (404)")
+            return
         resp.raise_for_status()
 
     async def get_machine(self, machine_id: str) -> dict:
