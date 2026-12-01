@@ -592,7 +592,7 @@ Limits, by design:
 
 During a release that runs migration 0002:
 - **Do not pause or resume the pool while the release command runs.** The previous release's pause and resume read the `pool_config` row and insert it if it is missing. If the migration inserts the row in between, that one pause or resume request fails with a unique-key error and has to be repeated.
-- `machines` is altered last, so its exclusive lock is held only for the two `ALTER TABLE` statements and the version update, and the lock timeout bounds how long machine queries can queue behind it.
+- **Machine queries pause briefly, twice.** `machines` is altered last, so nothing else is waited for while it is locked. First, while the `ALTER TABLE` waits for transactions already reading `machines`, new machine queries queue behind it; the lock timeout (5 seconds) bounds that wait per attempt, and an attempt that times out is rolled back and retried. Then, once granted, the exclusive lock is held through the two `ALTER TABLE` statements, the version update, the check of the result and the commit. The timeout bounds each wait for a lock, not the total time traffic can be delayed across retries.
 
 Adopting an existing production database: the runner only adopts a database that matches the baseline exactly. An older live schema may lack `machines.hot_since` and `machines.total_hot_seconds` (added to the models after the first tables were created), or have them with a server default if they were added by hand. The runner then refuses (exit 3) and lists the differences; reconcile the schema by hand with the baseline (`backend/tests/pg/sql/create_all_f367f33.sql` shows it exactly) and deploy again. Find this out before deploying with `--check`.
 
@@ -612,8 +612,8 @@ How to read the result:
 
 | Exit | Last line | Meaning |
 |------|-----------|---------|
-| 0 | `check: adopted` | The tables match the baseline. The deploy will stamp `0001` and upgrade, in one transaction |
-| 0 | `check: upgraded` / `check: current` / `check: created` | Already versioned (an older revision, or the newest one), or no application tables at all. The deploy will go ahead |
+| 0 | `check: adopted` | The tables match the baseline. A real run would plan to stamp `0001` and upgrade, in one transaction |
+| 0 | `check: upgraded` / `check: current` / `check: created` | Already versioned (an older revision, or the newest one), or no application tables at all. A real run would plan to go ahead. `current` reports the recorded revision only; it does not re-verify the tables |
 | 3 | `check: a real run would stop here (exit 3)` | Schema drift. The lines starting with `-` list each difference from the baseline; the deploy would stop with nothing changed |
 | 4 | `check: a real run would stop here (exit 4)` | `alembic_version` names a revision this release does not know. Is the database ahead of this code? |
 | 5 | `check: a real run would stop here (exit 5)` | Every attempt to read waited longer than the lock timeout, behind a transaction holding a table exclusively (a migration running at that moment?). Run the check again later |
