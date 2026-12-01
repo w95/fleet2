@@ -37,6 +37,8 @@ export interface PoolStatus {
   assigned: number;
   stopping: number;
   destroy_queue: number;
+  destroying: number;
+  provisioning: number;
   paused: boolean;
 }
 

@@ -42,12 +42,14 @@ export default function Machines() {
           className="bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm text-gray-200"
         >
           <option value="">All</option>
+          <option value="provisioning">Provisioning</option>
           <option value="hot">Hot</option>
           <option value="cold">Cold</option>
           <option value="assigned">Assigned</option>
           <option value="starting">Starting</option>
           <option value="stopping">Stopping</option>
           <option value="destroy_queue">Destroy Queue</option>
+          <option value="destroying">Destroying</option>
         </select>
       </div>
 
@@ -101,7 +103,7 @@ export default function Machines() {
                           {busyId === m.id ? "Stopping..." : "Stop"}
                         </button>
                       )}
-                      {m.pool !== "destroy_queue" && m.pool !== "destroyed" && (
+                      {m.pool !== "destroy_queue" && m.pool !== "destroying" && m.pool !== "destroyed" && (
                         <button
                           onClick={() => handleAction("destroy", m.id)}
                           disabled={busyId === m.id}
