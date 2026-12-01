@@ -7,7 +7,8 @@ untouched.
 
 What it finds, and what it does:
 
-* a recognised revision in alembic_version: upgrade to head;
+* the newest revision in alembic_version: nothing;
+* an older recognised revision: upgrade to head;
 * no application tables: upgrade to head from empty;
 * application tables but no revision recorded (alembic_version absent or
   empty): compare them with the baseline revision. If they match, stamp the
@@ -15,12 +16,17 @@ What it finds, and what it does:
   differences and exit non-zero without changing anything;
 * a revision this code does not know: exit non-zero.
 
-The database is inspected here, before Alembic runs, and not from inside
-alembic/env.py, which starts its own event loop.
+The database is inspected here first, before Alembic runs and not from
+inside alembic/env.py, which starts its own event loop; drift and unknown
+revisions stop the run there. The migration transaction then takes an
+advisory lock, so only one runner migrates at a time, and reads the state
+again on its own connection. If anything changed since the first look, it
+stops with nothing changed.
 
-Every migration runs with a short lock timeout (alembic/env.py). When a lock
-is not granted in time, the whole attempt is rolled back and retried after a
-pause, a bounded number of times. Without the timeout an ALTER TABLE queued
+Every migration transaction runs with a short lock timeout (alembic/env.py).
+When a lock is not granted in time, or Postgres breaks a deadlock by
+cancelling the migration, the whole attempt is rolled back and retried after
+a pause, a bounded number of times. Without the timeout an ALTER TABLE queued
 behind a long-running transaction would block every query arriving after it.
 """
 
@@ -31,14 +37,14 @@ import asyncio
 import logging
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import MetaData, inspect, text
+from sqlalchemy import Column, MetaData, inspect, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import DBAPIError
@@ -65,14 +71,22 @@ LOCK_TIMEOUT = "5s"
 MAX_ATTEMPTS = 5
 RETRY_DELAY = 2.0
 
-# SQLSTATE lock_not_available, raised when lock_timeout expires.
-_LOCK_NOT_AVAILABLE = "55P03"
+# Key of the transaction-level advisory lock every migration transaction
+# takes first (alembic/env.py), so that two runners never migrate at once.
+MIGRATION_LOCK_KEY = 7_036_574_116_301_660_211
+
+# SQLSTATEs after which an attempt is rolled back and retried.
+_RETRYABLE = {
+    "55P03": "lock not granted within the lock timeout",  # lock_not_available
+    "40P01": "deadlock detected",  # deadlock_detected
+}
 
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_SCHEMA_DRIFT = 3
 EXIT_UNKNOWN_REVISION = 4
 EXIT_LOCK_TIMEOUT = 5
+EXIT_STATE_CHANGED = 6
 
 
 class MigrationError(Exception):
@@ -94,18 +108,25 @@ class UnknownRevision(MigrationError):
 
 
 class LockTimeout(MigrationError):
-    """Locks were not granted within the timeout on any attempt."""
+    """Every attempt hit a lock timeout or a deadlock. Nothing was changed."""
 
     exit_code = EXIT_LOCK_TIMEOUT
+
+
+class StateChanged(MigrationError):
+    """The database changed between inspection and migration. Nothing was changed."""
+
+    exit_code = EXIT_STATE_CHANGED
 
 
 @dataclass(frozen=True)
 class MigrationResult:
     """What a successful run did.
 
-    ``action`` is "upgraded" (a revision was recorded), "created" (no
-    application tables) or "adopted" (baseline stamped, then upgraded).
-    ``attempts`` counts the lock-timeout retries plus the successful one.
+    ``action`` is "current" (already at head, nothing done), "upgraded" (an
+    older revision was recorded), "created" (no application tables) or
+    "adopted" (baseline stamped, then upgraded). ``attempts`` counts the
+    retried attempts plus the successful one.
     """
 
     action: str
@@ -115,32 +136,84 @@ class MigrationResult:
 # --- Schema comparison -----------------------------------------------------
 #
 # A schema is reduced to a snapshot, one entry per table:
-#   columns       {name: (type as Postgres DDL, nullable)}
+#   columns       {name: {"type": Postgres DDL type, "nullable": bool,
+#                         "default": None | AUTOINCREMENT | expression}}
 #   primary_key   column names in key order
-#   indexes       {name: (columns or expressions, unique, partial-index WHERE)}
-#   foreign_keys  sorted (columns, referred table, referred columns)
-# Column order, server defaults, sequences and constraint names other than
-# index names are not compared.
+#   indexes       {name: {"columns", "unique", "method", "plain", "valid",
+#                         "predicate"}}, primary key index excluded. "plain"
+#                 means no expressions and default ordering, operator class
+#                 and collation on every key column.
+#   foreign_keys  sorted (columns, referred table, referred columns, options)
+#   extras        sorted descriptions of anything else attached to the table:
+#                 other constraints (unique, check, exclusion, constraint
+#                 triggers), user triggers, rules, row-level security and
+#                 policies, a non-plain table kind or persistence
+# Column order and constraint names other than index names are not compared.
+
+# A column whose values come from a sequence owned by the column (SERIAL) or
+# from an identity. Either is accepted for the baseline's integer keys.
+AUTOINCREMENT = "autoincrement"
 
 _PG_DIALECT = postgresql.dialect()
 
+_FK_ACTIONS = {"a": "NO ACTION", "r": "RESTRICT", "c": "CASCADE", "n": "SET NULL", "d": "SET DEFAULT"}
+_FK_MATCH = {"s": "SIMPLE", "f": "FULL", "p": "PARTIAL"}
+
+
+def _fk_options(
+    on_delete: str | None,
+    on_update: str | None,
+    match: str | None,
+    deferrable: bool,
+    initially_deferred: bool,
+    valid: bool,
+) -> str:
+    options = (
+        f"ON DELETE {(on_delete or 'NO ACTION').upper()} "
+        f"ON UPDATE {(on_update or 'NO ACTION').upper()} "
+        f"MATCH {(match or 'SIMPLE').upper()}"
+    )
+    if deferrable:
+        options += " DEFERRABLE INITIALLY " + ("DEFERRED" if initially_deferred else "IMMEDIATE")
+    else:
+        options += " NOT DEFERRABLE"
+    if not valid:
+        options += " NOT VALID"
+    return options
+
+
+def _expected_default(column: Column) -> str | None:
+    if column.table.autoincrement_column is column:
+        return AUTOINCREMENT
+    if column.server_default is not None:
+        arg = getattr(column.server_default, "arg", None)
+        return getattr(arg, "text", str(arg))
+    return None
+
 
 def metadata_snapshot(metadata: MetaData) -> dict[str, dict]:
-    """Snapshot of the tables a MetaData describes."""
+    """Snapshot of the tables a MetaData describes, as create_all would build them."""
     snapshot: dict[str, dict] = {}
     for table in metadata.sorted_tables:
         snapshot[table.name] = {
             "columns": {
-                column.name: (column.type.compile(dialect=_PG_DIALECT), bool(column.nullable))
+                column.name: {
+                    "type": column.type.compile(dialect=_PG_DIALECT),
+                    "nullable": bool(column.nullable),
+                    "default": _expected_default(column),
+                }
                 for column in table.columns
             },
             "primary_key": tuple(column.name for column in table.primary_key.columns),
             "indexes": {
-                index.name: (
-                    tuple(column.name for column in index.columns),
-                    bool(index.unique),
-                    None,
-                )
+                index.name: {
+                    "columns": tuple(column.name for column in index.columns),
+                    "unique": bool(index.unique),
+                    "method": index.dialect_kwargs.get("postgresql_using") or "btree",
+                    "plain": True,
+                    "valid": True,
+                    "predicate": None,
+                }
                 for index in table.indexes
             },
             "foreign_keys": sorted(
@@ -148,54 +221,231 @@ def metadata_snapshot(metadata: MetaData) -> dict[str, dict]:
                     tuple(element.parent.name for element in fk.elements),
                     fk.referred_table.name,
                     tuple(element.column.name for element in fk.elements),
+                    _fk_options(
+                        fk.ondelete,
+                        fk.onupdate,
+                        fk.match,
+                        bool(fk.deferrable),
+                        (fk.initially or "").upper() == "DEFERRED",
+                        True,
+                    ),
                 )
                 for fk in table.foreign_key_constraints
             ),
+            "extras": [],
         }
     return snapshot
+
+
+_TABLE_SQL = text(
+    """
+    SELECT c.oid, c.relkind::text AS relkind, c.relpersistence::text AS relpersistence,
+           c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema() AND c.relname = :table
+    """
+)
+
+_COLUMN_DEFAULTS_SQL = text(
+    """
+    SELECT a.attname AS name,
+           a.attidentity::text AS identity,
+           a.attgenerated::text AS generated,
+           pg_get_expr(d.adbin, d.adrelid) AS default_expr,
+           coalesce(
+               pg_get_expr(d.adbin, d.adrelid) = format(
+                   'nextval(%L::regclass)',
+                   pg_get_serial_sequence(a.attrelid::regclass::text, a.attname)::regclass::text
+               ),
+               false
+           ) AS owned_serial
+    FROM pg_attribute a
+    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = :oid AND a.attnum > 0 AND NOT a.attisdropped
+    """
+)
+
+_INDEXES_SQL = text(
+    """
+    SELECT ic.relname AS name,
+           am.amname AS method,
+           i.indisunique AS unique,
+           (i.indisvalid AND i.indisready AND i.indislive) AS valid,
+           pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           (i.indexprs IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM unnest(i.indoption::int2[]) AS o(option) WHERE o.option <> 0)
+            AND NOT EXISTS (
+                SELECT 1 FROM unnest(i.indclass::oid[]) AS k(opclass)
+                JOIN pg_opclass opc ON opc.oid = k.opclass
+                WHERE NOT opc.opcdefault)
+            AND NOT EXISTS (
+                SELECT 1 FROM unnest(i.indcollation::oid[], i.indkey::int2[]) AS k(coll, attnum)
+                JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                WHERE k.coll <> a.attcollation)
+           ) AS plain,
+           ARRAY(
+               SELECT coalesce(a.attname, '(expression)')
+               FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+               LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+               ORDER BY k.ord
+           ) AS columns
+    FROM pg_index i
+    JOIN pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_am am ON am.oid = ic.relam
+    WHERE i.indrelid = :oid AND NOT i.indisprimary
+    """
+)
+
+_FOREIGN_KEYS_SQL = text(
+    """
+    SELECT ARRAY(
+               SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+               JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+               ORDER BY k.ord
+           ) AS columns,
+           ref.relname AS referred_table,
+           ARRAY(
+               SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
+               JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
+               ORDER BY k.ord
+           ) AS referred_columns,
+           con.confdeltype::text AS on_delete,
+           con.confupdtype::text AS on_update,
+           con.confmatchtype::text AS match,
+           con.condeferrable AS deferrable,
+           con.condeferred AS deferred,
+           con.convalidated AS valid
+    FROM pg_constraint con
+    JOIN pg_class ref ON ref.oid = con.confrelid
+    WHERE con.conrelid = :oid AND con.contype = 'f'
+    """
+)
+
+# 'n' rows are the NOT NULL constraints of Postgres 18+, already covered by
+# the columns' nullability.
+_EXTRAS_SQL = text(
+    """
+    SELECT 'constraint ' || conname || ': ' || pg_get_constraintdef(oid) AS extra
+    FROM pg_constraint
+    WHERE conrelid = :oid AND contype NOT IN ('p', 'f', 'n')
+    UNION ALL
+    SELECT 'deferrable primary key ' || conname
+    FROM pg_constraint WHERE conrelid = :oid AND contype = 'p' AND condeferrable
+    UNION ALL
+    SELECT 'trigger ' || tgname || ': ' || pg_get_triggerdef(oid)
+    FROM pg_trigger WHERE tgrelid = :oid AND NOT tgisinternal
+    UNION ALL
+    SELECT 'rule ' || rulename || ': ' || pg_get_ruledef(oid)
+    FROM pg_rewrite WHERE ev_class = :oid AND rulename <> '_RETURN'
+    UNION ALL
+    SELECT 'policy ' || polname FROM pg_policy WHERE polrelid = :oid
+    """
+)
+
+
+def _column_default(row) -> str | None:
+    if row.identity:
+        return AUTOINCREMENT
+    if row.generated:
+        return f"GENERATED ALWAYS AS {row.default_expr}"
+    if row.owned_serial:
+        return AUTOINCREMENT
+    return row.default_expr
+
+
+def _table_snapshot(conn: Connection, inspector, name: str) -> dict:
+    table = conn.execute(_TABLE_SQL, {"table": name}).one()
+    oid = table.oid
+
+    defaults = {
+        row.name: _column_default(row) for row in conn.execute(_COLUMN_DEFAULTS_SQL, {"oid": oid})
+    }
+
+    extras = [row.extra for row in conn.execute(_EXTRAS_SQL, {"oid": oid})]
+    if table.relkind != "r":
+        extras.append(f"relation kind {table.relkind!r} instead of an ordinary table")
+    if table.relpersistence != "p":
+        extras.append(f"persistence {table.relpersistence!r} instead of a permanent table")
+    if table.relrowsecurity:
+        extras.append("row-level security enabled")
+    if table.relforcerowsecurity:
+        extras.append("row-level security forced")
+
+    return {
+        "columns": {
+            column["name"]: {
+                "type": column["type"].compile(dialect=conn.dialect),
+                "nullable": bool(column["nullable"]),
+                "default": defaults.get(column["name"]),
+            }
+            for column in inspector.get_columns(name)
+        },
+        "primary_key": tuple(inspector.get_pk_constraint(name)["constrained_columns"]),
+        "indexes": {
+            row.name: {
+                "columns": tuple(row.columns),
+                "unique": bool(row.unique),
+                "method": row.method,
+                "plain": bool(row.plain),
+                "valid": bool(row.valid),
+                "predicate": row.predicate,
+            }
+            for row in conn.execute(_INDEXES_SQL, {"oid": oid})
+        },
+        "foreign_keys": sorted(
+            (
+                tuple(row.columns),
+                row.referred_table,
+                tuple(row.referred_columns),
+                _fk_options(
+                    _FK_ACTIONS.get(row.on_delete, row.on_delete),
+                    _FK_ACTIONS.get(row.on_update, row.on_update),
+                    _FK_MATCH.get(row.match, row.match),
+                    row.deferrable,
+                    row.deferred,
+                    row.valid,
+                ),
+            )
+            for row in conn.execute(_FOREIGN_KEYS_SQL, {"oid": oid})
+        ),
+        "extras": sorted(extras),
+    }
 
 
 def database_snapshot(conn: Connection, tables: Iterable[str]) -> dict[str, dict]:
     """Snapshot of those of ``tables`` that exist in the connected database."""
     inspector = inspect(conn)
     present = set(inspector.get_table_names())
-    snapshot: dict[str, dict] = {}
-    for name in sorted(present.intersection(tables)):
-        snapshot[name] = {
-            "columns": {
-                column["name"]: (column["type"].compile(dialect=conn.dialect), bool(column["nullable"]))
-                for column in inspector.get_columns(name)
-            },
-            "primary_key": tuple(inspector.get_pk_constraint(name)["constrained_columns"]),
-            "indexes": {
-                index["name"]: (
-                    tuple(index.get("expressions") or index["column_names"]),
-                    bool(index["unique"]),
-                    index.get("dialect_options", {}).get("postgresql_where"),
-                )
-                for index in inspector.get_indexes(name)
-            },
-            "foreign_keys": sorted(
-                (
-                    tuple(fk["constrained_columns"]),
-                    fk["referred_table"],
-                    tuple(fk["referred_columns"]),
-                )
-                for fk in inspector.get_foreign_keys(name)
-            ),
-        }
-    return snapshot
+    return {name: _table_snapshot(conn, inspector, name) for name in sorted(present.intersection(tables))}
 
 
-def _describe_column(shape: tuple[str, bool]) -> str:
-    type_, nullable = shape
-    return f"{type_} {'NULL' if nullable else 'NOT NULL'}"
+def _describe_column(shape: dict) -> str:
+    text_ = f"{shape['type']} {'NULL' if shape['nullable'] else 'NOT NULL'}"
+    if shape["default"] == AUTOINCREMENT:
+        return f"{text_}, auto-increment (owned sequence or identity)"
+    if shape["default"] is not None:
+        return f"{text_} DEFAULT {shape['default']}"
+    return text_
 
 
-def _describe_index(shape: tuple) -> str:
-    columns, unique, where = shape
-    text_ = f"{'UNIQUE ' if unique else ''}({', '.join(str(c) for c in columns)})"
-    return f"{text_} WHERE {where}" if where else text_
+def _describe_index(shape: dict) -> str:
+    text_ = (
+        f"{'UNIQUE ' if shape['unique'] else ''}USING {shape['method']} "
+        f"({', '.join(str(c) for c in shape['columns'])})"
+    )
+    if shape["predicate"]:
+        text_ += f" WHERE {shape['predicate']}"
+    if not shape["plain"]:
+        text_ += " with expressions or non-default ordering, operator class or collation"
+    if not shape["valid"]:
+        text_ += " (INVALID)"
+    return text_
+
+
+def _describe_foreign_key(fk: tuple) -> str:
+    columns, referred_table, referred_columns, options = fk
+    return f"({', '.join(columns)}) REFERENCES {referred_table}({', '.join(referred_columns)}) {options}"
 
 
 def diff_snapshots(expected: dict[str, dict], actual: dict[str, dict]) -> list[str]:
@@ -240,10 +490,17 @@ def diff_snapshots(expected: dict[str, dict], actual: dict[str, dict]) -> list[s
 
         for fk in want["foreign_keys"]:
             if fk not in have["foreign_keys"]:
-                lines.append(f"missing foreign key on {table}: {fk}")
+                lines.append(f"missing foreign key on {table}: {_describe_foreign_key(fk)}")
         for fk in have["foreign_keys"]:
             if fk not in want["foreign_keys"]:
-                lines.append(f"unexpected foreign key on {table}: {fk}")
+                lines.append(f"unexpected foreign key on {table}: {_describe_foreign_key(fk)}")
+
+        for extra in want["extras"]:
+            if extra not in have["extras"]:
+                lines.append(f"missing {extra} on {table}")
+        for extra in have["extras"]:
+            if extra not in want["extras"]:
+                lines.append(f"unexpected {extra} on {table}")
     return lines
 
 
@@ -252,7 +509,7 @@ def diff_snapshots(expected: dict[str, dict], actual: dict[str, dict]) -> list[s
 
 @dataclass(frozen=True)
 class DatabaseState:
-    # Rows of alembic_version; None when the table does not exist.
+    # Rows of alembic_version, sorted; None when the table does not exist.
     revisions: tuple[str, ...] | None
     # Snapshot of the application tables that exist.
     schema: dict[str, dict]
@@ -263,7 +520,7 @@ def _read_state(conn: Connection, app_tables: set[str]) -> DatabaseState:
     revisions = None
     if VERSION_TABLE in tables:
         rows = conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}"))
-        revisions = tuple(row[0] for row in rows)
+        revisions = tuple(sorted(row[0] for row in rows))
     return DatabaseState(revisions=revisions, schema=database_snapshot(conn, app_tables))
 
 
@@ -272,13 +529,52 @@ async def _inspect(database_url: str, lock_timeout: str, app_tables: set[str]) -
     engine = create_async_engine(url, poolclass=NullPool, connect_args=connect_args)
     try:
         async with engine.connect() as conn:
+            # Transaction-local: the reads below run in this same transaction.
             await conn.execute(
-                text("SELECT set_config('lock_timeout', :timeout, false)"),
+                text("SELECT set_config('lock_timeout', :timeout, true)"),
                 {"timeout": lock_timeout},
             )
             return await conn.run_sync(_read_state, app_tables)
     finally:
         await engine.dispose()
+
+
+def _revalidator(expected: DatabaseState, app_tables: set[str]) -> Callable[[Connection], None]:
+    """A check for alembic/env.py to run inside the migration transaction.
+
+    It runs after the advisory lock is taken and before anything is written,
+    on the connection that will migrate. It raises StateChanged, rolling the
+    transaction back, unless the database is exactly as first inspected.
+    """
+
+    def revalidate(conn: Connection) -> None:
+        current = _read_state(conn, app_tables)
+        if current == expected:
+            return
+        changes: list[str] = []
+        if current.revisions != expected.revisions:
+            changes.append(
+                f"{VERSION_TABLE} was {_describe_revisions(expected.revisions)}, "
+                f"is now {_describe_revisions(current.revisions)}"
+            )
+        changes.extend(diff_snapshots(expected.schema, current.schema))
+        if not changes:
+            changes.append("index definitions changed")
+        raise StateChanged(
+            "the database changed between the first inspection and the migration "
+            "(another runner, or someone altering the schema?). Nothing was changed.\n"
+            + "\n".join(f"  - {line}" for line in changes)
+        )
+
+    return revalidate
+
+
+def _describe_revisions(revisions: tuple[str, ...] | None) -> str:
+    if revisions is None:
+        return "absent"
+    if not revisions:
+        return "empty"
+    return ", ".join(revisions)
 
 
 # --- Running ---------------------------------------------------------------
@@ -300,27 +596,46 @@ def baseline_metadata(script: ScriptDirectory) -> MetaData:
     return script.get_revision(BASELINE_REVISION).module.baseline_metadata()
 
 
+def _upgrade(config: Config, revalidate: Callable[[Connection], None], stamp: str | None) -> None:
+    """alembic upgrade head, with the runner's checks inside its transaction."""
+    config.attributes["revalidate"] = revalidate
+    if stamp:
+        # alembic/env.py stamps inside the upgrade's transaction, so if the
+        # upgrade fails the database is left unversioned, exactly as found.
+        config.attributes["stamp_before_upgrade"] = stamp
+    try:
+        command.upgrade(config, "head")
+    finally:
+        config.attributes.pop("revalidate", None)
+        config.attributes.pop("stamp_before_upgrade", None)
+
+
 def _migrate_once(config: Config, script: ScriptDirectory, database_url: str, lock_timeout: str) -> str:
     baseline = baseline_metadata(script)
     app_tables = set(baseline.tables) | set(Base.metadata.tables)
     state = asyncio.run(_inspect(database_url, lock_timeout, app_tables))
+    revalidate = _revalidator(state, app_tables)
 
     if state.revisions:
         known = {rev.revision for rev in script.walk_revisions()}
         unknown = [rev for rev in state.revisions if rev not in known]
+        heads = tuple(sorted(script.get_heads()))
         if unknown:
             raise UnknownRevision(
                 f"{VERSION_TABLE} records revision(s) {', '.join(unknown)}, which this "
-                f"release does not have (newest known: {', '.join(script.get_heads())}). "
+                f"release does not have (newest known: {', '.join(heads)}). "
                 "Is the database ahead of this code? Nothing was changed."
             )
+        if state.revisions == heads:
+            logger.info("database is at the newest revision, %s; nothing to do", ", ".join(heads))
+            return "current"
         logger.info("database is at revision %s; upgrading to head", ", ".join(state.revisions))
-        command.upgrade(config, "head")
+        _upgrade(config, revalidate, stamp=None)
         return "upgraded"
 
     if not state.schema:
         logger.info("no application tables; creating the schema from empty")
-        command.upgrade(config, "head")
+        _upgrade(config, revalidate, stamp=None)
         return "created"
 
     differences = diff_snapshots(metadata_snapshot(baseline), state.schema)
@@ -335,23 +650,19 @@ def _migrate_once(config: Config, script: ScriptDirectory, database_url: str, lo
         "in one transaction",
         BASELINE_REVISION,
     )
-    # alembic/env.py stamps inside the upgrade's transaction, so if the
-    # upgrade fails the database is left unversioned, exactly as found.
-    config.attributes["stamp_before_upgrade"] = BASELINE_REVISION
-    try:
-        command.upgrade(config, "head")
-    finally:
-        del config.attributes["stamp_before_upgrade"]
+    _upgrade(config, revalidate, stamp=BASELINE_REVISION)
     return "adopted"
 
 
-def _is_lock_timeout(exc: DBAPIError) -> bool:
+def _retry_reason(exc: DBAPIError) -> str | None:
+    """Why the attempt may be retried, or None when it may not."""
     error = exc.orig
     while error is not None:
-        if getattr(error, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
-            return True
+        reason = _RETRYABLE.get(getattr(error, "sqlstate", None))
+        if reason:
+            return reason
         error = error.__cause__
-    return False
+    return None
 
 
 def migrate(
@@ -374,19 +685,20 @@ def migrate(
             action = _migrate_once(config, script, database_url, lock_timeout)
             return MigrationResult(action=action, attempts=attempt)
         except DBAPIError as exc:
-            if not _is_lock_timeout(exc):
+            reason = _retry_reason(exc)
+            if reason is None:
                 raise
             if attempt == attempts:
                 raise LockTimeout(
-                    f"a lock was not granted within {lock_timeout} on any of {attempts} "
-                    "attempts; another transaction is holding a table the migration "
-                    "needs. The last attempt was rolled back."
+                    f"{reason} on the last attempt; locks were not obtained on any of "
+                    f"{attempts} attempts (lock timeout {lock_timeout}). Another transaction "
+                    "is holding a table the migration needs. Every attempt was rolled back; "
+                    "nothing was changed."
                 ) from exc
             delay = retry_delay * attempt
             logger.warning(
-                "lock not granted within %s (attempt %d of %d); the attempt was rolled "
-                "back, retrying in %.1fs",
-                lock_timeout,
+                "%s (attempt %d of %d); the attempt was rolled back, retrying in %.1fs",
+                reason,
                 attempt,
                 attempts,
                 delay,

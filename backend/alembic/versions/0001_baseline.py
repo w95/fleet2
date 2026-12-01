@@ -147,5 +147,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    for table in reversed(baseline_metadata().sorted_tables):
-        op.drop_table(table.name)
+    # Downgrading past the baseline would drop every table, and in a database
+    # adopted from create_all that means all of its data.
+    raise RuntimeError(
+        "refusing to downgrade below the baseline revision 0001: it would drop every "
+        "application table and its data. Drop the tables by hand if that is really meant."
+    )

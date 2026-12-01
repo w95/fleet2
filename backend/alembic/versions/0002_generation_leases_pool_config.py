@@ -1,6 +1,8 @@
 """Machine generation and state_changed_at, worker_leases, pool_config row.
 
-Additive only: the previous release keeps serving while this runs.
+Additive only: the previous release keeps serving while this runs. The
+machines table is altered last, so its exclusive lock is held as briefly as
+possible (see upgrade()).
 
 * machines.state_changed_at: nullable, no backfill.
 * machines.generation: non-null with a server default of 0, so rows the
@@ -33,19 +35,12 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.add_column("machines", sa.Column("state_changed_at", sa.DateTime(), nullable=True))
-    # Constant default: Postgres 11+ adds it without rewriting the table.
-    op.add_column(
-        "machines",
-        sa.Column("generation", sa.Integer(), nullable=False, server_default=sa.text("0")),
-    )
-
-    op.create_table(
-        "worker_leases",
-        sa.Column("name", sa.String(50), primary_key=True),
-        sa.Column("holder", sa.String(100), nullable=False),
-        sa.Column("expires_at", sa.DateTime(), nullable=False),
-    )
+    # Order matters: machines is altered last. ALTER TABLE takes an exclusive
+    # lock that is held until commit, and every machine query of the running
+    # release waits behind it. Anything that can wait on other transactions
+    # (the seed below can wait on a concurrent insert of the same row) runs
+    # before that lock is taken, so the lock is held only for the two ALTERs
+    # and the version update that follows them.
 
     # Read now, not at import: the values are the release environment's.
     settings = Settings()
@@ -66,6 +61,20 @@ def upgrade() -> None:
             machine_size=settings.machine_size,
             machine_memory_mb=settings.machine_memory_mb,
         )
+    )
+
+    op.create_table(
+        "worker_leases",
+        sa.Column("name", sa.String(50), primary_key=True),
+        sa.Column("holder", sa.String(100), nullable=False),
+        sa.Column("expires_at", sa.DateTime(), nullable=False),
+    )
+
+    op.add_column("machines", sa.Column("state_changed_at", sa.DateTime(), nullable=True))
+    # Constant default: Postgres 11+ adds it without rewriting the table.
+    op.add_column(
+        "machines",
+        sa.Column("generation", sa.Integer(), nullable=False, server_default=sa.text("0")),
     )
 
 

@@ -2,11 +2,19 @@
 
 The database URL is DATABASE_URL (app settings), normalised exactly as the
 app normalises it (app/db/url.py). The migration runner (app.db.migrate)
-passes its own URL and lock timeout through ``config.attributes`` instead.
+passes its own URL and lock timeout through ``config.attributes`` instead,
+with a check to run inside the migration transaction.
 
-Every migration runs with a lock timeout: adding a column needs a brief
-exclusive lock, and a statement queued behind a long transaction would block
-every query that arrives after it. The runner retries on timeout.
+Every migration transaction starts the same way, before it touches any
+table, the version table included:
+
+1. a transaction-local lock timeout. Adding a column needs a brief exclusive
+   lock, and a statement queued behind a long transaction would block every
+   query that arrives after it. The runner retries on timeout. Being local
+   to the transaction, it holds behind a transaction-mode pooler too;
+2. a transaction-level advisory lock, so that only one migration runs at a
+   time;
+3. the runner's check that the database is still as it first found it.
 """
 
 import asyncio
@@ -17,12 +25,9 @@ from sqlalchemy import pool, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import settings
+from app.db.migrate import LOCK_TIMEOUT, MIGRATION_LOCK_KEY
 from app.db.models import Base
 from app.db.url import normalize_database_url
-
-# Used when Alembic is run by hand (alembic upgrade head). The runner passes
-# its own value, which defaults to the same.
-DEFAULT_LOCK_TIMEOUT = "5s"
 
 config = context.config
 
@@ -37,7 +42,8 @@ target_metadata = Base.metadata
 _database_url, _connect_args = normalize_database_url(
     config.attributes.get("database_url") or settings.database_url
 )
-_lock_timeout = config.attributes.get("lock_timeout") or DEFAULT_LOCK_TIMEOUT
+# Alembic run by hand (alembic upgrade head) uses the runner's default.
+_lock_timeout = config.attributes.get("lock_timeout") or LOCK_TIMEOUT
 
 
 def _configure(**kwargs) -> None:
@@ -62,16 +68,20 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection):
-    # Session-level, so it outlasts this commit and covers the migration
-    # transaction Alembic opens below.
-    connection.execute(
-        text("SELECT set_config('lock_timeout', :timeout, false)"),
-        {"timeout": _lock_timeout},
-    )
-    connection.commit()
-
     _configure(connection=connection)
     with context.begin_transaction():
+        connection.execute(
+            text("SELECT set_config('lock_timeout', :timeout, true)"),
+            {"timeout": _lock_timeout},
+        )
+        # Waits at most the lock timeout; the runner retries after that.
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY}
+        )
+        revalidate = config.attributes.get("revalidate")
+        if revalidate is not None:
+            revalidate(connection)
+
         # Adoption (set by the runner): record the baseline in the same
         # transaction as the upgrade, so a failed upgrade leaves the database
         # exactly as it was, unversioned.

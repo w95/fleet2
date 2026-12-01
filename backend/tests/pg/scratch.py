@@ -1,11 +1,14 @@
 """Scratch databases for the migration runner tests.
 
 The runner tests drop and recreate tables, so they never use the tier's own
-database: each test gets a freshly created one on the same server, whose name
-ends in ``_test``. The tier's safety guard is applied to it both before
-connecting and after, ahead of any DDL.
+database: each test gets a freshly created one on the same server, under a
+unique name ending in ``_test``, so that two runs against one server cannot
+destroy each other's. Only a database the fixture itself created is dropped.
+The tier's safety guard is applied to it both before connecting and after,
+ahead of any DDL.
 """
 
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,9 +18,14 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from tests.pg.safety import assert_test_database, effective_database, require_test_database
+from tests.pg.safety import (
+    assert_migration_target,
+    assert_test_database,
+    effective_database,
+    require_test_database,
+)
 
-SCRATCH_DATABASE = "fleet_migrate_test"
+SCRATCH_PREFIX = "fleet_migrate_"
 
 # The schema the pre-migration app's create_all built. Production looks like this.
 CREATE_ALL_SQL = Path(__file__).parent / "sql" / "create_all_f367f33.sql"
@@ -32,24 +40,23 @@ def _engine(url: URL, **kwargs) -> AsyncEngine:
 
 
 def scratch_database_url(tier_url: URL) -> URL:
-    """The scratch database's URL, on the same server as the tier's database."""
-    # A ?database= parameter would override the path, so it is dropped.
-    url = tier_url.difference_update_query(["database", "dbname"]).set(database=SCRATCH_DATABASE)
-    url = require_test_database(url.render_as_string(hide_password=False))
-    assert effective_database(url) == SCRATCH_DATABASE
-    assert effective_database(tier_url) != SCRATCH_DATABASE
+    """A URL for a new scratch database on the same server as the tier's."""
+    name = f"{SCRATCH_PREFIX}{secrets.token_hex(4)}_test"
+    url = require_test_database(
+        tier_url.set(database=name).render_as_string(hide_password=False)
+    )
+    assert effective_database(url) == name != effective_database(tier_url)
     return url
 
 
-async def _admin_execute(tier_url: URL, *statements: str) -> None:
+async def _admin_execute(tier_url: URL, statement: str) -> None:
     """Run database-level DDL from the tier's database, outside a transaction."""
     require_test_database(tier_url.render_as_string(hide_password=False))
     engine = _engine(tier_url, isolation_level="AUTOCOMMIT")
     try:
         async with engine.connect() as conn:
             await assert_test_database(conn)
-            for statement in statements:
-                await conn.execute(text(statement))
+            await conn.execute(text(statement))
     finally:
         await engine.dispose()
 
@@ -58,14 +65,14 @@ async def _admin_execute(tier_url: URL, *statements: str) -> None:
 async def scratch_database(tier_url: URL) -> AsyncIterator[URL]:
     """Create an empty scratch database, and drop it again afterwards."""
     url = scratch_database_url(tier_url)
-    drop = f"DROP DATABASE IF EXISTS {SCRATCH_DATABASE} WITH (FORCE)"
-    await _admin_execute(tier_url, drop, f"CREATE DATABASE {SCRATCH_DATABASE}")
+    # Fails, and so drops nothing, if the name is somehow taken.
+    await _admin_execute(tier_url, f"CREATE DATABASE {url.database}")
     try:
-        async with connect(url) as conn:
-            assert await assert_test_database(conn) == SCRATCH_DATABASE
+        # As the runner will connect to it, before any test touches it.
+        await assert_migration_target(url.render_as_string(hide_password=False))
         yield url
     finally:
-        await _admin_execute(tier_url, drop)
+        await _admin_execute(tier_url, f"DROP DATABASE {url.database} WITH (FORCE)")
 
 
 @asynccontextmanager
@@ -92,7 +99,7 @@ async def execute_script(url: URL, sql: str) -> None:
             raw = await conn.get_raw_connection()
             driver = raw.driver_connection
             name = await driver.fetchval("SELECT current_database()")
-            assert name == SCRATCH_DATABASE, name
+            assert name == url.database and name.startswith(SCRATCH_PREFIX), name
             await driver.execute(f"SET lock_timeout = '{_LOCK_TIMEOUT}'")
             await driver.execute(sql)
     finally:
