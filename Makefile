@@ -1,4 +1,5 @@
-VENV := backend/.venv
+# Absolute, because most recipes run from backend/
+VENV := $(CURDIR)/backend/.venv
 PYTHON := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 UVICORN := $(VENV)/bin/uvicorn
