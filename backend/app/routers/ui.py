@@ -38,7 +38,7 @@ from app.models.api import (
 )
 from app.routers.sessions import release_response
 from app.services.machine_flows import COLD as STOPPED_COLD
-from app.services.machine_flows import PoolPaused
+from app.services.machine_flows import STOPPING, TAKEN_OVER, PoolPaused
 from app.services.machine_service import MachineService
 from app.services.pool_manager import (
     ADMIN_DESTROY_FROM,
@@ -173,6 +173,11 @@ def _admin_errors(e: Exception) -> HTTPException:
 
 _ADMIN_REFUSALS = (MachineNotFound, WrongState, StartFailed, LockBusy, PoolPaused)
 
+# What an admin stop reports: confirmed stopped (now cold), still stopping
+# when the poll bound was reached or the stop failed (the dead watcher
+# finishes it), or taken over by another actor before a Fly call was sent.
+_STOP_STATUS = {STOPPED_COLD: "stopped", STOPPING: "stopping", TAKEN_OVER: "taken_over"}
+
 
 def _require_pool_manager() -> PoolManager:
     if not _pool_manager:
@@ -187,14 +192,15 @@ async def force_stop_machine(
 ):
     """Stop a hot or assigned machine (409 otherwise, before any Fly call).
     An assigned machine's session is ended, as by a release. Returns once
-    the machine is confirmed stopped (``stopped``) or the stop poll's bound
-    is reached (``stopping``)."""
+    the machine is confirmed stopped (``stopped``), when the stop poll's
+    bound is reached or the stop failed (``stopping``), or when another actor
+    took the machine over first (``taken_over``)."""
     pm = _require_pool_manager()
     try:
         outcome = await pm.admin_stop_machine(machine_id)
     except _ADMIN_REFUSALS as e:
         raise _admin_errors(e)
-    return {"status": "stopped" if outcome == STOPPED_COLD else "stopping"}
+    return {"status": _STOP_STATUS[outcome]}
 
 
 @router.post("/machines/{machine_id}/start")

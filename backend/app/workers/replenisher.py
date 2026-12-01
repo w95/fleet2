@@ -333,6 +333,10 @@ async def run_once(
             break
         if outcome == PAUSED:
             return
+        if outcome == INCOMPLETE:
+            # A set-up that failed is likely to fail again: create no more
+            # this cycle rather than churn machines the watcher will destroy.
+            break
         await asyncio.sleep(RATE_LIMIT_SECONDS)
 
     warm_needed = warm_min - warm

@@ -441,7 +441,7 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | GET | `/api/ui/dashboard` | Pool status + session counts + avg boot time |
 | GET | `/api/ui/machines` | List all machines (filter: `?pool=hot`) |
 | GET | `/api/ui/machines/{id}` | Machine detail |
-| POST | `/api/ui/machines/{id}/stop` | Stop a `hot` or `assigned` machine (409 for any other state, before any Fly call). An assigned machine's live session is ended as by a release; then cordon, stop, poll, `cold`. Returns `{"status": "stopped"}` once Fly reports it stopped, or `{"status": "stopping"}` when the poll bound is reached |
+| POST | `/api/ui/machines/{id}/stop` | Stop a `hot` or `assigned` machine (409 for any other state, before any Fly call). An assigned machine's live session is ended as by a release; then cordon, stop, poll, `cold`. Returns `{"status": "stopped"}` once Fly reports it stopped, `{"status": "stopping"}` when the poll bound is reached or the stop failed (the dead watcher finishes it), or `{"status": "taken_over"}` when another actor moved the machine before a Fly call was sent |
 | POST | `/api/ui/machines/{id}/start` | Start a `cold` machine and make it `hot`, with the warm-up helper (409 for any other state; 503 while the pool is paused; 502 if the start fails, leaving it `starting` for the dead watcher) |
 | DELETE | `/api/ui/machines/{id}` | Queue a machine for destruction (409 if it is already on the destroy path). An assigned machine's live session is ended and the machine moved to `destroy_queue` with its link cleared, in one transaction; never through `cold` |
 | GET | `/api/ui/sessions` | List sessions (filter: `?status=live`) |
