@@ -12,6 +12,19 @@ logger = logging.getLogger(__name__)
 DEFAULT_STOP_KILL_TIMEOUT = 10
 
 
+class FlyResponseError(Exception):
+    """Fly answered with a success status but a body that is not what the
+    call promises. Callers treat it like any other failed call: it says
+    nothing about the machine."""
+
+
+def _json(resp: httpx.Response):
+    try:
+        return resp.json()
+    except ValueError as e:
+        raise FlyResponseError(f"Fly answered {resp.status_code} with no JSON body") from e
+
+
 class MachineService:
     """Manages Fly.io machine lifecycle via Machines API."""
 
@@ -181,8 +194,14 @@ class MachineService:
         return resp.json()
 
     async def find_machine(self, machine_id: str) -> dict | None:
-        """Get machine details and state, or None when Fly answers 404 (the
-        machine does not exist). Any other error status raises."""
+        """Get one machine, or None when Fly answers 404: the only answer
+        that means the machine does not exist.
+
+        A success must be a JSON object for the machine asked for (same
+        ``id``) with a non-empty ``state`` string; anything else raises
+        ``FlyResponseError``. Any other error status raises
+        ``httpx.HTTPStatusError``.
+        """
         resp = await self.client.get(
             self._url(f"machines/{machine_id}"),
             headers=self._headers(),
@@ -191,17 +210,42 @@ class MachineService:
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
-        return resp.json()
+        data = _json(resp)
+        if not isinstance(data, dict):
+            raise FlyResponseError(
+                f"Fly answered {resp.status_code} for machine {machine_id} "
+                f"with {type(data).__name__}, not a machine"
+            )
+        if data.get("id") != machine_id:
+            raise FlyResponseError(
+                f"Fly answered for machine {data.get('id')!r} when asked "
+                f"for {machine_id}"
+            )
+        state = data.get("state")
+        if not isinstance(state, str) or not state:
+            raise FlyResponseError(f"Fly gave machine {machine_id} no state")
+        return data
 
     async def list_machines(self) -> list[dict]:
-        """List all machines in the app."""
+        """List all machines in the app.
+
+        A success must be a JSON array; anything else raises
+        ``FlyResponseError``. Entries are returned as Fly sent them; callers
+        use only entries that are objects with a string ``id``.
+        """
         resp = await self.client.get(
             self._url("machines"),
             headers=self._headers(),
             timeout=15.0,
         )
         resp.raise_for_status()
-        return resp.json()
+        data = _json(resp)
+        if not isinstance(data, list):
+            raise FlyResponseError(
+                f"Fly answered {resp.status_code} for the machine list "
+                f"with {type(data).__name__}, not a list"
+            )
+        return data
 
     async def wait_for_state(
         self, machine_id: str, state: str, timeout: int = 60
