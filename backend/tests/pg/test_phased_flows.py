@@ -919,6 +919,49 @@ async def test_an_extend_that_commits_first_records_its_extension(
     assert [(r.session_id, r.extended_by) for r in rows] == [("s1", 300)]
 
 
+async def test_an_extend_racing_a_release_does_not_extend_the_released_session(
+    assigned, pg_sessions, pm, rec, monkeypatch
+):
+    """The release holds the session lock, uncommitted, with the session
+    already ended. The extend waits on the same lock and, once the release
+    commits, finds the session not live. Without the lock it would read the
+    committed ``live`` row and extend a session that is over."""
+    gate = Gate()
+    release_pids: list[int] = []
+    extend_pids: list[int] = []
+    monkeypatch.setattr(
+        ops, "record_pool_event", gated(ops.record_pool_event, after=gate)
+    )
+    releaser = PoolManager(
+        rec.svc, MagicMock(), ProxyService(rec.svc),
+        session_factory=recording_factory(pg_sessions, release_pids),
+    )
+    extender = PoolManager(
+        rec.svc, MagicMock(), MagicMock(),
+        session_factory=recording_factory(pg_sessions, extend_pids),
+    )
+
+    release = asyncio.create_task(releaser.release_session("s1"))
+    extend = None
+    try:
+        await gate.reached()
+        extend = asyncio.create_task(extender.extend_session("s1", 300))
+        await wait_until_blocked(pg_sessions, extend, extend_pids, release_pids[-1])
+        gate.open()
+        await asyncio.wait_for(release, DEFAULT_TIMEOUT)
+        with pytest.raises(ValueError, match="not found or not live"):
+            await asyncio.wait_for(extend, DEFAULT_TIMEOUT)
+    finally:
+        release.cancel()
+        if extend is not None:
+            extend.cancel()
+
+    session = await _session(pg_sessions, "s1")
+    assert (session.status, session.ttl) == ("released", 600)
+    async with pg_sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(SessionExtension)) == 0
+
+
 # ---------------------------------------------------------------------------
 # 11. The TTL enforcer against pool stop: no deadlock
 # ---------------------------------------------------------------------------
@@ -1121,7 +1164,8 @@ async def test_a_release_that_cannot_get_the_session_lock_answers_503_and_change
     assigned, pg_sessions, api, rec, short_lock_wait
 ):
     async with holding(pg_sessions, lock_session_row("s1")):
-        response = await api.delete("/sessions/s1", headers=KEY)
+        # Bounded: a request that did not give up would wait for the holder.
+        response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 5)
 
     assert response.status_code == 503
     assert (await _session(pg_sessions, "s1")).status == "live"
@@ -1137,15 +1181,15 @@ async def test_the_pool_manager_raises_lock_busy_on_a_release_that_times_out(
 ):
     async with holding(pg_sessions, lock_session_row("s1")):
         with pytest.raises(LockBusy):
-            await pm.release_session("s1")
+            await asyncio.wait_for(pm.release_session("s1"), 5)
 
 
 async def test_an_extend_that_cannot_get_the_session_lock_answers_503_and_changes_nothing(
     assigned, pg_sessions, api, short_lock_wait
 ):
     async with holding(pg_sessions, lock_session_row("s1")):
-        response = await api.patch(
-            "/sessions/s1/extend", json={"extend_by": 300}, headers=KEY
+        response = await asyncio.wait_for(
+            api.patch("/sessions/s1/extend", json={"extend_by": 300}, headers=KEY), 5
         )
 
     assert response.status_code == 503
@@ -1162,7 +1206,9 @@ async def test_a_create_that_cannot_get_the_configuration_lock_answers_503_and_c
 ):
     await pg_seed(make_machine("m1", pool="hot"))
     async with holding(pg_sessions, lock_config_row()):
-        response = await api.post("/sessions", json={"ttl": 300}, headers=KEY)
+        response = await asyncio.wait_for(
+            api.post("/sessions", json={"ttl": 300}, headers=KEY), 5
+        )
 
     assert response.status_code == 503
     assert (await _machine(pg_sessions, "m1")).pool == "hot"
@@ -1187,7 +1233,7 @@ async def test_a_cold_start_phase_three_that_times_out_leaves_the_machine_starti
     rec.hooks["wait_for_state"] = lock_after_the_start
     try:
         with pytest.raises(LockBusy):
-            await pm.create_session(ttl=600, api_key="k")
+            await asyncio.wait_for(pm.create_session(ttl=600, api_key="k"), 5)
     finally:
         await holder.rollback()
         await holder.__aexit__(None, None, None)
