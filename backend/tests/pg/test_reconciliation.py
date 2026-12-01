@@ -3,6 +3,7 @@ claims under concurrency, nothing checked out during a Fly call, and commits
 that do not depend on request cleanup."""
 
 import asyncio
+import functools
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -22,7 +23,7 @@ from app.db.models import Machine, PoolConfig, Session
 from app.main import app
 from app.routers import ui
 from app.services.machine_service import MachineService
-from app.workers import dead_watcher
+from app.workers import dead_watcher, phases
 from app.workers.dead_watcher import run_once
 from app.workers.destroy_processor import process_one
 from tests.pg.helpers import (
@@ -184,13 +185,16 @@ def _counting(pg_engine, calls: list, name: str, result=None):
 
 
 async def test_the_watcher_holds_no_connection_during_fly_calls(
-    pg_engine, pg_seed, pg_sessions
+    pg_engine, pg_seed, pg_sessions, monkeypatch
 ):
     await pg_seed(
         make_machine("m_cold", pool="cold"),
         make_machine("m_stopping", pool="stopping", state_changed_at=ago(100)),
     )
     calls: list = []
+    monkeypatch.setattr(
+        dead_watcher, "run_bounded", functools.partial(phases.run_bounded, limit=1)
+    )
     svc = fly_service()
     listed = [fly(m, "started") for m in ("m_cold", "m_stopping", "m_orphan")]
     svc.list_machines = _counting(pg_engine, calls, "list", listed)
@@ -208,6 +212,7 @@ async def test_the_watcher_holds_no_connection_during_fly_calls(
     # The orphan is queued, not deleted, by the watcher.
     assert sorted(calls) == [
         ("find", ("m_cold",), 0),
+        ("find", ("m_orphan",), 0),
         ("find", ("m_stopping",), 0),
         ("list", (), 0),
         ("stop", ("m_cold",), 0),

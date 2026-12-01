@@ -6,10 +6,11 @@ import asyncio
 import functools
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -23,12 +24,13 @@ from app.db.engine import get_db
 from app.db.models import Machine, MachineStateTransition, PoolConfig, PoolEvent, Session
 from app.main import app
 from app.routers import ui
+from app.services.machine_service import MachineService
 from app.workers import dead_watcher, destroy_processor, phases, replenisher
 from app.workers.dead_watcher import (
     STOP,
     MachineSnapshot,
     Repair,
-    adopt_orphans,
+    adopt_if_confirmed,
     apply_repair,
     run_once,
 )
@@ -37,6 +39,7 @@ from tests.pg.helpers import (
     DEFAULT_TIMEOUT,
     Gate,
     backend_pid,
+    gated,
     make_machine,
     wait_until_blocked,
 )
@@ -157,14 +160,14 @@ async def test_a_stop_is_not_sent_for_a_claim_someone_took_over(
 ):
     await pg_seed(make_machine("m1", pool="cold"))
     gate = Gate()
-    real = phases.claim_holds
+    real = phases.claim_time_left
 
     async def held_before_the_stop(factory, machine_id, state, generation):
         if state == states.STOPPING:  # the watcher; not the processor
             await gate.wait()
         return await real(factory, machine_id, state, generation)
 
-    monkeypatch.setattr(phases, "claim_holds", held_before_the_stop)
+    monkeypatch.setattr(phases, "claim_time_left", held_before_the_stop)
     watcher_svc = fly_service([fly("m1", "started")])
     watcher = asyncio.create_task(run_once(watcher_svc, pg_sessions))
     try:
@@ -210,6 +213,13 @@ async def test_the_fresh_read_holds_no_connection(pg_engine, pg_seed, pg_session
 # ---------------------------------------------------------------------------
 
 
+async def _adopt(factory, machine_id: str) -> str | None:
+    entry = fly(machine_id, "started")
+    return await adopt_if_confirmed(
+        factory, fly_service([entry]), entry, set(), datetime.now(timezone.utc)
+    )
+
+
 @pytest.mark.parametrize("outcome", ["commits", "outlasts-the-lock-timeout"])
 async def test_adoption_during_an_uncommitted_registration(
     pg_sessions, monkeypatch, caplog, outcome
@@ -223,7 +233,7 @@ async def test_adoption_during_an_uncommitted_registration(
         holder_pid = await backend_pid(registration)
         await ops.create_machine_record(registration, "m1", "a", "iad", "s", "i")
         adoption = asyncio.create_task(
-            adopt_orphans(_recording(pg_sessions, pids), [fly("m1", "started")], set())
+            _adopt(_recording(pg_sessions, pids), "m1")
         )
         try:
             await wait_until_blocked(pg_sessions, adoption, pids, holder_pid)
@@ -234,7 +244,7 @@ async def test_adoption_during_an_uncommitted_registration(
             adoption.cancel()
         await registration.commit()
 
-    assert done == []
+    assert done is None
     assert (await _machine(pg_sessions, "m1")).pool == "cold"
     assert await _log(pg_sessions, "m1") == []
     assert await _events(pg_sessions) == []
@@ -264,9 +274,7 @@ async def test_a_registration_that_loses_to_adoption_skips_the_machine(
         created.append(machine_id)
         if machine_id == "m1":
             # The watcher gets there before the registration.
-            assert await adopt_orphans(
-                pg_sessions, [fly(machine_id, "started")], set()
-            ) == [machine_id]
+            assert await _adopt(pg_sessions, machine_id) == "adopted"
         return {"id": machine_id, "private_ip": "fdaa::1", "config": {}}
 
     async def sleep(seconds):
@@ -371,7 +379,7 @@ async def test_pool_stop_locks_no_machine_until_it_has_every_session(
 # ---------------------------------------------------------------------------
 
 
-async def _everything(pg_sessions) -> list:
+async def _everything_stored(pg_sessions) -> list:
     async with pg_sessions() as db:
         out = []
         for model in (PoolConfig, Session, Machine, PoolEvent, MachineStateTransition):
@@ -395,7 +403,7 @@ async def test_pool_stop_behind_a_held_lock_answers_503_and_changes_nothing(
         _live_session("s2", "m2"),
     )
     _short_lock_timeout(monkeypatch, ui)
-    before = await _everything(pg_sessions)
+    before = await _everything_stored(pg_sessions)
 
     async with pg_sessions() as holder:
         await _lock(holder, model, row_id)
@@ -404,7 +412,7 @@ async def test_pool_stop_behind_a_held_lock_answers_503_and_changes_nothing(
 
     assert response.status_code == 503, response.text
     assert "nothing was changed" in response.json()["detail"]
-    assert await _everything(pg_sessions) == before
+    assert await _everything_stored(pg_sessions) == before
 
     # The retry the answer asks for.
     assert (await api.stop()).status_code == 200
@@ -498,3 +506,90 @@ async def test_is_lock_timeout_recognises_the_real_error(pg_seed, pg_sessions):
     with pytest.raises(IntegrityError) as duplicate:
         await pg_seed(make_machine("m1"))
     assert not ops.is_lock_timeout(duplicate.value)
+
+
+# ---------------------------------------------------------------------------
+# An answer that says nothing, through the real MachineService
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"null", b"{}", b"", b'{"id": "other", "state": "started"}'],
+    ids=["null", "empty-object", "empty-body", "other-machine"],
+)
+async def test_an_unusable_answer_never_starts_the_destructive_chain(
+    pg_seed, pg_sessions, body
+):
+    """Pass 1: an empty list and a 200 that is not the machine. Pass 2: a
+    healthy list and read. The machine is never written off, so never revived
+    and never deleted."""
+    await pg_seed(
+        make_machine("m1", pool="assigned", session_id="s1"),
+        _live_session("s1", "m1"),
+    )
+    entry = fly("m1", "started")
+    healthy = False
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tail = request.url.path.rsplit("/", 1)[-1]
+        requests.append((request.method, tail))
+        if request.method != "GET":
+            return httpx.Response(200, json={"ok": True})
+        if tail == "machines":
+            return httpx.Response(200, json=[entry] if healthy else [])
+        if healthy:
+            return httpx.Response(200, json=entry)
+        return httpx.Response(200, content=body)
+
+    before = await _everything_stored(pg_sessions)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = MachineService(http_client=client)
+        for healthy in (False, True):
+            await run_once(svc, pg_sessions)
+            assert await process_one(svc, pg_sessions) is None
+            assert await _everything_stored(pg_sessions) == before
+
+    assert requests == [("GET", "machines"), ("GET", "m1"), ("GET", "machines")]
+
+
+async def test_a_pop_held_past_the_deadline_sends_no_delete(
+    pg_seed, pg_sessions, monkeypatch
+):
+    await pg_seed(make_machine("m1", pool="destroy_queue"))
+    gate = Gate()
+    monkeypatch.setattr(phases, "read_claim", gated(ops.read_claim, before=gate))
+    svc = fly_service()
+    processing = asyncio.create_task(process_one(svc, pg_sessions))
+    try:
+        await gate.reached()
+        async with pg_sessions() as db:
+            await db.execute(
+                update(Machine).values(
+                    state_changed_at=datetime.utcnow() - timedelta(seconds=100)
+                )
+            )
+            await db.commit()
+        gate.open()
+        assert await asyncio.wait_for(processing, DEFAULT_TIMEOUT) == "m1"
+    finally:
+        processing.cancel()
+
+    svc.destroy_machine.assert_not_called()
+    stored = await _machine(pg_sessions, "m1")
+    assert (stored.pool, stored.generation) == ("destroying", 1)
+
+
+async def test_the_claims_age_is_read_from_the_database_clock(pg_seed, pg_sessions):
+    async with pg_sessions() as db:
+        now = await ops.db_utc_now(db)
+    await pg_seed(
+        make_machine(
+            "m1", pool="destroying", state_changed_at=now - timedelta(seconds=20)
+        )
+    )
+
+    left = await phases.claim_time_left(pg_sessions, "m1", "destroying", 0)
+
+    assert 65 <= left <= 70
