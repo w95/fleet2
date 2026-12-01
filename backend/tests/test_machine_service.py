@@ -3,7 +3,7 @@
 import pytest
 import pytest_asyncio
 
-from httpx import AsyncClient, Response
+from httpx import AsyncClient, HTTPStatusError, Request, Response
 from unittest.mock import AsyncMock, patch
 
 from app.services.machine_service import MachineService
@@ -115,3 +115,46 @@ async def test_set_metadata(machine_svc):
     machine_svc.client.post.return_value = _mock_response(200)
     await machine_svc.set_metadata("m_1", "pool", "hot")
     machine_svc.client.post.assert_called_once()
+
+
+def _real_response(status_code: int, method: str) -> Response:
+    """A real httpx response, so raise_for_status behaves as in production."""
+    return Response(status_code, request=Request(method, "https://fly.test/m_1"))
+
+
+@pytest.mark.parametrize("status_code", [200, 404])
+async def test_destroy_succeeds_when_the_machine_is_gone(machine_svc, status_code):
+    machine_svc.client.delete.return_value = _real_response(status_code, "DELETE")
+
+    await machine_svc.destroy_machine("m_1")
+
+    machine_svc.client.delete.assert_awaited_once()
+    assert machine_svc.client.delete.await_args.args[0].endswith("/machines/m_1")
+
+
+@pytest.mark.parametrize("status_code", [401, 409, 500])
+async def test_destroy_raises_on_other_errors(machine_svc, status_code):
+    machine_svc.client.delete.return_value = _real_response(status_code, "DELETE")
+
+    with pytest.raises(HTTPStatusError):
+        await machine_svc.destroy_machine("m_1")
+
+
+@pytest.mark.parametrize(
+    "kwargs, timeout", [({}, "10s"), ({"kill_timeout": 25}, "25s")]
+)
+async def test_stop_sends_a_kill_timeout(machine_svc, kwargs, timeout):
+    machine_svc.client.post.return_value = _real_response(200, "POST")
+
+    await machine_svc.stop_machine("m_1", **kwargs)
+
+    machine_svc.client.post.assert_awaited_once()
+    assert machine_svc.client.post.await_args.args[0].endswith("/machines/m_1/stop")
+    assert machine_svc.client.post.await_args.kwargs["json"] == {"timeout": timeout}
+
+
+async def test_stop_raises_on_an_error_status(machine_svc):
+    machine_svc.client.post.return_value = _real_response(500, "POST")
+
+    with pytest.raises(HTTPStatusError):
+        await machine_svc.stop_machine("m_1")
