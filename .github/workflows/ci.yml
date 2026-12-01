@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: fleet
+          POSTGRES_PASSWORD: fleet
+          # The Postgres tier refuses any database whose name does not end in _test.
+          POSTGRES_DB: fleet_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fleet -d fleet_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Same selection as `make test`: no real-Fly tests, no Postgres tier.
+      - name: Unit tests
+        run: python -m pytest tests/ -v -m "not integration and not postgres"
+
+      # Same selection as `make test-pg`, against the service container.
+      - name: Postgres tier
+        env:
+          TEST_DATABASE_URL: postgresql+asyncpg://fleet:fleet@localhost:5432/fleet_test
+        run: python -m pytest tests/ -v -m postgres
+
+  proxy:
+    name: Proxy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: proxy
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: proxy/go.mod
+          # stdlib only: there is no go.sum to key a cache on
+          cache: false
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # tsc -b (type-check) then vite build
+      - name: Build
+        run: npm run build
+
+  images:
+    name: Images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build control-plane image
+        run: docker build -f backend/Dockerfile -t fleet-control:ci .
+
+      # Serves the dashboard at / from the image. TestClient without a
+      # context manager skips the lifespan, so no database, no workers and
+      # no network are needed.
+      - name: Check the image serves the dashboard
+        run: |
+          docker run --rm --network none fleet-control:ci python -c '
+          from fastapi.testclient import TestClient
+          from app.main import app
+          r = TestClient(app).get("/")
+          assert r.status_code == 200, r.status_code
+          assert "<div id=\"root\">" in r.text, r.text[:500]
+          print("dashboard served at /")
+          '
+
+      - name: Build proxy image
+        run: docker build -t fleet-proxy:ci proxy
