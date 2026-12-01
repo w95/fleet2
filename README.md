@@ -659,10 +659,11 @@ make install-frontend
 # 3. Create or upgrade the schema (DATABASE_URL from backend/.env); run again after pulling new migrations
 make migrate
 
-# 4. Start backend (http://localhost:8080)
+# 4. Start backend (http://localhost:8080): the API only
 make dev
 
-# 5. Start frontend dev server with HMR (http://localhost:5173)
+# 5. Start the dashboard: the Vite dev server with HMR (http://localhost:5173),
+#    which forwards API requests to the backend. Open the dashboard here.
 make dev-frontend
 
 # Run unit + stress tests (fast, no credentials, never touches Fly)
@@ -682,7 +683,7 @@ Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, 
 
 If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`).
 
-The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build.
+The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build. The image serves it from `/app/static`. A checkout has no bundle (`backend/static/` is ignored), so `make dev` serves the API only and the dashboard comes from the Vite dev server.
 
 ---
 

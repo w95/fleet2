@@ -1,7 +1,7 @@
 """Security regression tests.
 
 Covers:
-- path traversal through the SPA catch-all route
+- path traversal through the SPA catch-all route, and how the SPA is mounted
 - authentication and machine-binding checks on the internal resolve API
 - per-API-key ownership of sessions on the public API
 - session ID entropy (the ID is the only credential at the proxy)
@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -138,6 +139,45 @@ async def client(seeded):
 # ---------------------------------------------------------------------------
 # Path traversal (SPA catch-all)
 # ---------------------------------------------------------------------------
+#
+# The dashboard bundle only exists in the image, so these tests build their own
+# static directory. Real files sit outside it wherever an escape points: a
+# broken containment check then leaks something the tests can see.
+
+SECRET = "SENTINEL-outside-the-static-root"
+INDEX_HTML = "<!doctype html><title>spa shell</title>"
+ASSET_JS = "console.log('spa asset');"
+
+# Enough ".." to reach the filesystem root from any temporary directory.
+TO_ROOT = "../" * 40
+
+
+@pytest.fixture
+def static_dir(tmp_path):
+    """A bundle in tmp_path/static, with files and symlinks around it."""
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "config.py").write_text(f"# {SECRET} config\n")
+    (tmp_path / "requirements.txt").write_text(f"# {SECRET} requirements\n")
+
+    root = tmp_path / "static"
+    (root / "assets").mkdir(parents=True)
+    (root / "index.html").write_text(INDEX_HTML)
+    (root / "assets" / "app.js").write_text(ASSET_JS)
+
+    # Symlinks inside the bundle that point out of it.
+    for parent in (root, root / "assets"):
+        (parent / "leak.txt").symlink_to(tmp_path / "requirements.txt")
+        (parent / "leakdir").symlink_to(tmp_path / "app", target_is_directory=True)
+    return root
+
+
+@pytest_asyncio.fixture
+async def spa_client(static_dir):
+    spa = FastAPI()
+    assert main_module.mount_spa(spa, static_dir) is True
+    transport = ASGITransport(app=spa)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
 
 
 @pytest.mark.parametrize(
@@ -145,27 +185,36 @@ async def client(seeded):
     [
         "../app/config.py",
         "../requirements.txt",
-        "../../../../../../../../etc/hosts",
+        TO_ROOT + "etc/hosts",
         "/etc/hosts",
         "assets/../../app/config.py",
-        "\x00",
+        # Symlinks: to a file, and through a directory.
+        "leak.txt",
+        "leakdir/config.py",
+        "assets/leak.txt",
+        "assets/leakdir/config.py",
     ],
 )
-def test_static_path_rejects_escapes(path):
-    assert main_module._safe_static_path(path) is None
+def test_static_path_rejects_escapes(static_dir, path):
+    # The target is a real file, so only the containment check can refuse it.
+    assert (static_dir / path).is_file()
+
+    assert main_module._safe_static_path(static_dir, path) is None
 
 
-def test_static_path_allows_real_assets():
-    static_dir = main_module._static_dir
-    asset = next((static_dir / "assets").iterdir())
+def test_static_path_rejects_nul_byte(static_dir):
+    assert main_module._safe_static_path(static_dir, "\x00") is None
 
-    assert main_module._safe_static_path("index.html") == (
-        static_dir / "index.html"
-    ).resolve()
-    assert main_module._safe_static_path(f"assets/{asset.name}") == asset.resolve()
+
+def test_static_path_allows_real_assets(static_dir):
+    def resolve(path):
+        return main_module._safe_static_path(static_dir, path)
+
+    assert resolve("index.html") == (static_dir / "index.html").resolve()
+    assert resolve("assets/app.js") == (static_dir / "assets" / "app.js").resolve()
     # Directories and missing files are not servable.
-    assert main_module._safe_static_path("assets") is None
-    assert main_module._safe_static_path("nope.txt") is None
+    assert resolve("assets") is None
+    assert resolve("nope.txt") is None
 
 
 @pytest.mark.asyncio
@@ -174,25 +223,86 @@ def test_static_path_allows_real_assets():
     [
         "/%2e%2e/requirements.txt",
         "/%2e%2e/app/config.py",
+        "/leak.txt",
+        "/leakdir/config.py",
     ],
 )
-async def test_spa_route_does_not_serve_files_outside_static(client, url):
-    resp = await client.get(url)
+async def test_spa_route_does_not_serve_files_outside_static(spa_client, url):
+    resp = await spa_client.get(url)
 
     # Falls back to the SPA shell instead of leaking the file.
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
-    assert "fastapi" not in resp.text
-    assert "BaseSettings" not in resp.text
+    assert resp.text == INDEX_HTML
 
 
 @pytest.mark.asyncio
-async def test_assets_mount_does_not_serve_files_outside_static(client):
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/assets/%2e%2e/%2e%2e/requirements.txt",
+        "/assets/%2e%2e/%2e%2e/app/config.py",
+        "/assets/leak.txt",
+        "/assets/leakdir/config.py",
+    ],
+)
+async def test_assets_mount_does_not_serve_files_outside_static(spa_client, url):
     # /assets is a separate StaticFiles mount with its own containment check.
-    resp = await client.get("/assets/%2e%2e/%2e%2e/requirements.txt")
+    # A 404 (not the SPA shell) shows the request reached that mount.
+    resp = await spa_client.get(url)
 
     assert resp.status_code == 404
-    assert "fastapi" not in resp.text
+    assert SECRET not in resp.text
+
+
+# ---------------------------------------------------------------------------
+# SPA mounting
+# ---------------------------------------------------------------------------
+
+
+def test_mount_spa_without_a_bundle_mounts_nothing(tmp_path):
+    spa = FastAPI()
+    before = list(spa.routes)
+
+    assert main_module.mount_spa(spa, tmp_path / "missing") is False
+
+    assert list(spa.routes) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["/", "/sessions/abc", "/index.html"])
+async def test_spa_serves_index_for_client_side_routes(spa_client, url):
+    resp = await spa_client.get(url)
+
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+    assert resp.text == INDEX_HTML
+
+
+@pytest.mark.asyncio
+async def test_spa_serves_assets(spa_client):
+    resp = await spa_client.get("/assets/app.js")
+
+    assert resp.status_code == 200
+    assert resp.text == ASSET_JS
+
+
+@pytest.mark.asyncio
+async def test_routes_registered_before_the_spa_win_over_it(static_dir):
+    spa = FastAPI()
+
+    @spa.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    assert main_module.mount_spa(spa, static_dir) is True
+
+    transport = ASGITransport(app=spa)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        resp = await ac.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
 
 
 # ---------------------------------------------------------------------------

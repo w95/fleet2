@@ -11,3 +11,6 @@ dist/
 .DS_Store
 .pip-packages/
 *.tsbuildinfo
+
+# Dashboard bundle: the image builds its own (backend/Dockerfile)
+backend/static/
