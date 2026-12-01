@@ -1,10 +1,16 @@
-"""Timing and Fly-call rules shared by the workers.
+"""Timing and Fly-call rules shared by every three-phase flow.
 
-The workers' three-phase operations commit a claim first (phase 1), make the
-Fly call with no transaction open (phase 2), and commit the outcome guarded on
-the claim (phase 3). ``fly_phase`` is phase 2. The dead watcher also reads
-machines from Fly to confirm what the list says; ``confirm`` and
-``run_bounded`` bound those reads.
+Three-phase operations commit a claim first (phase 1), make the Fly call with
+no transaction open (phase 2), and commit the outcome guarded on the claim
+(phase 3). ``fly_phase`` is phase 2 for the dead watcher and the destroy
+processor. The dead watcher also reads machines from Fly to confirm what the
+list says; ``confirm`` and ``run_bounded`` bound those reads.
+
+The request flows and the replenisher (``app.services.machine_flows``) use
+``claimed_call``, ``start_and_wait`` and ``poll_until_stopped``: the same
+rules, with a failed Fly call raised as ``FlyCallFailed`` so it can be told
+from a failed re-check, and with a compound phase (a start and its wait)
+bounded as a whole by the claim's deadline.
 
 What ``fly_phase`` guarantees, and what it cannot:
 
@@ -27,6 +33,8 @@ What ``fly_phase`` guarantees, and what it cannot:
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from typing import NamedTuple, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +44,8 @@ from app.services.machine_service import MachineService
 logger = logging.getLogger(__name__)
 
 SessionFactory = Callable[[], AsyncSession]
+
+T = TypeVar("T")
 
 # How long a row may stay in an in-flight state before the dead watcher takes
 # it over: a 30s start request and a 35s wait, plus margin.
@@ -105,6 +115,205 @@ async def fly_phase(
     async with asyncio.timeout_at(end):
         await call()
     return True
+
+
+# --- Claimed Fly calls for the request flows and the replenisher ---
+#
+# The same rules as ``fly_phase``, in a form that lets a flow tell a failed
+# Fly call (``FlyCallFailed``: move on, leave the row in flight) from a failed
+# re-check (a database error: abort), and that bounds a compound phase (a
+# start and its wait) by the claim's deadline as a whole.
+
+# Fly's start request and the wait that follows, as the HTTP client bounds
+# them: a 30-second request, then a wait of up to 30 seconds that the client
+# bounds at 35. Both must end ``DEADLINE_MARGIN_SECONDS`` before the claim's
+# deadline, so 30 + 35 must fit in DEADLINE_SECONDS - DEADLINE_MARGIN_SECONDS.
+START_REQUEST_SECONDS = 30
+START_WAIT_SECONDS = 30
+_WAIT_CLIENT_SLACK_SECONDS = 5
+
+assert (
+    START_REQUEST_SECONDS + START_WAIT_SECONDS + _WAIT_CLIENT_SLACK_SECONDS
+    < DEADLINE_SECONDS - DEADLINE_MARGIN_SECONDS
+)
+
+# How long a release waits for Fly to report the machine stopped.
+STOP_POLL_SECONDS = 30
+STOP_POLL_INTERVAL_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class Claim:
+    """A committed claim on a machine: the in-flight (or assigned) state the
+    claim moved it to and the generation that move produced. Phases pass
+    this, never ORM objects."""
+
+    machine_id: str
+    state: str
+    generation: int
+
+
+class FlyCallFailed(Exception):
+    """A Fly call made under a claim raised, answered something unusable, or
+    ran out of its time. It says nothing about the machine: the row stays
+    as the claim left it, and the dead watcher decides past the deadline."""
+
+
+async def claim_window(
+    session_factory: SessionFactory, claim: Claim, limit: float
+) -> float | None:
+    """Re-check ``claim`` and return the instant, on the event loop's clock,
+    by which a Fly call started now must end: ``limit`` seconds from now, or
+    ``DEADLINE_MARGIN_SECONDS`` before the claim's deadline, whichever comes
+    first. None when the claim no longer holds or that instant has passed.
+
+    The time is taken before the re-check, so a slow re-check shortens the
+    window. The re-check itself is bounded by ``FLY_PHASE_SECONDS``; running
+    out raises ``TimeoutError``. A database error propagates as it is: it is
+    not a Fly failure.
+    """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    async with asyncio.timeout_at(started + FLY_PHASE_SECONDS):
+        left = await claim_time_left(
+            session_factory, claim.machine_id, claim.state, claim.generation
+        )
+    if left is None:
+        return None
+    end = min(started + limit, started + left - DEADLINE_MARGIN_SECONDS)
+    return end if end > loop.time() else None
+
+
+async def bounded_fly(end: float, call: Callable[[], Awaitable[T]]) -> T:
+    """Run one Fly call until ``end`` (loop clock). Anything it raises, and
+    running out of time, becomes ``FlyCallFailed``."""
+    try:
+        async with asyncio.timeout_at(end):
+            return await call()
+    except Exception as e:
+        raise FlyCallFailed(f"{e!r}") from e
+
+
+async def claimed_call(
+    session_factory: SessionFactory,
+    claim: Claim,
+    call: Callable[[], Awaitable[object]],
+    *,
+    limit: float = FLY_PHASE_SECONDS,
+) -> bool:
+    """Re-check ``claim`` immediately before one Fly mutation, then send it
+    within ``claim_window``. Returns False, without calling Fly, when the
+    claim no longer holds or has too little time left; True once the call
+    has returned. The call failing raises ``FlyCallFailed``.
+
+    A flow with several mutations calls this once per mutation, so each one
+    is re-checked, and stops at the first False: the claim was taken over.
+    """
+    end = await claim_window(session_factory, claim, limit)
+    if end is None:
+        return False
+    await bounded_fly(end, call)
+    return True
+
+
+async def start_and_wait(
+    session_factory: SessionFactory, machine_svc: MachineService, claim: Claim
+) -> bool:
+    """Phase 2 of a cold start or a warm-up: ask Fly to start the claimed
+    machine, then wait until Fly reports it started.
+
+    The start is re-checked like any mutation. The whole phase, re-check,
+    start and wait together, ends ``DEADLINE_MARGIN_SECONDS`` before the
+    claim's deadline: the instant is fixed at the re-check and bounds the
+    wait too, so the total is enforced, not left to the per-call timeouts
+    adding up. The wait asks Fly for no more than ``START_WAIT_SECONDS`` and
+    no more than the time left allows.
+
+    Returns False, with nothing sent, when the claim no longer holds. Raises
+    ``FlyCallFailed`` when the start fails, the wait fails or ends without
+    the machine started, or time runs out.
+    """
+    loop = asyncio.get_running_loop()
+    end = await claim_window(session_factory, claim, DEADLINE_SECONDS)
+    if end is None:
+        return False
+    await bounded_fly(
+        min(end, loop.time() + START_REQUEST_SECONDS),
+        lambda: machine_svc.start_machine(claim.machine_id),
+    )
+    left = end - loop.time()
+    wait = min(START_WAIT_SECONDS, int(left) - _WAIT_CLIENT_SLACK_SECONDS)
+    if wait < 1:
+        raise FlyCallFailed("no time left in the claim to wait for the start")
+    started = await bounded_fly(
+        end,
+        lambda: machine_svc.wait_for_state(claim.machine_id, "started", timeout=wait),
+    )
+    if not started:
+        raise FlyCallFailed("Fly did not report the machine started in time")
+    return True
+
+
+# Outcomes of ``poll_until_stopped``.
+STOPPED = "stopped"
+GONE = "gone"
+NOT_CONFIRMED = "not_confirmed"
+
+
+class Polled(NamedTuple):
+    """What ``poll_until_stopped`` saw: one of the outcomes above, and the
+    last state Fly reported (``missing`` for a 404, ``unreadable`` when the
+    last read failed, None when no read was made)."""
+
+    outcome: str
+    last_seen: str | None
+
+
+async def poll_until_stopped(
+    machine_svc: MachineService,
+    machine_id: str,
+    seconds: float,
+    *,
+    interval: float = STOP_POLL_INTERVAL_SECONDS,
+) -> Polled:
+    """Read the machine from Fly until it reports ``stopped``, for at most
+    ``seconds``. A read only: it changes nothing on Fly.
+
+    The outcome is ``STOPPED`` when Fly says so, ``GONE`` on a 404 or a
+    reported ``destroyed`` (nothing more to wait for), and ``NOT_CONFIRMED``
+    when time runs out first. A read that fails or answers something
+    unusable confirms nothing: polling goes on, and it is never taken for
+    stopped. Each read is bounded by ``CONFIRM_READ_SECONDS`` and by the
+    time left.
+    """
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    last_seen: str | None = None
+    while True:
+        left = end - loop.time()
+        if left <= 0:
+            return Polled(NOT_CONFIRMED, last_seen)
+        try:
+            async with asyncio.timeout(min(CONFIRM_READ_SECONDS, left)):
+                fresh = await machine_svc.find_machine(machine_id)
+        except Exception as e:
+            last_seen = "unreadable"
+            logger.info(
+                f"Machine {machine_id}: unreadable answer while waiting for "
+                f"the stop ({e!r})"
+            )
+        else:
+            if fresh is None:
+                return Polled(GONE, "missing")
+            last_seen = fresh.get("state")
+            if last_seen == "destroyed":
+                return Polled(GONE, last_seen)
+            if last_seen == "stopped":
+                return Polled(STOPPED, last_seen)
+        left = end - loop.time()
+        if left <= 0:
+            return Polled(NOT_CONFIRMED, last_seen)
+        await asyncio.sleep(min(interval, left))
 
 
 async def confirm(machine_svc: MachineService, machine_id: str) -> dict | None:

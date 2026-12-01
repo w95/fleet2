@@ -5,9 +5,11 @@ Every change of state goes through ``app.db.operations.transition_machine``
 or one of the functions beside it; see the module docstring there.
 """
 
-# Not yet set up: the Fly machine exists but is not ready to be claimed.
-# Defined for the counts and the dashboard; nothing writes it yet.
+# Not yet set up: the replenisher has created the Fly machine and registered
+# its row, and is stopping it and setting its DOMAIN. Never claimed; it becomes
+# cold once Fly reports it stopped.
 PROVISIONING = "provisioning"
+# Confirmed stopped by Fly: the only state a cold start claims from.
 COLD = "cold"
 STARTING = "starting"
 HOT = "hot"

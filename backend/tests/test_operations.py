@@ -11,7 +11,7 @@ from app.db.operations import (
     create_machine_record,
     create_session_record,
     end_live_sessions,
-    get_expired_sessions,
+    expired_session_ids,
     get_machine,
     get_pool_config,
     get_session,
@@ -139,7 +139,7 @@ async def test_create_and_get_session(db_session, seed_machines):
 
 
 @pytest.mark.asyncio
-async def test_get_expired_sessions(db_session, seed_machines):
+async def test_expired_session_ids(db_session, seed_machines):
     now = datetime.now(timezone.utc)
     # Create an expired session
     await create_session_record(
@@ -153,9 +153,8 @@ async def test_get_expired_sessions(db_session, seed_machines):
     session.expires_at = now - timedelta(seconds=10)
     await db_session.flush()
 
-    expired = await get_expired_sessions(db_session)
-    assert len(expired) >= 1
-    assert any(s.id == "sess_expired" for s in expired)
+    expired = await expired_session_ids(db_session)
+    assert expired == ["sess_expired"]
 
 
 @pytest.mark.asyncio
