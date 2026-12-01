@@ -14,7 +14,6 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.db.engine import engine
-from app.db.models import Base
 from app.models.api import HealthResponse
 from app.routers import analytics, internal, pool, sessions, ui
 from app.services.machine_service import MachineService
@@ -47,9 +46,8 @@ async def lifespan(app: FastAPI):
             "until it is configured"
         )
 
-    # Create tables (in production, use Alembic migrations instead)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    # The schema comes from the migrations (python -m app.db.migrate), which
+    # Fly runs as the release command before this version starts.
 
     # Initialize HTTP client
     http_client = httpx.AsyncClient()

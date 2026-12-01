@@ -8,13 +8,15 @@ TEST_DATABASE_URL and skips without it. The database name must end in
 Unlike the SQLite unit tier, tests here use independent connections and
 committed data:
 
-* ``pg_engine``   engine on a clean database (schema created, tables empty).
+* ``pg_engine``   engine on a clean database (schema migrated to head, tables
+                  empty).
 * ``pg_sessions`` session factory; each session checks out its own connection.
 * ``pg_seed``     adds rows in a session of its own and commits them.
 
 Helpers for building rows and forcing interleavings are in tests/pg/helpers.py.
 """
 
+import asyncio
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 
@@ -29,13 +31,14 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from app.db.migrate import migrate
 from app.db.models import Base
 from tests.pg.safety import UnsafeTestDatabase, assert_test_database, require_test_database
 
 TEST_DATABASE_URL_ENV = "TEST_DATABASE_URL"
 
-# Schema is rebuilt once per test run, then tables are truncated per test.
-# Ticket 02 replaces create_all here with the migrations.
+# Schema is rebuilt once per test run, by the migration runner from an empty
+# database, then tables are truncated per test.
 _schema = {"ready": False}
 
 # Bounds how long setup waits for a lock (e.g. a connection a failed test
@@ -55,14 +58,26 @@ def pg_url() -> URL:
         pytest.fail(str(exc), pytrace=False)
 
 
-async def _reset_database(engine: AsyncEngine) -> None:
+async def _reset_database(engine: AsyncEngine, url: URL) -> None:
     """Give the test a clean database. Refuses anything not named *_test."""
+    if not _schema["ready"]:
+        async with engine.begin() as conn:
+            await assert_test_database(conn)
+            await conn.execute(text(f"SET LOCAL lock_timeout = '{_SETUP_LOCK_TIMEOUT}'"))
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        # The runner starts event loops of its own, so it runs in a thread.
+        # One attempt: a lock held here means a connection was left open.
+        await asyncio.to_thread(
+            migrate,
+            url.render_as_string(hide_password=False),
+            lock_timeout=_SETUP_LOCK_TIMEOUT,
+            attempts=1,
+        )
+
     async with engine.begin() as conn:
         await assert_test_database(conn)
         await conn.execute(text(f"SET LOCAL lock_timeout = '{_SETUP_LOCK_TIMEOUT}'"))
-        if not _schema["ready"]:
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
         tables = ", ".join(t.name for t in Base.metadata.sorted_tables)
         await conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
     _schema["ready"] = True
@@ -73,7 +88,7 @@ async def pg_engine(pg_url: URL) -> AsyncIterator[AsyncEngine]:
     """Engine on a freshly emptied test database, pooled like the app's."""
     engine = create_async_engine(pg_url, echo=False, pool_size=10, max_overflow=20)
     try:
-        await _reset_database(engine)
+        await _reset_database(engine, pg_url)
         yield engine
     finally:
         await engine.dispose()
