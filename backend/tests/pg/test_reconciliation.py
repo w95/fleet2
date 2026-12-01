@@ -3,6 +3,8 @@ claims under concurrency, nothing checked out during a Fly call, and commits
 that do not depend on request cleanup."""
 
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -20,6 +22,7 @@ from app.db.models import Machine, PoolConfig, Session
 from app.main import app
 from app.routers import ui
 from app.services.machine_service import MachineService
+from app.workers import dead_watcher
 from app.workers.dead_watcher import run_once
 from app.workers.destroy_processor import process_one
 from tests.pg.helpers import (
@@ -343,3 +346,65 @@ async def test_pool_stop_locks_the_configuration_before_anything_else(
 
     assert response.status_code == 200, response.text
     assert (await _machine(pg_sessions, "m1")).pool == "destroy_queue"
+
+
+async def test_pool_stop_ends_every_session_before_it_locks_a_machine(
+    pg_seed, pg_sessions, rolling_back_client, monkeypatch, caplog
+):
+    """The watcher holds the session and has not reached the machine. Pool
+    stop must wait on the session holding no machine lock, or the two
+    deadlock."""
+    await _seed_assigned(pg_seed)
+    gate = Gate()
+    watcher_pids: list[int] = []
+
+    @asynccontextmanager
+    async def recording_factory():
+        async with pg_sessions() as db:
+            watcher_pids.append(await backend_pid(db))
+            yield db
+
+    monkeypatch.setattr(
+        dead_watcher, "lock_session", gated(ops.lock_session, after=gate)
+    )
+    caplog.set_level(logging.ERROR)
+    # m1 is not listed on Fly.
+    watcher = asyncio.create_task(run_once(fly_service([]), recording_factory))
+    stop = None
+    try:
+        await gate.reached()
+        stop = asyncio.create_task(
+            rolling_back_client.post("/api/ui/pool/stop", headers=ADMIN)
+        )
+        await wait_until_blocked(
+            pg_sessions, stop, rolling_back_client.pids, watcher_pids[-1]
+        )
+        async with pg_sessions() as probe:
+            # Raises if pool stop already holds the machine.
+            await probe.execute(
+                select(Machine.id)
+                .where(Machine.id == "m1")
+                .with_for_update(nowait=True)
+            )
+            await probe.rollback()
+        gate.open()
+        _, response = await asyncio.wait_for(
+            asyncio.gather(watcher, stop), DEFAULT_TIMEOUT
+        )
+    finally:
+        watcher.cancel()
+        if stop is not None:
+            stop.cancel()
+
+    # The watcher logs and swallows its errors, a deadlock among them.
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "status": "paused",
+        "sessions_ended": 0,
+        "machines_queued": 0,
+    }
+    async with pg_sessions() as db:
+        session = await db.get(Session, "s1")
+    assert (session.status, session.release_reason) == ("lost", "machine_disappeared")
+    assert (await _machine(pg_sessions, "m1")).pool == "destroyed"
