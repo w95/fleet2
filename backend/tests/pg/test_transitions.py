@@ -10,7 +10,13 @@ from sqlalchemy import select, text, update
 from app.db import operations as ops
 from app.db import states
 from app.db.models import Machine, MachineStateTransition
-from tests.pg.helpers import DEFAULT_TIMEOUT, make_machine, run_together
+from tests.pg.helpers import (
+    DEFAULT_TIMEOUT,
+    backend_pid,
+    make_machine,
+    run_together,
+    wait_until_blocked,
+)
 
 SLACK = 5
 CALLERS = 8
@@ -32,33 +38,12 @@ async def _log(pg_sessions, machine_id: str) -> list[tuple[str, str]]:
         return [(t.from_state, t.to_state) for t in (await db.execute(stmt)).scalars()]
 
 
-async def _wait_until_blocked(pg_sessions, task: asyncio.Task) -> None:
-    """Return once a backend of the test database is waiting for a lock.
-
-    Fails if ``task`` finishes first: it then never had to wait.
-    """
-
-    async def poll() -> None:
-        async with pg_sessions() as db:
-            while True:
-                assert not task.done(), f"did not wait: {task.result()}"
-                waiting = await db.scalar(
-                    text(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname = current_database() "
-                        "AND wait_event_type = 'Lock'"
-                    )
-                )
-                if waiting:
-                    return
-                await db.rollback()  # statistics are fixed per transaction
-                await asyncio.sleep(0.02)
-
-    await asyncio.wait_for(poll(), DEFAULT_TIMEOUT)
-
-
-async def _transition_and_commit(pg_sessions, machine_id, to_state, expected, **kwargs):
+async def _transition_and_commit(
+    pg_sessions, machine_id, to_state, expected, *, pids=None, **kwargs
+):
     async with pg_sessions() as db:
+        if pids is not None:
+            pids.append(await backend_pid(db))
         result = await ops.transition_machine(
             db, machine_id, to_state, expected, **kwargs
         )
@@ -77,14 +62,18 @@ async def test_conflicting_transition_waits_for_the_holder_and_loses(
     await pg_seed(make_machine("m1"))
 
     async with pg_sessions() as holder:
+        holder_pid = await backend_pid(holder)
         won = await ops.transition_machine(holder, "m1", first, {states.HOT})
         assert won.applied
 
+        pids: list[int] = []
         loser = asyncio.create_task(
-            _transition_and_commit(pg_sessions, "m1", second, {states.HOT})
+            _transition_and_commit(
+                pg_sessions, "m1", second, {states.HOT}, pids=pids
+            )
         )
         try:
-            await _wait_until_blocked(pg_sessions, loser)
+            await wait_until_blocked(pg_sessions, loser, pids, holder_pid)
             await holder.commit()
             lost = await asyncio.wait_for(loser, DEFAULT_TIMEOUT)
         finally:
@@ -175,9 +164,11 @@ async def test_old_generation_is_rejected_while_the_reclaim_is_uncommitted(
     a_generation = await _claim_cold_and_commit(pg_sessions)
 
     async with pg_sessions() as other:
+        other_pid = await backend_pid(other)
         assert await ops.transition_machine(other, "m1", states.COLD, {states.STARTING})
         reclaim = await ops.claim_cold_machine(other)
 
+        pids: list[int] = []
         late = asyncio.create_task(
             _transition_and_commit(
                 pg_sessions,
@@ -185,10 +176,11 @@ async def test_old_generation_is_rejected_while_the_reclaim_is_uncommitted(
                 states.ASSIGNED,
                 {states.STARTING},
                 expected_generation=a_generation,
+                pids=pids,
             )
         )
         try:
-            await _wait_until_blocked(pg_sessions, late)
+            await wait_until_blocked(pg_sessions, late, pids, other_pid)
             await other.commit()
             result = await asyncio.wait_for(late, DEFAULT_TIMEOUT)
         finally:
@@ -249,3 +241,111 @@ async def test_state_changed_at_is_the_time_of_the_call_not_of_the_transaction(
         machine = await db.get(Machine, "m1", populate_existing=True)
 
         assert machine.state_changed_at - began >= timedelta(seconds=0.25)
+
+
+# How long the row is held. Running time is floored to whole seconds, so the
+# backdate below sits just under a second boundary that the hold carries it over.
+HOLD = 1.0
+BACKDATE = 100.2
+
+
+@pytest.mark.parametrize("target", [states.COLD, states.DESTROYED])
+@pytest.mark.parametrize("holder_ends", ["commit", "rollback"])
+async def test_a_transition_that_waited_is_stamped_after_the_wait(
+    pg_seed, pg_sessions, holder_ends, target
+):
+    async with pg_sessions() as db:
+        hot_since = await ops.db_utc_now(db) - timedelta(seconds=BACKDATE)
+    await pg_seed(make_machine("m1", hot_since=hot_since))
+
+    async def waiter(pids: list[int]):
+        async with pg_sessions() as db:
+            pids.append(await backend_pid(db))
+            if target == states.DESTROYED:
+                result = await ops.finalize_destroyed(db, "m1", {states.HOT})
+            else:
+                result = await ops.transition_machine(db, "m1", target, {states.HOT})
+            await db.commit()
+            return result
+
+    async with pg_sessions() as holder:
+        holder_pid = await backend_pid(holder)
+        if holder_ends == "commit":
+            # Holds the row and leaves the guard passing.
+            await holder.execute(
+                select(Machine.id).where(Machine.id == "m1").with_for_update()
+            )
+        else:
+            # A conflicting transition that never happens.
+            assert await ops.transition_machine(
+                holder, "m1", states.ASSIGNED, {states.HOT}
+            )
+
+        pids: list[int] = []
+        task = asyncio.create_task(waiter(pids))
+        try:
+            await wait_until_blocked(pg_sessions, task, pids, holder_pid)
+            await asyncio.sleep(HOLD)
+            released = await ops.db_utc_now(holder)
+            await getattr(holder, holder_ends)()
+            result = await asyncio.wait_for(task, DEFAULT_TIMEOUT)
+        finally:
+            task.cancel()
+
+    assert result.applied
+    async with pg_sessions() as db:
+        machine = await db.get(Machine, "m1")
+        logged = (await db.execute(select(MachineStateTransition))).scalar_one()
+
+    assert machine.pool == target
+    assert machine.state_changed_at >= released
+    assert logged.to_state == target
+    assert logged.created_at == machine.state_changed_at
+    if target == states.DESTROYED:
+        assert machine.destroyed_at == machine.state_changed_at
+    # The wait is part of the running time.
+    assert machine.total_hot_seconds >= int((released - hot_since).total_seconds())
+    assert machine.total_hot_seconds >= int(BACKDATE + HOLD)
+    assert machine.total_hot_seconds == int(
+        (machine.state_changed_at - hot_since).total_seconds()
+    )
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    ["wrong-state", "wrong-generation", "finalize-wrong-state"],
+)
+async def test_a_failed_guard_does_not_lock_the_row(pg_seed, pg_sessions, attempt):
+    await pg_seed(make_machine("m1", generation=3))
+
+    async with pg_sessions() as failed:
+        if attempt == "wrong-state":
+            result = await ops.transition_machine(
+                failed, "m1", states.HOT, {states.COLD}
+            )
+        elif attempt == "wrong-generation":
+            result = await ops.transition_machine(
+                failed, "m1", states.COLD, {states.HOT}, expected_generation=2
+            )
+        else:
+            result = await ops.finalize_destroyed(failed, "m1", {states.DESTROYING})
+
+        assert result.applied is False
+        assert (result.from_state, result.found_generation) == ("hot", 3)
+        assert failed.in_transaction()  # anything it locked is still held
+
+        async with pg_sessions() as other:
+            # NOWAIT raises at once if the row is locked.
+            await other.execute(
+                select(Machine.id)
+                .where(Machine.id == "m1")
+                .with_for_update(nowait=True)
+            )
+            moved = await asyncio.wait_for(
+                ops.transition_machine(other, "m1", states.COLD, {states.HOT}),
+                DEFAULT_TIMEOUT,
+            )
+            await other.commit()
+
+    assert moved.applied
+    assert await _state(pg_sessions, "m1") == ("cold", 4)
