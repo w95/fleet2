@@ -117,9 +117,11 @@ async def test_create_session_refused_while_paused(
 ):
     """A paused pool allocates nothing: the hot machine is untouched and no
     Fly call is made. The flag is read under the shared configuration lock."""
+    from sqlalchemy import update
+
     from app.db.models import PoolConfig
 
-    db_session.add(PoolConfig(id=1, paused=True))
+    await db_session.execute(update(PoolConfig).values(paused=True))
     await db_session.commit()
     pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
 

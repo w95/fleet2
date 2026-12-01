@@ -10,17 +10,21 @@ from datetime import datetime, timedelta, timezone
 from math import ceil
 from unittest.mock import AsyncMock, MagicMock
 
-from sqlalchemy import select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from app.config import settings
-from app.db.models import Base, Machine, MachineStateTransition, PoolEvent, Session
+from app.db.models import Base, Machine, MachineStateTransition, PoolConfig, PoolEvent, Session
 
 
 async def file_engine(path) -> AsyncEngine:
     engine = create_async_engine(f"sqlite+aiosqlite:///{path}", echo=False)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Migration 0002 guarantees this row and the code fails closed
+        # without it; create_all does not make it. ``commit`` replaces it
+        # when a test adds a PoolConfig of its own.
+        await conn.execute(insert(PoolConfig).values(id=1))
     return engine
 
 
@@ -52,6 +56,9 @@ def session(session_id: str, machine_id: str | None, status: str = "live") -> Se
 
 async def commit(factory, *rows) -> None:
     async with factory() as db:
+        if any(isinstance(r, PoolConfig) for r in rows):
+            # The row the schema fixture seeded gives way to the test's own.
+            await db.execute(delete(PoolConfig))
         db.add_all(rows)
         await db.commit()
 

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db.models import Base, Machine, PoolConfig, Session
@@ -56,6 +57,9 @@ async def db_engine():
     )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Migration 0002 guarantees this row and the code fails closed
+        # without it; create_all does not make it.
+        await conn.execute(insert(PoolConfig).values(id=1))
     yield engine
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
@@ -191,12 +195,16 @@ def mock_session_svc():
 
 
 @pytest.fixture
-def mock_proxy_svc():
-    """Mock ProxyService."""
+def mock_proxy_svc(mock_machine_svc):
+    """Mock ProxyService whose registration steps are the real ones over the
+    mocked Fly service: uncordon is required, so a mock without steps would
+    fail every allocation."""
+    from app.services.proxy_service import ProxyService
+
     svc = MagicMock()
     svc.register_session = AsyncMock()
     svc.unregister_session = AsyncMock()
-    svc.registration_steps = MagicMock(return_value=[])
+    svc.registration_steps = ProxyService(mock_machine_svc).registration_steps
     svc.get_proxy_url = MagicMock(return_value="https://fleet-browsers.fly.dev")
     return svc
 

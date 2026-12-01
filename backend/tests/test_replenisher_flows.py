@@ -171,11 +171,24 @@ async def test_creation_registers_provisioning_and_ends_cold(factory):
     assert [e[0] for e in await events(factory)] == ["machine_created"]
 
 
-async def test_creation_while_paused_registers_destroy_queue_and_sets_nothing_up(
+async def test_creation_paused_after_the_fly_create_registers_destroy_queue_and_sets_nothing_up(
     factory,
 ):
-    await commit(factory, config(paused=True))
+    """Pool stop commits after the pause check and before registration: the
+    create already sent is the accepted overlap, and the machine is queued
+    for destroy, not provisioned."""
+    from app.db.operations import upsert_pool_config
+
+    await commit(factory, config())
     svc = flow_service()
+
+    async def create_then_pause(**kwargs):
+        async with factory() as db:
+            await upsert_pool_config(db, paused=True)
+            await db.commit()
+        return {"id": "m_new", "private_ip": "fdaa::9"}
+
+    svc.create_machine.side_effect = create_then_pause
 
     outcome = await replenisher.create_machine(factory, svc, "iad", "img:1")
 

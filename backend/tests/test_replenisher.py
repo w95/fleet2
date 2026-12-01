@@ -274,3 +274,9 @@ async def test_no_config_uses_defaults(db_session, session_factory):
 
     # Should try to create machines based on default settings
     assert svc.create_machine.called
+    # With no pool_config row the registration fails closed (the shared lock
+    # raises, as pool stop's does): nothing is registered, the machine is
+    # left on Fly for the watcher's orphan adoption, and no set-up is sent.
+    assert await list_machines(db_session) == []
+    svc.stop_machine.assert_not_called()
+    svc.update_machine.assert_not_called()
