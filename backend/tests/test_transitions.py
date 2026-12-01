@@ -21,6 +21,7 @@ from app.db import states
 from app.db.engine import get_db
 from app.db.models import Machine, MachineStateTransition
 from app.main import app
+from app.routers.sessions import set_pool_manager
 from app.routers.ui import set_services
 from app.services.pool_manager import PoolManager
 
@@ -721,3 +722,40 @@ async def test_admin_action_on_an_accepted_state(
         getattr(machine_svc, fly_call).assert_awaited_once_with("m1")
     else:
         assert machine_svc.method_calls == []
+
+
+# ---------------------------------------------------------------------------
+# A failure after the claim aborts the allocation
+# ---------------------------------------------------------------------------
+
+
+class _MetricFailed(Exception):
+    pass
+
+
+async def test_failure_after_a_cold_start_leaves_no_assigned_orphan(
+    client, factory, mock_machine_svc, mock_session_svc, mock_proxy_svc, monkeypatch
+):
+    """The retry covers only the Fly start and wait. Retrying a later failure
+    on another machine left the first assigned with no session."""
+    await _commit(factory, _machine("m_cold1", "cold"), _machine("m_cold2", "cold"))
+    set_pool_manager(
+        PoolManager(mock_machine_svc, mock_session_svc, mock_proxy_svc)
+    )
+    record = AsyncMock(side_effect=[_MetricFailed("metrics down"), None, None])
+    monkeypatch.setattr(ops, "record_boot_metric", record)
+
+    # get_db rolls the request's transaction back on the error.
+    response = await client.post(
+        "/sessions", json={"ttl": 300}, headers={"Authorization": "Bearer test-key"}
+    )
+
+    assert response.status_code == 502, response.text
+    assert "metrics down" in response.json()["detail"]
+    mock_machine_svc.start_machine.assert_awaited_once()
+    async with factory() as db:
+        for machine_id in ("m_cold1", "m_cold2"):
+            row = await _row(db, machine_id)
+            assert (row.pool, row.session_id, row.generation) == ("cold", None, 0)
+            assert await _log(db, machine_id) == []
+        assert await ops.list_sessions(db) == []
