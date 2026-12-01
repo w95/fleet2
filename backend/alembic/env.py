@@ -72,6 +72,12 @@ def do_run_migrations(connection):
 
     _configure(connection=connection)
     with context.begin_transaction():
+        # Adoption (set by the runner): record the baseline in the same
+        # transaction as the upgrade, so a failed upgrade leaves the database
+        # exactly as it was, unversioned.
+        stamp = config.attributes.get("stamp_before_upgrade")
+        if stamp:
+            context.get_context().stamp(context.script, stamp)
         context.run_migrations()
 
 

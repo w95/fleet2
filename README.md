@@ -574,7 +574,7 @@ What the runner does with the database at `DATABASE_URL`:
 |----------|---------|
 | A recognised revision in `alembic_version` | Upgrades to the newest revision |
 | No application tables | Creates the schema by upgrading from empty |
-| Application tables but no revision (no `alembic_version`, or an empty one), matching the baseline | Stamps baseline revision `0001`, then upgrades. This adopts a database created by the old `create_all` startup with its data in place |
+| Application tables but no revision (no `alembic_version`, or an empty one), matching the baseline | Stamps baseline revision `0001` and upgrades, in one transaction. This adopts a database created by the old `create_all` startup with its data in place |
 | Application tables but no revision, differing from the baseline | Prints the differences and exits 3. Nothing is changed |
 | A revision this release does not know | Exits 4. Nothing is changed |
 

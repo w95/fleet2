@@ -11,8 +11,8 @@ What it finds, and what it does:
 * no application tables: upgrade to head from empty;
 * application tables but no revision recorded (alembic_version absent or
   empty): compare them with the baseline revision. If they match, stamp the
-  baseline and upgrade to head. If not, print the differences and exit
-  non-zero without changing anything;
+  baseline and upgrade to head, in one transaction. If not, print the
+  differences and exit non-zero without changing anything;
 * a revision this code does not know: exit non-zero.
 
 The database is inspected here, before Alembic runs, and not from inside
@@ -331,11 +331,17 @@ def _migrate_once(config: Config, script: ScriptDirectory, database_url: str, lo
             + "\n".join(f"  - {line}" for line in differences)
         )
     logger.info(
-        "unversioned tables match baseline revision %s; stamping it, then upgrading to head",
+        "unversioned tables match baseline revision %s; stamping it and upgrading to head "
+        "in one transaction",
         BASELINE_REVISION,
     )
-    command.stamp(config, BASELINE_REVISION)
-    command.upgrade(config, "head")
+    # alembic/env.py stamps inside the upgrade's transaction, so if the
+    # upgrade fails the database is left unversioned, exactly as found.
+    config.attributes["stamp_before_upgrade"] = BASELINE_REVISION
+    try:
+        command.upgrade(config, "head")
+    finally:
+        del config.attributes["stamp_before_upgrade"]
     return "adopted"
 
 
