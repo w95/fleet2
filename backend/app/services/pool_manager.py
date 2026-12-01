@@ -29,7 +29,9 @@ from app.db import engine as db_engine
 from app.db import operations as ops
 from app.db import states
 from app.services.machine_flows import (
+    COLD,
     READY,
+    STOPPING,
     TAKEN_OVER,
     PoolPaused,
     register_traffic,
@@ -283,7 +285,12 @@ class PoolManager:
                 error = e
             else:
                 if result.outcome == RELEASED:
-                    return "the session was ended and its machine released"
+                    return "the session was ended" + {
+                        COLD: " and its machine stopped",
+                        STOPPING: "; its machine is stopping",
+                        TAKEN_OVER: "; its machine was taken over before it was stopped",
+                        None: "; its machine had already moved on",
+                    }.get(result.machine, "")
                 if result.outcome == ALREADY_ENDED:
                     return f"the session had already been ended ({result.status})"
                 return "the session no longer exists"
