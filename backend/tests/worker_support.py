@@ -106,11 +106,20 @@ def fly(machine_id: str, state: str, *, critical: bool = False, **overrides) -> 
     return entry
 
 
-def fly_service(listed: list[dict] | None = None) -> MagicMock:
+def fly_service(
+    listed: list[dict] | None = None, actual: list[dict] | None = None
+) -> MagicMock:
     """A mocked MachineService. Anything not listed here is not a coroutine,
-    so a call to it fails the code under test."""
+    so a call to it fails the code under test.
+
+    ``listed`` is what the list answers. ``actual`` is what a read by ID
+    answers (404, so None, for an ID not in it); by default the list is
+    telling the truth.
+    """
     svc = MagicMock()
     svc.list_machines = AsyncMock(return_value=listed or [])
+    by_id = {m["id"]: m for m in (listed or [] if actual is None else actual)}
+    svc.find_machine = AsyncMock(side_effect=by_id.get)
     svc.stop_machine = AsyncMock()
     svc.destroy_machine = AsyncMock()
     return svc

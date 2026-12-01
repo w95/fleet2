@@ -158,3 +158,26 @@ async def test_stop_raises_on_an_error_status(machine_svc):
 
     with pytest.raises(HTTPStatusError):
         await machine_svc.stop_machine("m_1")
+
+
+@pytest.mark.parametrize(
+    "status_code, body, expected",
+    [(200, {"id": "m_1", "state": "started"}, {"id": "m_1", "state": "started"}), (404, {"error": "x"}, None)],
+    ids=["found", "gone"],
+)
+async def test_find_machine(machine_svc, status_code, body, expected):
+    machine_svc.client.get.return_value = Response(
+        status_code, json=body, request=Request("GET", "https://fly.test/m_1")
+    )
+
+    assert await machine_svc.find_machine("m_1") == expected
+
+    assert machine_svc.client.get.await_args.args[0].endswith("/machines/m_1")
+
+
+@pytest.mark.parametrize("status_code", [401, 500, 503])
+async def test_find_machine_raises_on_other_errors(machine_svc, status_code):
+    machine_svc.client.get.return_value = _real_response(status_code, "GET")
+
+    with pytest.raises(HTTPStatusError):
+        await machine_svc.find_machine("m_1")

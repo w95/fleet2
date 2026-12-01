@@ -161,6 +161,9 @@ async def test_dead_watcher_and_pool_stop_do_not_deadlock(
     svc.list_machines = AsyncMock(
         return_value=[] if fly_state == "missing" else [{"id": "m1", "state": "stopped"}]
     )
+    svc.find_machine = AsyncMock(
+        return_value=None if fly_state == "missing" else {"id": "m1", "state": "stopped"}
+    )
 
     async def watch() -> None:
         with pytest.raises(_BreakLoop):

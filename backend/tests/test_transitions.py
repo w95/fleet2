@@ -567,6 +567,7 @@ async def test_failed_destroy_goes_to_the_back_of_the_queue(factory):
     svc.list_machines = AsyncMock(
         return_value=[{"id": "m_fails"}, {"id": "m_waiting"}]
     )
+    svc.find_machine = AsyncMock(side_effect=lambda machine_id: {"id": machine_id})
 
     await _run_once(
         "app.workers.destroy_processor", destroy_processor_loop, factory, svc
@@ -599,6 +600,7 @@ async def test_dead_watcher_costs_a_machine_missing_from_fly(factory):
     )
     svc = MagicMock()
     svc.list_machines = AsyncMock(return_value=[])
+    svc.find_machine = AsyncMock(return_value=None)
 
     await _run_once("app.workers.dead_watcher", dead_watcher_loop, factory, svc)
 
@@ -806,7 +808,8 @@ async def test_watcher_ends_only_its_machines_live_session(
 
     result = await _commit_repair(db_session, snapshot, repair)
 
-    assert result is moved
+    # The generation the move produced, or None.
+    assert result == (1 if moved else None)
     assert (await _row(db_session, "m1")).pool == ("cold" if moved else "assigned")
     assert (await ops.get_session(db_session, "s1")).status == ends_as
     events = [e.event_type for e in await ops.list_pool_events(db_session)]

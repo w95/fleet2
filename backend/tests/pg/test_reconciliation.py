@@ -192,19 +192,23 @@ async def test_the_watcher_holds_no_connection_during_fly_calls(
     )
     calls: list = []
     svc = fly_service()
-    svc.list_machines = _counting(
-        pg_engine,
-        calls,
-        "list",
-        [fly(m, "started") for m in ("m_cold", "m_stopping", "m_orphan")],
-    )
+    listed = [fly(m, "started") for m in ("m_cold", "m_stopping", "m_orphan")]
+    svc.list_machines = _counting(pg_engine, calls, "list", listed)
+
+    async def find(machine_id):
+        calls.append(("find", (machine_id,), pg_engine.pool.checkedout()))
+        return next(m for m in listed if m["id"] == machine_id)
+
+    svc.find_machine = AsyncMock(side_effect=find)
     svc.stop_machine = _counting(pg_engine, calls, "stop")
     svc.destroy_machine = _counting(pg_engine, calls, "destroy")
 
     await run_once(svc, pg_sessions)
 
+    # The orphan is queued, not deleted, by the watcher.
     assert sorted(calls) == [
-        ("destroy", ("m_orphan",), 0),
+        ("find", ("m_cold",), 0),
+        ("find", ("m_stopping",), 0),
         ("list", (), 0),
         ("stop", ("m_cold",), 0),
         ("stop", ("m_stopping",), 0),
