@@ -724,6 +724,7 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 
 - **Safety guard** — the fixtures drop, migrate and truncate tables, so they refuse any database whose name does not end in `_test`. The name is checked before connecting (on the database the driver will actually be given, so a `?database=` override counts) and again on `current_database()` after connecting. Without `TEST_DATABASE_URL` the tier skips.
 - **Fixtures** (`tests/pg/conftest.py`) — `pg_engine` (clean database per test; the schema is built once per run by the migration runner from an empty database), `pg_sessions` (session factory, one connection per session), `pg_seed` (inserts rows and commits them).
+- **Migration runner** (`tests/pg/test_migrate.py`) — every case in the table under [Migrations](#migrations), each on a scratch database of its own (`fleet_migrate_test`, created and dropped on the same server; `tests/pg/scratch.py`). Adoption starts from `tests/pg/sql/create_all_f367f33.sql`, the schema the old `create_all` startup produced.
 - **Helpers** (`tests/pg/helpers.py`) — `make_machine` row builder; `Gate` and `gated` to hold a call at a chosen point while the test arranges an interleaving; `run_together` to start N callers at the same moment.
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
