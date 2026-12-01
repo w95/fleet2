@@ -454,6 +454,23 @@ async def apply_repair(
     return True
 
 
+def _usable_state(fly: dict) -> bool:
+    state = fly.get("state")
+    return isinstance(state, str) and bool(state)
+
+
+def nominated(snapshot: MachineSnapshot, listed: dict | None, now: datetime) -> bool:
+    """Whether the list gives reason to read this row's machine by ID: the
+    table calls for a repair on what the list says, or the list carries the
+    machine but no usable state, so only a read can tell. In-flight rows
+    inside their deadline are never nominated."""
+    if snapshot.pool in states.IN_FLIGHT and not past_deadline(snapshot, now):
+        return False
+    if listed is not None and not _usable_state(listed):
+        return True
+    return decide(snapshot, listed, now) is not None
+
+
 async def reconcile(
     session_factory: SessionFactory,
     machine_svc: MachineService,
@@ -467,7 +484,7 @@ async def reconcile(
     Only a 404 means gone. A read that fails, runs out of time or returns
     something that is not this machine skips the row for this pass.
     """
-    if decide(snapshot, listed, now) is None:
+    if not nominated(snapshot, listed, now):
         return False
     try:
         fresh = await confirm(machine_svc, snapshot.id)
@@ -536,13 +553,19 @@ def _orphan_row(fly: dict) -> dict:
     )
 
 
-async def adopt_orphan(session_factory: SessionFactory, fly: dict) -> str | None:
+async def adopt_orphan(
+    session_factory: SessionFactory,
+    fly: dict,
+    tombstone_generation: int | None = None,
+) -> str | None:
     """Give an orphan a ``destroy_queue`` row, in one short transaction.
 
     Returns "adopted" (row inserted), "revived" (a ``destroyed`` tombstone
-    requeued) or None (a row in any other state exists: not an orphan).
-    The ID is the primary key, so a registration racing with this conflicts
-    instead of slipping through.
+    requeued) or None (any other row exists: not an orphan, or not the
+    tombstone the caller confirmed against). A tombstone is revived only if
+    it still has ``tombstone_generation``; with None, none is. The ID is
+    the primary key, so a registration racing with this conflicts instead
+    of slipping through.
     """
     machine_id = fly["id"]
     async with session_factory() as db:
@@ -565,14 +588,13 @@ async def adopt_orphan(session_factory: SessionFactory, fly: dict) -> str | None
             await db.commit()
             return "adopted"
 
-        found = await read_machine_state(db, machine_id)
-        if found is not None and found[0] == states.DESTROYED:
+        if tombstone_generation is not None:
             result = await transition_machine(
                 db,
                 machine_id,
                 states.DESTROY_QUEUE,
                 {states.DESTROYED},
-                expected_generation=found[1],
+                expected_generation=tombstone_generation,
                 reason="orphan_tombstone_revived",
             )
             if result.applied:
@@ -630,6 +652,14 @@ async def adopt_if_confirmed(
     404, a failed or unusable read, or a machine now going away means skip.
     Reads only; never asks Fly to change anything."""
     machine_id = listed["id"]
+    # What the database holds before the read: a tombstone may be revived
+    # only if it is still the one this read was made against, so a delete
+    # that completes after the read is not undone.
+    async with session_factory() as db:
+        before = await read_machine_state(db, machine_id)
+        await db.rollback()
+    if before is not None and before[0] != states.DESTROYED:
+        return None  # it has a live row now: not an orphan
     try:
         fresh = await confirm(machine_svc, machine_id)
     except Exception as e:
@@ -641,7 +671,11 @@ async def adopt_if_confirmed(
         logger.info(f"Orphan {machine_id} not confirmed by a fresh read; skipped")
         return None
     try:
-        outcome = await adopt_orphan(session_factory, fresh)
+        outcome = await adopt_orphan(
+            session_factory,
+            fresh,
+            tombstone_generation=before[1] if before is not None else None,
+        )
     except Exception as e:
         if not is_lock_timeout(e):
             raise
@@ -711,7 +745,8 @@ async def run_once(
     # read by ID, a few at a time, and acted on in its own transaction.
     jobs = [
         (m["id"], _bind(adopt_if_confirmed, session_factory, machine_svc, m, known_ids, wall_now))
-        for m in entries
+        # One job per ID, however often Fly lists it.
+        for m in listed.values()
         if orphan_candidate(m, known_ids, wall_now)
     ]
     jobs += [
