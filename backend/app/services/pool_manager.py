@@ -31,6 +31,7 @@ from app.db import states
 from app.services.machine_flows import (
     PoolPaused,
     register_traffic,
+    release_deadline,
     start_claimed,
     stop_claimed,
 )
@@ -58,11 +59,28 @@ ADMIN_DESTROY_FROM = states.NOT_DESTROYED - states.DESTROY_PATH
 
 
 class LockBusy(RuntimeError):
-    """A row lock wait ran out. The transaction was rolled back, nothing was
-    changed, and the request can be retried."""
+    """A row lock wait ran out. The transaction was rolled back and the
+    request can be retried. By default nothing was changed; a flow that
+    gives up after earlier phases committed says what is left."""
 
-    def __init__(self) -> None:
-        super().__init__("Timed out waiting for a database lock; nothing was changed. Retry.")
+    NOTHING_CHANGED = "Timed out waiting for a database lock; nothing was changed. Retry."
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(message or self.NOTHING_CHANGED)
+
+
+# What a lock timeout leaves once a machine has been claimed and started.
+_STARTED_THEN_BUSY = (
+    "Timed out waiting for a database lock after a machine was claimed and "
+    "started; no session was created, and the machine is left starting for "
+    "the dead watcher to recover. Retry."
+)
+
+
+class AllocationFailed(Exception):
+    """The session was committed, but its machine could not be made routable
+    (the uncordon failed, or the machine was taken over first). The session
+    was ended and its machine released; the API answers 502."""
 
 
 class NoMachines(RuntimeError):
@@ -119,15 +137,16 @@ class ReleaseResult:
     status: str | None = None
 
 
-async def _rollback_on_lock_timeout(coro):
-    """Await ``coro``; a lock wait that ran out becomes ``LockBusy``. The
+async def _rollback_on_lock_timeout(coro, message: str | None = None):
+    """Await ``coro``; a lock wait that ran out becomes ``LockBusy`` (with
+    ``message`` when earlier phases have committed something). The
     transaction it ran in has already been rolled back by its session's
     context manager."""
     try:
         return await coro
     except Exception as e:
         if ops.is_lock_timeout(e):
-            raise LockBusy() from e
+            raise LockBusy(message) from e
         raise
 
 
@@ -184,14 +203,20 @@ class PoolManager:
            session. Only a failed Fly start or wait, or a claim taken over,
            moves on to the next machine; that machine stays ``starting``
            for the dead watcher. A database error aborts the request.
-        3. After the commit: uncordon and session metadata, each re-checked
-           against the assignment, best effort.
+        3. After the commit: uncordon, retried up to three times, each
+           attempt re-checked against the assignment; then the session
+           metadata, best effort. If the machine cannot be made routable
+           (a cordoned machine is unreachable even when pinned by ID), the
+           allocation has failed: the session is ended and the machine
+           released through the release flow, and ``AllocationFailed`` is
+           raised (502). The session is never handed out.
 
         Every transaction that adds the session takes the ``pool_config``
         row shared and refuses with ``PoolPaused`` if the pool is paused.
 
         Raises ``RuntimeError`` subclasses for answers the API maps to 503:
-        no proxy domain, ``PoolPaused``, ``NoMachines``, ``LockBusy``.
+        no proxy domain, ``PoolPaused``, ``NoMachines``, ``LockBusy``; and
+        ``AllocationFailed`` (502).
         """
         # Refuse before claiming anything: without a proxy domain there is no
         # per-session URL to hand out (see Settings.session_routing_configured).
@@ -208,13 +233,31 @@ class PoolManager:
             self._assign_hot(session_id, api_key, ttl, urls)
         )
         if allocated is None:
-            allocated = await _rollback_on_lock_timeout(
-                self._assign_cold(session_id, api_key, ttl, urls)
-            )
+            allocated = await self._assign_cold(session_id, api_key, ttl, urls)
         claim, view = allocated
 
-        await register_traffic(self.session_factory, self.proxy_svc, claim, session_id)
+        if not await register_traffic(
+            self.session_factory, self.proxy_svc, claim, session_id
+        ):
+            await self._abandon(session_id, claim)
+            raise AllocationFailed(
+                f"Machine {claim.machine_id} could not be made routable; the "
+                f"session was ended and the machine released"
+            )
         return view
+
+    async def _abandon(self, session_id: str, claim: Claim) -> None:
+        """End a session whose machine could not be made routable, and
+        release the machine through the normal release flow. If the claim
+        was taken over, whoever took it has already ended the session and
+        this does nothing."""
+        try:
+            await self.release_session(session_id, reason="allocation_failed")
+        except Exception as e:
+            logger.error(
+                f"Could not end session {session_id} after its allocation "
+                f"failed ({e!r}); it expires with its TTL"
+            )
 
     @staticmethod
     def _view(session) -> dict:
@@ -285,7 +328,10 @@ class PoolManager:
         tried: list[str] = []
         last_error: str | None = None
         for _attempt in range(COLD_START_ATTEMPTS):
-            claimed = await self._claim_cold(tried)
+            # Nothing has changed until a first machine is claimed.
+            claimed = await _rollback_on_lock_timeout(
+                self._claim_cold(tried), _STARTED_THEN_BUSY if tried else None
+            )
             if claimed is None:
                 break
             claim, region = claimed
@@ -312,14 +358,17 @@ class PoolManager:
             # Only the Fly phase moves on to another machine. A database
             # error, in a re-check or in a commit, aborts the request.
             try:
-                started = await start_claimed(
-                    self.session_factory,
-                    self.machine_svc,
-                    claim,
-                    states.ASSIGNED,
-                    reason="session_claim",
-                    session_id=session_id,
-                    write_with=write,
+                started = await _rollback_on_lock_timeout(
+                    start_claimed(
+                        self.session_factory,
+                        self.machine_svc,
+                        claim,
+                        states.ASSIGNED,
+                        reason="session_claim",
+                        session_id=session_id,
+                        write_with=write,
+                    ),
+                    _STARTED_THEN_BUSY,
                 )
             except FlyCallFailed as e:
                 last_error = f"Failed to start cold machine {claim.machine_id}: {e}"
@@ -429,29 +478,37 @@ class PoolManager:
             return None
         return Claim(machine_id, states.STOPPING, result.generation)
 
-    async def finish_release(self, claim: Claim, reason: str) -> str:
+    async def finish_release(
+        self, claim: Claim, reason: str, deadline: float | None = None
+    ) -> str:
         """Phases 2 and 3 of a release: cordon, stop, poll, ``stopping →
-        cold``. Returns a ``machine_flows`` stop outcome."""
+        cold``, all within ``deadline`` (``RELEASE_LIMIT_SECONDS`` from now
+        by default). Returns a ``machine_flows`` stop outcome; never raises
+        an ``Exception``."""
         return await stop_claimed(
             self.session_factory,
             self.machine_svc,
             claim,
             reason=f"session_released: {reason}",
+            deadline=deadline,
         )
 
     async def release_session(
         self, session_id: str, reason: str = "user_release"
     ) -> ReleaseResult:
         """Release a session synchronously: returns once its machine is
-        confirmed stopped and ``cold``, or once the poll bound is reached
-        (the machine then stays ``stopping`` for the dead watcher). Either
-        way the session ended at phase 1."""
+        confirmed stopped and ``cold``, or once ``RELEASE_LIMIT_SECONDS``
+        have passed since phase 1 committed (the machine then stays
+        ``stopping`` for the dead watcher). Either way the session ended at
+        phase 1, and nothing after phase 1 raises: the result reports it
+        released."""
         start = await self.begin_release(session_id, reason)
         if start.outcome != RELEASED:
             return ReleaseResult(start.outcome, status=start.status)
+        deadline = release_deadline()
         machine = None
         if start.claim is not None:
-            machine = await self.finish_release(start.claim, reason)
+            machine = await self.finish_release(start.claim, reason, deadline)
         return ReleaseResult(RELEASED, machine=machine)
 
     # --- Extension ---
@@ -460,7 +517,8 @@ class PoolManager:
         """Extend a live session's TTL, under the same session row lock as
         release, so it cannot interleave with the TTL enforcer. A session
         past ``expires_at`` (database clock) cannot be extended: expiry is
-        final at that instant. Committed before it returns."""
+        final at that instant. Nor can one whose machine is not assigned to
+        exactly it. Committed before it returns."""
         return await _rollback_on_lock_timeout(self._extend(session_id, extend_by))
 
     async def _extend(self, session_id: str, extend_by: int) -> dict:
@@ -476,6 +534,11 @@ class PoolManager:
             if ops.is_expired(session, await ops.db_utc_now(db)):
                 await db.rollback()
                 raise ValueError("Session has expired")
+            # A session without its machine bound to it exactly cannot be
+            # reached (resolve refuses it), and the dead watcher ends it.
+            if not await ops.is_exactly_bound(db, session):
+                await db.rollback()
+                raise ValueError("Session is not attached to a machine")
 
             old_expires = session.expires_at
             new_expires = old_expires + timedelta(seconds=extend_by)
@@ -515,7 +578,11 @@ class PoolManager:
         """
         claim = await _rollback_on_lock_timeout(self._claim_stop(machine_id))
         return await stop_claimed(
-            self.session_factory, self.machine_svc, claim, reason="admin_stop"
+            self.session_factory,
+            self.machine_svc,
+            claim,
+            reason="admin_stop",
+            deadline=release_deadline(),
         )
 
     async def _claim_stop(self, machine_id: str) -> Claim:
@@ -585,7 +652,9 @@ class PoolManager:
                     claim,
                     states.HOT,
                     reason="admin_start",
-                )
+                ),
+                "Timed out waiting for a database lock after the machine was "
+                "started; it is left starting for the dead watcher to recover",
             )
         except FlyCallFailed as e:
             raise StartFailed(

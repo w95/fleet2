@@ -10,21 +10,23 @@ Sizing:
 * The total is every machine not ``destroyed`` and not ``destroying``. It
   includes ``provisioning``, so machines still being set up are not created
   twice, and ``stopping`` and ``destroy_queue``, as before.
-* The warm count is ``hot`` plus ``starting``: a machine already being
-  started is not started again. A cold start for a session in flight also
+* The warm count is ``hot`` plus ``starting``, read again before each warm
+  claim: a machine already being started is not started again. A cold start for a session in flight also
   counts, so it can delay a warm-up by one start (at most about a minute);
   it never causes an extra one.
 
 Creating a machine (``create_machine``):
 
-1. Fly create. No row exists yet, so there is no claim to re-check.
+1. Read the pause flag afresh, then Fly create. No row exists yet, so
+   there is no claim to re-check.
 2. Register the row in one transaction: the shared lock on the
    ``pool_config`` row, then ``insert_machine_if_absent`` as
    ``provisioning``, or ``destroy_queue`` if the pool is paused. If the row
    already exists the dead watcher has adopted the machine as an orphan:
    provision nothing and delete nothing.
-3. Wait for Fly to report the new machine started (a read; Fly starts a
-   machine on create, and a stop sent mid-boot can be refused), then stop it
+3. Wait for Fly to report the new machine started (a read, and advisory:
+   Fly starts a machine on create, and a stop sent mid-boot can be refused;
+   the stop is sent whatever the wait says), then stop it
    with the kill timeout, confirm it stopped, and set its ``DOMAIN`` with
    ``skip_launch`` so the update does not start it. The stop and the update
    are each re-checked against the claim (``provisioning``, generation 0).
@@ -105,9 +107,16 @@ async def create_machine(
 ) -> str:
     """Create, register and set up one machine. See the module docstring.
 
+    The pause flag is read afresh immediately before the Fly create, so a
+    pool stop committed earlier in the cycle stops it; a create already sent
+    when pool stop commits is the accepted overlap, and registration then
+    queues the machine for destroy.
+
     The Fly create raising propagates (the caller stops creating this
     cycle). A database error propagates too.
     """
+    if await _paused(session_factory):
+        return PAUSED
     result = await machine_svc.create_machine(
         region=region, image=image, name=f"browser-{uuid.uuid4().hex[:8]}"
     )
@@ -200,7 +209,9 @@ async def _set_up(
     fly_id = claim.machine_id
     loop = get_running_loop()
 
-    # A read: its outcome is not trusted, the stop is sent either way.
+    # Advisory, deliberately: one of the two best-effort steps (the other is
+    # a release's cordon). A read, whose outcome is not trusted: the stop is
+    # sent either way, and a failure here leaves nothing to recover.
     end = await claim_window(session_factory, claim, BOOT_WAIT_SECONDS + 5)
     if end is None:
         return _taken_over(fly_id, "before the stop")
@@ -297,6 +308,26 @@ async def warm_up(session_factory: SessionFactory, machine_svc: MachineService) 
     return WARMED
 
 
+async def _paused(session_factory: SessionFactory) -> bool:
+    """The committed pause flag, read in a short transaction of its own."""
+    async with session_factory() as db:
+        config = await get_pool_config(db)
+        paused = bool(config and config.paused)
+        await db.rollback()
+    return paused
+
+
+async def _warm_counts(session_factory: SessionFactory) -> tuple[int, int]:
+    """(hot + starting, cold), read now in a short transaction of its own."""
+    async with session_factory() as db:
+        counts = await count_machines_by_pool(db)
+        await db.rollback()
+    return (
+        counts.get(states.HOT, 0) + counts.get(states.STARTING, 0),
+        counts.get(states.COLD, 0),
+    )
+
+
 async def run_once(
     machine_svc: MachineService, session_factory: SessionFactory | None = None
 ) -> None:
@@ -321,8 +352,6 @@ async def run_once(
         await db.rollback()
 
     total = sum(n for pool, n in counts.items() if pool != states.DESTROYING)
-    warm = counts.get(states.HOT, 0) + counts.get(states.STARTING, 0)
-    cold = counts.get(states.COLD, 0)
 
     machines_needed = desired_size - total
     for _ in range(min(machines_needed, max_burst)):
@@ -339,8 +368,12 @@ async def run_once(
             break
         await asyncio.sleep(RATE_LIMIT_SECONDS)
 
-    warm_needed = warm_min - warm
-    for _ in range(min(warm_needed, cold, max_burst)):
+    for _ in range(max_burst):
+        # Counted again before each claim: sessions, other workers and the
+        # machines created above change them during the cycle.
+        warm, cold = await _warm_counts(session_factory)
+        if warm >= warm_min or cold == 0:
+            break
         try:
             outcome = await warm_up(session_factory, machine_svc)
         except FlyCallFailed as e:

@@ -10,8 +10,8 @@ and the generation that move produced. No ORM object crosses a phase.
 * ``stop_claimed``: a claimed ``stopping`` machine is cordoned, stopped with
   the kill timeout and polled until Fly reports it stopped, then moved to
   ``cold``. Release (user, TTL, admin) and admin stop use it.
-* ``register_traffic``: uncordon and session metadata for a machine just
-  assigned to a session, best effort.
+* ``register_traffic``: uncordon (required, retried) and session metadata
+  (best effort) for a machine just assigned to a session.
 
 Rules they follow (see also ``app.workers.phases``):
 
@@ -22,7 +22,10 @@ Rules they follow (see also ``app.workers.phases``):
   with several mutations re-checks before each. A claim that no longer holds
   stops the flow: nothing after it is sent.
 * Any failure in the Fly phase leaves the row in its in-flight state, with
-  no compensating write. The dead watcher decides past the deadline.
+  no compensating write. The dead watcher decides past the deadline. Two
+  steps are best effort by design: a release's cordon (the stop still
+  follows) and creation's wait for ``started`` (advisory; the stop is sent
+  either way).
 * ``cold`` is written only when Fly reports ``stopped``; an unreadable answer
   is not a stop.
 * A request Fly has already accepted cannot be recalled. A call sent just
@@ -30,6 +33,7 @@ Rules they follow (see also ``app.workers.phases``):
   re-check and Fly acting on the request.
 """
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, NamedTuple
@@ -137,8 +141,22 @@ async def start_claimed(
 
 # Outcomes of ``stop_claimed``.
 COLD = "cold"  # Fly reported the machine stopped and the row is now cold
-STOPPING = "stopping"  # left stopping: the stop failed or was not confirmed in time
+STOPPING = "stopping"  # left stopping: the stop failed, was not confirmed, or time ran out
 TAKEN_OVER = "taken_over"  # the claim no longer held; nothing more was sent
+
+# The whole of a release after its phase 1 commit (phases 2 and 3) ends
+# within this many seconds. Cordon (up to 10s at the HTTP client), stop (up
+# to 30s) and the 30-second poll would otherwise add up past it.
+RELEASE_LIMIT_SECONDS = 45
+
+# Kept at the end of the limit for phase 3's write.
+_PHASE3_RESERVE_SECONDS = 2.0
+
+
+def release_deadline() -> float:
+    """The event-loop instant by which a release whose phase 1 has just
+    committed must have returned."""
+    return asyncio.get_running_loop().time() + RELEASE_LIMIT_SECONDS
 
 
 async def stop_claimed(
@@ -148,6 +166,7 @@ async def stop_claimed(
     *,
     reason: str,
     poll_seconds: float | None = None,
+    deadline: float | None = None,
 ) -> str:
     """Phases 2 and 3 of a release or an admin stop, for a claim in
     ``stopping``.
@@ -155,15 +174,23 @@ async def stop_claimed(
     Phase 2: cordon, then stop with the kill timeout, each re-checked
     immediately before it is sent. Then read the machine until Fly reports
     it stopped, for at most ``poll_seconds`` (``phases.STOP_POLL_SECONDS`` by
-    default). The mutations are sent while the
-    claim is young; the poll is a read and may outlast the claim's deadline.
+    default). The mutations are sent while the claim is young; the poll is a
+    read and may outlast the claim's deadline.
 
     Phase 3: ``stopping → cold``, guarded on the claim's generation, only when
     Fly reported ``stopped``. If the dead watcher took the row over meanwhile
     the move is refused; that is a normal outcome.
 
-    A failed cordon is logged and the stop is still sent: the session has
-    already ended, and the stop is what severs every connection. A failed or
+    ``deadline`` (event-loop clock; ``release_deadline()`` by default) bounds
+    phases 2 and 3 together: phase 2 is cut off ``_PHASE3_RESERVE_SECONDS``
+    before it, and phase 3's lock wait ends by it. When it is reached the row
+    stays ``stopping`` for the dead watcher.
+
+    Best effort, deliberately: a failed cordon is logged and the stop is
+    still sent. The session has already ended, the proxy no longer resolves
+    it, and the stop is what severs every connection. This is one of the two
+    exceptions to "any failure in the Fly phase leaves the row in flight"
+    (the other is creation's advisory wait for ``started``). A failed or
     unconfirmed stop leaves the row ``stopping`` for the dead watcher.
 
     Never raises an ``Exception``: phase 1 has already committed (the
@@ -174,8 +201,12 @@ async def stop_claimed(
     if poll_seconds is None:
         # Read at call time, not at import, so it can be patched.
         poll_seconds = phases.STOP_POLL_SECONDS
+    if deadline is None:
+        deadline = release_deadline()
     try:
-        return await _stop_claimed(session_factory, machine_svc, claim, reason, poll_seconds)
+        return await _stop_claimed(
+            session_factory, machine_svc, claim, reason, poll_seconds, deadline
+        )
     except Exception as e:
         logger.error(
             f"Stopping machine {claim.machine_id} failed: {e!r}; it stays "
@@ -184,7 +215,56 @@ async def stop_claimed(
         return STOPPING
 
 
-async def _stop_claimed(session_factory, machine_svc, claim, reason, poll_seconds) -> str:
+async def _stop_claimed(
+    session_factory, machine_svc, claim, reason, poll_seconds, deadline
+) -> str:
+    machine_id = claim.machine_id
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout_at(deadline - _PHASE3_RESERVE_SECONDS):
+            seen = await _stop_phase_two(session_factory, machine_svc, claim, poll_seconds)
+    except TimeoutError:
+        logger.warning(
+            f"Machine {machine_id}: the release's {RELEASE_LIMIT_SECONDS}s limit "
+            f"was reached; it stays stopping until the dead watcher reconciles it"
+        )
+        return STOPPING
+    if seen != STOPPED:
+        return seen
+
+    left = deadline - loop.time()
+    if left <= 0.2:
+        logger.warning(
+            f"Machine {machine_id} stopped, but no time is left to mark it cold; "
+            f"the dead watcher will"
+        )
+        return STOPPING
+    async with session_factory() as db:
+        # Bounded by what is left of the release's limit, and never more
+        # than the usual lock timeout.
+        await set_lock_timeout(db, f"{int(min(left - 0.1, 5.0) * 1000)}ms")
+        result = await transition_machine(
+            db,
+            machine_id,
+            states.COLD,
+            {states.STOPPING},
+            expected_generation=claim.generation,
+            reason=reason,
+        )
+        if not result.applied:
+            await db.rollback()
+            logger.info(
+                f"Machine {machine_id} stopped, but was taken over meanwhile "
+                f"(now {result.from_state}); not marked cold"
+            )
+            return TAKEN_OVER
+        await db.commit()
+    return COLD
+
+
+async def _stop_phase_two(session_factory, machine_svc, claim, poll_seconds) -> str:
+    """Cordon, stop, poll. Returns ``STOPPED`` (the poll's outcome) when Fly
+    reported the machine stopped, else ``STOPPING`` or ``TAKEN_OVER``."""
     machine_id = claim.machine_id
     try:
         if not await claimed_call(
@@ -193,6 +273,7 @@ async def _stop_claimed(session_factory, machine_svc, claim, reason, poll_second
             logger.warning(f"Machine {machine_id} was taken over before the cordon; nothing sent")
             return TAKEN_OVER
     except FlyCallFailed as e:
+        # Best effort (see stop_claimed): the stop still follows.
         logger.warning(f"Failed to cordon machine {machine_id}: {e}; stopping it anyway")
 
     try:
@@ -217,29 +298,16 @@ async def _stop_claimed(session_factory, machine_svc, claim, reason, poll_second
             f"watcher reconciles it"
         )
         return STOPPING
-
-    async with session_factory() as db:
-        await set_lock_timeout(db)
-        result = await transition_machine(
-            db,
-            machine_id,
-            states.COLD,
-            {states.STOPPING},
-            expected_generation=claim.generation,
-            reason=reason,
-        )
-        if not result.applied:
-            await db.rollback()
-            logger.info(
-                f"Machine {machine_id} stopped, but was taken over meanwhile "
-                f"(now {result.from_state}); not marked cold"
-            )
-            return TAKEN_OVER
-        await db.commit()
-    return COLD
+    return STOPPED
 
 
 # --- Traffic ---
+
+# A cordoned machine is not routable, even for requests pinned to it by
+# machine ID, and a machine reused after a release is cordoned. So the
+# uncordon is retried this many times before the allocation is given up.
+UNCORDON_ATTEMPTS = 3
+UNCORDON_BACKOFF_SECONDS = 0.5
 
 
 async def register_traffic(
@@ -247,28 +315,63 @@ async def register_traffic(
     proxy_svc: ProxyService,
     claim: Claim,
     session_id: str,
-) -> None:
-    """Uncordon a machine just assigned to ``session_id`` and record the
-    session in its metadata, best effort: a failed step is logged and the
-    next is still tried. Each step is re-checked against the assignment's
-    claim immediately before it is sent; once the claim no longer holds (the
-    session was released, or pool stop queued the machine) nothing more is
-    sent. Never raises an ``Exception``: the session is already committed."""
-    for name, call in proxy_svc.registration_steps(claim.machine_id, session_id):
+) -> bool:
+    """Make a machine just assigned to ``session_id`` routable, then record
+    the session in its metadata.
+
+    The uncordon is required: it is tried up to ``UNCORDON_ATTEMPTS`` times,
+    each attempt re-checked against the assignment's claim (so it also stays
+    inside the claim's deadline). Returns True once it succeeded. Returns
+    False when it failed every attempt, when the claim no longer holds (the
+    session was ended and the machine moved on: nothing more is sent), or
+    when a re-check could not be made; the caller then gives the allocation
+    up.
+
+    The metadata writes after it are best effort: each is re-checked, a
+    failure is logged and the next is still tried, and a lost claim stops
+    them. Never raises an ``Exception``: the session is already committed.
+    """
+    (name, uncordon), *metadata = proxy_svc.registration_steps(
+        claim.machine_id, session_id
+    )
+    for attempt in range(1, UNCORDON_ATTEMPTS + 1):
+        try:
+            if not await claimed_call(session_factory, claim, uncordon):
+                logger.warning(
+                    f"Machine {claim.machine_id} moved on before {name}; "
+                    f"registration stopped"
+                )
+                return False
+            break
+        except FlyCallFailed as e:
+            logger.warning(
+                f"Failed to {name} machine {claim.machine_id} "
+                f"(attempt {attempt} of {UNCORDON_ATTEMPTS}): {e}"
+            )
+            if attempt == UNCORDON_ATTEMPTS:
+                return False
+            await asyncio.sleep(UNCORDON_BACKOFF_SECONDS * attempt)
+        except Exception as e:
+            logger.warning(
+                f"Could not re-check machine {claim.machine_id} before {name} "
+                f"({e!r}); registration stopped"
+            )
+            return False
+
+    for name, call in metadata:
         try:
             if not await claimed_call(session_factory, claim, call):
                 logger.info(
                     f"Machine {claim.machine_id} moved on before {name}; "
                     f"registration stopped"
                 )
-                return
+                break
         except FlyCallFailed as e:
             logger.warning(f"Failed to {name} machine {claim.machine_id}: {e}")
         except Exception as e:
-            # The session is committed; a re-check that cannot be made sends
-            # nothing more, and the request still succeeds.
             logger.warning(
                 f"Could not re-check machine {claim.machine_id} before {name} "
                 f"({e!r}); registration stopped"
             )
-            return
+            break
+    return True
