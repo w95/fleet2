@@ -1877,6 +1877,22 @@ async def test_an_orphan_listed_twice_is_read_adopted_and_deleted_once(
     ]
 
 
+@pytest.mark.parametrize("order", ["eligible-first", "eligible-last"])
+async def test_an_ineligible_duplicate_does_not_hide_an_orphan(factory, order):
+    """Fly lists the machine twice and one copy lacks a name and a creation
+    time. The copy that qualifies still gets its one confirmation."""
+    eligible = fly("m1", "started")
+    bare = {"id": "m1", "state": "started"}
+    listing = [eligible, bare] if order == "eligible-first" else [bare, eligible]
+    svc = fly_service(listing, actual=[eligible])
+
+    await run_once(svc, factory)
+
+    svc.find_machine.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == "destroy_queue"
+    svc.destroy_machine.assert_not_awaited()
+
+
 async def _delete_through_the_queue(factory) -> None:
     """What another adopter and the processor do: queue, pop, finalise."""
     async with factory() as db:

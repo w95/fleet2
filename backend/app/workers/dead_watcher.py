@@ -743,11 +743,16 @@ async def run_once(
 
     # The list only nominates. Every nomination is confirmed by a bounded
     # read by ID, a few at a time, and acted on in its own transaction.
+    # One job per ID, however often Fly lists it. Filter first, then keep the
+    # first eligible entry: a later duplicate that lacks a name or a creation
+    # time must not hide an entry that qualifies.
+    orphans: dict[str, dict] = {}
+    for m in entries:
+        if m["id"] not in orphans and orphan_candidate(m, known_ids, wall_now):
+            orphans[m["id"]] = m
     jobs = [
-        (m["id"], _bind(adopt_if_confirmed, session_factory, machine_svc, m, known_ids, wall_now))
-        # One job per ID, however often Fly lists it.
-        for m in listed.values()
-        if orphan_candidate(m, known_ids, wall_now)
+        (machine_id, _bind(adopt_if_confirmed, session_factory, machine_svc, m, known_ids, wall_now))
+        for machine_id, m in orphans.items()
     ]
     jobs += [
         (
