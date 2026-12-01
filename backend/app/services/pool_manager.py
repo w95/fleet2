@@ -223,8 +223,16 @@ class PoolManager:
             except Exception as e:
                 logger.warning(f"Failed to cordon machine {machine_id}: {e}")
 
+            stop_error: Exception | None = None
             try:
                 await self.machine_svc.stop_machine(machine_id)
+            except Exception as e:
+                logger.error(f"Failed to stop machine {machine_id}: {e}")
+                stop_error = e
+
+            # Lock order: the session row before the machine row.
+            await ops.lock_session(db, session_id)
+            if stop_error is None:
                 await ops.transition_machine(
                     db,
                     machine_id,
@@ -232,14 +240,13 @@ class PoolManager:
                     {states.ASSIGNED},
                     reason=f"session_released: {reason}",
                 )
-            except Exception as e:
-                logger.error(f"Failed to stop machine {machine_id}: {e}")
+            else:
                 await ops.transition_machine(
                     db,
                     machine_id,
                     states.DESTROY_QUEUE,
                     {states.ASSIGNED},
-                    reason=f"stop_failed: {e}",
+                    reason=f"stop_failed: {stop_error}",
                 )
 
             if machine:
