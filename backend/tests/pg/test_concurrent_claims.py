@@ -6,7 +6,11 @@ import pytest
 from sqlalchemy import select
 
 from app.db.models import Machine
-from app.db.operations import claim_hot_machine, pop_destroy_queue
+from app.db.operations import (
+    claim_cold_machine,
+    claim_hot_machine,
+    pop_destroy_queue,
+)
 from tests.pg.helpers import DEFAULT_TIMEOUT, make_machine, run_together
 from tests.pg.safety import assert_test_database
 
@@ -79,19 +83,40 @@ async def test_concurrent_claim_hot_machine_claims_each_machine_once(
     _assert_claimed_once(results, hot_ids, before, after, "assigned")
 
 
-# Only the held-open case: a caller that starts after another has committed can
-# still match the popped row, so commit-at-once is not covered here.
-async def test_concurrent_pop_destroy_queue_pops_each_machine_once(pg_seed, pg_sessions):
+@pytest.mark.parametrize("hold", [True, False], ids=["held-open", "commit-at-once"])
+async def test_concurrent_claim_cold_machine_claims_each_machine_once(
+    pg_seed, pg_sessions, hold
+):
+    cold_ids = {f"m_cold{i}" for i in range(CLAIMABLE)}
+    await pg_seed(
+        *(make_machine(machine_id, pool="cold") for machine_id in sorted(cold_ids)),
+        make_machine("m_hot", pool="hot"),
+        make_machine("m_starting", pool="starting"),
+        make_machine("m_queued", pool="destroy_queue"),
+    )
+    before = await _snapshot(pg_sessions)
+
+    results = await _claim_concurrently(pg_sessions, claim_cold_machine, hold=hold)
+
+    after = await _snapshot(pg_sessions)
+    _assert_claimed_once(results, cold_ids, before, after, "starting")
+
+
+@pytest.mark.parametrize("hold", [True, False], ids=["held-open", "commit-at-once"])
+async def test_concurrent_pop_destroy_queue_pops_each_machine_once(
+    pg_seed, pg_sessions, hold
+):
     queued_ids = {f"m_queued{i}" for i in range(CLAIMABLE)}
     await pg_seed(
         *(make_machine(machine_id, pool="destroy_queue") for machine_id in sorted(queued_ids)),
         make_machine("m_hot", pool="hot"),
         make_machine("m_cold", pool="cold"),
+        make_machine("m_destroying", pool="destroying"),
         make_machine("m_destroyed", pool="destroyed"),
     )
     before = await _snapshot(pg_sessions)
 
-    results = await _claim_concurrently(pg_sessions, pop_destroy_queue, hold=True)
+    results = await _claim_concurrently(pg_sessions, pop_destroy_queue, hold=hold)
 
     after = await _snapshot(pg_sessions)
     _assert_claimed_once(results, queued_ids, before, after, "destroying")
