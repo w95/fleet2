@@ -11,16 +11,21 @@ Machine state changes
 * applies the change only if the row still has the state and generation that
   a locked read of the database found, so the guard is never evaluated against
   an ORM object the session loaded earlier;
-* sets ``state_changed_at`` from the database clock and increments
-  ``generation``;
-* maintains running time (``hot_since`` / ``total_hot_seconds``) and, on
-  ``destroyed``, ``destroyed_at`` and ``cost_cents``;
+* reads the database clock once, after the row is locked, and uses that
+  instant for ``state_changed_at``, running time (``hot_since`` /
+  ``total_hot_seconds``), ``destroyed_at`` and the transition row's
+  ``created_at``;
+* increments ``generation`` and, on ``destroyed``, sets ``cost_cents``;
 * writes the ``machine_state_transitions`` row;
 * refreshes the session's copy of the machine, if it has one, so callers that
   hold the ORM object see the new state.
 
-A guard that does not hold is a normal outcome: the result says so and
-nothing is written.
+The locking read carries the expected states (and generation), so a row whose
+guard fails is not locked. A guard that does not hold is a normal outcome:
+the result says so and nothing is written.
+
+Lock order: a transaction that locks more than one of these rows locks the
+``pool_config`` row first, then the session, then the machine.
 """
 
 from collections.abc import Collection
@@ -126,7 +131,9 @@ class ClaimedMachine(NamedTuple):
     generation: int
 
 
-# Columns the guard reads, plus the database clock, in one locked read.
+# Columns the guard reads. The database clock is read separately, after the
+# lock is held: Postgres evaluates the select list before it waits for a lock,
+# so a clock read here would predate the transition.
 def _guard_select(*where: Any):
     return select(
         Machine.id,
@@ -134,7 +141,6 @@ def _guard_select(*where: Any):
         Machine.generation,
         Machine.hot_since,
         Machine.total_hot_seconds,
-        utc_now().label("db_now"),
     ).where(*where)
 
 
@@ -172,13 +178,15 @@ async def _load_machine(db: AsyncSession, machine_id: str) -> Machine | None:
 async def _apply_transition(
     db: AsyncSession, row: Row, to_state: str, reason: str | None
 ) -> TransitionResult:
-    """Write one transition for a row read by ``_guard_select``.
+    """Write one transition for a row read (and, on Postgres, locked) by
+    ``_guard_select``.
 
     The UPDATE matches only if the row still has the state and generation the
     read found, so it never overwrites a change it did not see. Under
     Postgres the read holds the row lock, so the match is certain.
     """
-    now: datetime = row.db_now
+    # After the lock: the instant the transition happens.
+    now = await db_utc_now(db)
     values: dict[str, Any] = {
         "pool": to_state,
         "generation": row.generation + 1,
@@ -221,7 +229,9 @@ async def _apply_transition(
             found_generation=row.generation,
         )
 
-    await record_state_transition(db, row.id, row.pool, to_state, reason)
+    await record_state_transition(
+        db, row.id, row.pool, to_state, reason, created_at=now
+    )
     # Keep the session's copy, if any, in step with the row.
     if identity_key(Machine, row.id) in db.identity_map:
         await _load_machine(db, row.id)
@@ -244,28 +254,29 @@ async def _guarded_transition(
     expected_generation: int | None,
     reason: str | None,
 ) -> TransitionResult:
-    row = (
-        await db.execute(_guard_select(Machine.id == machine_id).with_for_update())
+    # The guard is part of the locking read, so a row that fails it is not
+    # locked. Under Postgres, a row another transaction holds is re-checked
+    # against these conditions once that transaction ends.
+    where = [Machine.id == machine_id, Machine.pool.in_(sorted(expected_from))]
+    if expected_generation is not None:
+        where.append(Machine.generation == expected_generation)
+    row = (await db.execute(_guard_select(*where).with_for_update())).one_or_none()
+    if row is not None:
+        return await _apply_transition(db, row, to_state, reason)
+
+    # The guard failed. Report what the database holds, without locking it.
+    found = (
+        await db.execute(
+            select(Machine.pool, Machine.generation).where(Machine.id == machine_id)
+        )
     ).one_or_none()
-    if row is None:
-        return TransitionResult(
-            applied=False,
-            machine_id=machine_id,
-            to_state=to_state,
-            from_state=None,
-            found_generation=None,
-        )
-    if row.pool not in expected_from or (
-        expected_generation is not None and row.generation != expected_generation
-    ):
-        return TransitionResult(
-            applied=False,
-            machine_id=machine_id,
-            to_state=to_state,
-            from_state=row.pool,
-            found_generation=row.generation,
-        )
-    return await _apply_transition(db, row, to_state, reason)
+    return TransitionResult(
+        applied=False,
+        machine_id=machine_id,
+        to_state=to_state,
+        from_state=found.pool if found else None,
+        found_generation=found.generation if found else None,
+    )
 
 
 async def transition_machine(
@@ -481,6 +492,21 @@ async def get_session(db: AsyncSession, session_id: str) -> Session | None:
     return result.scalar_one_or_none()
 
 
+async def lock_session(db: AsyncSession, session_id: str) -> Session | None:
+    """Lock a session row (FOR UPDATE on Postgres) and return it as the
+    database holds it, overwriting any copy the session already has.
+
+    Lock order: take this before locking the session's machine.
+    """
+    result = await db.execute(
+        select(Session)
+        .where(Session.id == session_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 async def list_sessions(
     db: AsyncSession, status: str | None = None, limit: int = 100
 ) -> list[Session]:
@@ -546,13 +572,17 @@ async def record_state_transition(
     from_state: str,
     to_state: str,
     reason: str | None = None,
+    created_at: datetime | None = None,
 ) -> None:
+    """Log a state change. ``created_at`` defaults to the column default."""
     transition = MachineStateTransition(
         machine_id=machine_id,
         from_state=from_state,
         to_state=to_state,
         reason=reason,
     )
+    if created_at is not None:
+        transition.created_at = created_at
     db.add(transition)
     await db.flush()
 
