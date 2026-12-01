@@ -22,7 +22,7 @@ url="postgresql+asyncpg://fleet:fleet@$db:5432/$database"
 workdir="$(mktemp -d)"
 
 cleanup() {
-  docker rm -f "$db" >/dev/null 2>&1 || true
+  docker rm -f -v "$db" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
   rm -rf "$workdir"
 }
