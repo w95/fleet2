@@ -1,7 +1,7 @@
 """Lock order (session, then machine) against pool stop, on real Postgres.
 
-Pool stop writes a session and then locks its machine. Anything that does the
-two the other way round deadlocks with it.
+Pool stop ends every live session and only then locks machines. Anything that
+locks a session and its machine the other way round deadlocks with it.
 """
 
 import asyncio
@@ -19,7 +19,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.db.engine import get_db
 from app.db.models import Machine, MachineStateTransition, PoolEvent, Session
-from app.db.operations import update_session_status
+from app.db.operations import end_live_sessions
 from app.main import app
 from app.routers import ui
 from app.services.pool_manager import PoolManager
@@ -59,8 +59,8 @@ async def assigned(pg_seed):
 
 @pytest_asyncio.fixture
 async def pool_stop(pg_sessions, monkeypatch):
-    """POST /api/ui/pool/stop on its own connection, held after it has written
-    the session and before it touches the machine.
+    """POST /api/ui/pool/stop on its own connection, held after it has ended
+    the sessions and before it touches the machines.
 
     ``await pool_stop.start()`` returns the running request once it is held.
     """
@@ -77,13 +77,12 @@ async def pool_stop(pg_sessions, monkeypatch):
                 await db.rollback()
                 raise
 
-    svc = MagicMock()
-    svc.list_machines = AsyncMock(return_value=[])
-    svc.destroy_machine = AsyncMock()
+    # Pool stop makes no Fly calls: any call on this mock fails the test.
+    svc = MagicMock(spec=[])
     monkeypatch.setattr(settings, "admin_token", "admin-secret")
     monkeypatch.setattr(ui, "_machine_svc", svc)
     monkeypatch.setattr(
-        ui, "update_session_status", gated(update_session_status, after=gate)
+        ui, "end_live_sessions", gated(end_live_sessions, after=gate)
     )
     app.dependency_overrides[get_db] = override_get_db
     tasks: list[asyncio.Task] = []
@@ -153,11 +152,6 @@ async def test_dead_watcher_and_pool_stop_do_not_deadlock(
     async def end_loop(_seconds):
         raise _BreakLoop
 
-    monkeypatch.setattr(
-        dead_watcher,
-        "async_session_factory",
-        _recording_factory(pg_sessions, watcher_pids),
-    )
     # Only the watcher's own view of asyncio: the test still needs to sleep.
     monkeypatch.setattr(dead_watcher, "asyncio", SimpleNamespace(sleep=end_loop))
     for name in ("transition_machine", "finalize_destroyed"):
@@ -170,7 +164,9 @@ async def test_dead_watcher_and_pool_stop_do_not_deadlock(
 
     async def watch() -> None:
         with pytest.raises(_BreakLoop):
-            await dead_watcher.dead_watcher_loop(svc)
+            await dead_watcher.dead_watcher_loop(
+                svc, _recording_factory(pg_sessions, watcher_pids)
+            )
 
     caplog.set_level(logging.ERROR)
     stop = await pool_stop.start()
@@ -197,8 +193,9 @@ async def test_dead_watcher_and_pool_stop_do_not_deadlock(
 
     machine, session, events, reasons = await _stored(pg_sessions)
     assert (session.status, session.release_reason) == ("released", "pool_stopped")
-    assert (machine.pool, machine.session_id) == ("destroyed", None)
-    assert reasons == ["pool_stopped", "pool_stopped"]
+    # Queued for the destroy processor, not destroyed by the request.
+    assert (machine.pool, machine.session_id) == ("destroy_queue", None)
+    assert reasons == ["pool_stopped"]
     assert events.isdisjoint(
         {"session_lost", "machine_lost", "machine_unexpected_state"}
     )
@@ -237,5 +234,5 @@ async def test_session_release_and_pool_stop_do_not_deadlock(
     assert response.status_code == 200
     machine, session, _, reasons = await _stored(pg_sessions)
     assert session.status == "released"
-    assert (machine.pool, machine.session_id) == ("destroyed", None)
-    assert reasons == ["pool_stopped", "pool_stopped"]
+    assert (machine.pool, machine.session_id) == ("destroy_queue", None)
+    assert reasons == ["pool_stopped"]
