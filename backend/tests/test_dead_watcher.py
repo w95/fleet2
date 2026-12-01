@@ -1105,7 +1105,9 @@ async def test_an_adopted_orphan_is_deleted_by_the_processor(factory):
 async def test_a_destroyed_row_of_a_machine_still_on_fly_is_requeued(factory):
     await commit(factory, machine("m1", "destroyed", generation=3))
 
-    assert await adopt_orphan(factory, fly("m1", "started")) == "revived"
+    done = await adopt_orphan(factory, fly("m1", "started"), tombstone_generation=3)
+
+    assert done == "revived"
 
     after = await row(factory, "m1")
     assert (after.pool, after.generation) == ("destroy_queue", 4)
@@ -1141,7 +1143,8 @@ async def test_a_row_inserted_after_the_snapshot_is_left_alone(factory):
 
     await run_once(svc, factory)
 
-    svc.find_machine.assert_awaited_once_with("m_new")
+    # The row is seen before anything is asked of Fly.
+    svc.find_machine.assert_not_called()
     assert (await row(factory, "m_new")).pool == "cold"
     assert await events(factory) == []
 
@@ -1157,10 +1160,10 @@ async def test_a_failed_adoption_does_not_stop_the_pass(factory, monkeypatch):
     await commit(factory, machine("m1", "hot"))
     real = dead_watcher.adopt_orphan
 
-    async def fail_for_o1(session_factory, entry):
+    async def fail_for_o1(session_factory, entry, **kwargs):
         if entry["id"] == "o1":
             raise RuntimeError("database hiccup")
-        return await real(session_factory, entry)
+        return await real(session_factory, entry, **kwargs)
 
     monkeypatch.setattr(dead_watcher, "adopt_orphan", fail_for_o1)
 
@@ -1839,3 +1842,185 @@ async def test_the_concurrency_cap_is_read_at_each_pass(factory, monkeypatch):
     finally:
         release.set()
         await asyncio.wait_for(watching, 5)
+
+
+# ---------------------------------------------------------------------------
+# One adoption per ID, and no revival of what was deleted since the read
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tombstone", [False, True], ids=["no-row", "tombstone"])
+async def test_an_orphan_listed_twice_is_read_adopted_and_deleted_once(
+    factory, tombstone
+):
+    if tombstone:
+        await commit(factory, machine("m1", "destroyed", generation=3))
+    entry = fly("m1", "started")
+    svc = fly_service([entry, entry])
+
+    async def find(machine_id):
+        await asyncio.sleep(0.05)  # both jobs would be reading at once
+        return entry
+
+    svc.find_machine = AsyncMock(side_effect=find)
+
+    await run_once(svc, factory)
+    while await process_one(svc, factory):
+        pass
+
+    svc.find_machine.assert_awaited_once_with("m1")
+    svc.destroy_machine.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == "destroyed"
+    assert [e[0] for e in await events(factory)] == [
+        "orphan_adopted",
+        "machine_destroyed",
+    ]
+
+
+async def _delete_through_the_queue(factory) -> None:
+    """What another adopter and the processor do: queue, pop, finalise."""
+    async with factory() as db:
+        await ops.transition_machine(
+            db, "m1", states.DESTROY_QUEUE, {states.DESTROYED, states.DESTROY_QUEUE}
+        )
+        await ops.pop_destroy_queue(db)
+        assert await ops.finalize_destroyed(db, "m1", {states.DESTROYING})
+        await db.commit()
+
+
+@pytest.mark.parametrize("before", ["tombstone", "no-row"])
+async def test_a_delete_finished_after_the_read_is_not_undone(factory, before):
+    """no-row: the row appears and is finalised while the read is in flight."""
+    if before == "tombstone":
+        await commit(factory, machine("m1", "destroyed", generation=3))
+    svc = fly_service([fly("m1", "started")])
+    after_delete = []
+
+    async def find(machine_id):
+        if before == "no-row":
+            await commit(factory, machine("m1", "destroy_queue"))
+        await _delete_through_the_queue(factory)
+        after_delete.append(await row(factory, "m1"))
+        return fly("m1", "started")  # answered before the delete took effect
+
+    svc.find_machine = AsyncMock(side_effect=find)
+
+    await run_once(svc, factory)
+
+    assert await row(factory, "m1") == after_delete[0]
+    assert after_delete[0].pool == "destroyed"
+    assert await events(factory) == []
+    assert await process_one(svc, factory) is None
+
+
+@pytest.mark.parametrize("confirmed", [None, 2, 4], ids=["none", "older", "newer"])
+async def test_only_the_confirmed_tombstone_is_revived(factory, confirmed):
+    await commit(factory, machine("m1", "destroyed", generation=3))
+    before = await row(factory, "m1")
+
+    done = await adopt_orphan(
+        factory, fly("m1", "started"), tombstone_generation=confirmed
+    )
+
+    assert done is None
+    assert await row(factory, "m1") == before
+    assert await _logs(factory) == [[], []]
+
+
+# ---------------------------------------------------------------------------
+# A list entry with no usable state is read by ID
+# ---------------------------------------------------------------------------
+
+NO_STATE = {"missing": ..., "empty": "", "null": None, "object": {"v": "started"}}
+
+
+def _stateless(machine_id: str, state) -> dict:
+    entry = fly(machine_id, "started")
+    if state is ...:
+        del entry["state"]
+    else:
+        entry["state"] = state
+    return entry
+
+
+@pytest.mark.parametrize("state", NO_STATE.values(), ids=NO_STATE.keys())
+async def test_drift_behind_an_unusable_list_state_is_repaired(factory, state):
+    await commit(factory, machine("m1", "cold"))
+    svc = fly_service([_stateless("m1", state)], actual=[fly("m1", "started")])
+
+    await run_once(svc, factory)
+
+    svc.find_machine.assert_awaited_once_with("m1")
+    svc.stop_machine.assert_awaited_once_with("m1")
+    assert await transitions(factory, "m1") == [("cold", "stopping", "billing_leak")]
+
+
+@pytest.mark.parametrize("state", NO_STATE.values(), ids=NO_STATE.keys())
+async def test_a_healthy_machine_behind_one_is_read_and_left(factory, state):
+    await commit(factory, machine("m1", "hot"))
+    before = await row(factory, "m1")
+    svc = fly_service([_stateless("m1", state)], actual=[fly("m1", "started")])
+
+    await run_once(svc, factory)
+
+    svc.find_machine.assert_awaited_once_with("m1")
+    assert await row(factory, "m1") == before
+    assert await events(factory) == []
+
+
+@pytest.mark.parametrize("state", NO_STATE.values(), ids=NO_STATE.keys())
+@pytest.mark.parametrize("pool", sorted(IN_FLIGHT))
+async def test_an_unusable_list_state_does_not_cut_the_deadline_short(
+    factory, pool, state
+):
+    await commit(factory, machine("m1", pool, state_changed_at=ago(10)))
+    before = await row(factory, "m1")
+    svc = fly_service([_stateless("m1", state)], actual=[])
+
+    await run_once(svc, factory)
+
+    svc.find_machine.assert_not_called()
+    assert await row(factory, "m1") == before
+
+
+@pytest.mark.parametrize("state", NO_STATE.values(), ids=NO_STATE.keys())
+async def test_a_queued_machine_behind_one_and_gone_is_finalised(factory, state):
+    await commit(factory, machine("m1", "destroy_queue"))
+    svc = fly_service([_stateless("m1", state)], actual=[])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "destroyed"
+
+
+# ---------------------------------------------------------------------------
+# The re-check's own time counts against the claim
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("delay, sent", [(2.5, False), (0.1, True)], ids=["slow", "quick"])
+async def test_a_slow_recheck_cannot_stretch_the_claim(
+    factory, monkeypatch, delay, sent
+):
+    """About 2s are left when the clock is sampled; the delay comes after."""
+    await commit(factory, machine("m1", "cold"))
+    monkeypatch.setattr(phases, "DEADLINE_SECONDS", 3)
+    monkeypatch.setattr(phases, "DEADLINE_MARGIN_SECONDS", 0.5)
+    real = phases.read_claim
+
+    async def read_then_wait(db, machine_id):
+        async with factory() as other:
+            await other.execute(update(Machine).values(state_changed_at=ago(1)))
+            await other.commit()
+        found = await real(db, machine_id)
+        await asyncio.sleep(delay)
+        return found
+
+    monkeypatch.setattr(phases, "read_claim", read_then_wait)
+    svc = fly_service()
+    snapshot = MachineSnapshot("m1", "cold", 0, None, None)
+
+    await apply_repair(factory, svc, snapshot, Repair(STOP, "billing_leak"))
+
+    assert svc.stop_machine.await_count == (1 if sent else 0)
+    assert (await row(factory, "m1")).pool == "stopping"

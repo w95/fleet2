@@ -610,3 +610,65 @@ async def test_an_orphan_with_values_too_long_for_their_columns_is_adopted(
         None,
     )
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+# ---------------------------------------------------------------------------
+# A re-check that waits for the row
+# ---------------------------------------------------------------------------
+
+
+async def _lock_machines_table(db) -> None:
+    """Even plain reads of the table wait until ``db``'s transaction ends."""
+    await db.execute(text("LOCK TABLE machines IN ACCESS EXCLUSIVE MODE"))
+
+
+async def test_the_claim_clock_is_read_after_any_wait_for_the_row(
+    pg_seed, pg_sessions
+):
+    await pg_seed(make_machine("m1"))
+    pids: list[int] = []
+
+    async def read():
+        async with _recording(pg_sessions, pids)() as db:
+            return await ops.read_claim(db, "m1")
+
+    async with pg_sessions() as holder:
+        holder_pid = await backend_pid(holder)
+        started = await ops.db_utc_now(holder)
+        await _lock_machines_table(holder)
+        reading = asyncio.create_task(read())
+        try:
+            await wait_until_blocked(pg_sessions, reading, pids, holder_pid)
+            await asyncio.sleep(1)
+            await holder.commit()
+            found = await asyncio.wait_for(reading, DEFAULT_TIMEOUT)
+        finally:
+            reading.cancel()
+
+    assert found[3] - started >= timedelta(seconds=0.9)
+
+
+async def test_a_claim_that_expires_while_the_recheck_waits_sends_no_delete(
+    pg_seed, pg_sessions, monkeypatch
+):
+    await pg_seed(make_machine("m1", pool="destroy_queue"))
+    monkeypatch.setattr(phases, "DEADLINE_SECONDS", 2)
+    monkeypatch.setattr(phases, "DEADLINE_MARGIN_SECONDS", 0.5)
+    gate = Gate()
+    monkeypatch.setattr(phases, "read_claim", gated(ops.read_claim, before=gate))
+    svc = fly_service()
+    processing = asyncio.create_task(process_one(svc, pg_sessions))
+    try:
+        await gate.reached()
+        async with pg_sessions() as holder:
+            await _lock_machines_table(holder)
+            gate.open()
+            await asyncio.sleep(2.5)  # past the claim's deadline
+            assert not processing.done()
+            await holder.commit()
+        await asyncio.wait_for(processing, DEFAULT_TIMEOUT)
+    finally:
+        processing.cancel()
+
+    svc.destroy_machine.assert_not_called()
+    assert (await _machine(pg_sessions, "m1")).pool == "destroying"

@@ -363,3 +363,28 @@ async def test_a_delete_that_outlasts_the_claim_is_cancelled(factory, monkeypatc
 
     svc.destroy_machine.assert_awaited_once()
     assert (await row(factory, "m1")).pool == "destroying"
+
+
+@pytest.mark.parametrize("delay, sent", [(2.5, False), (0.1, True)], ids=["slow", "quick"])
+async def test_a_slow_recheck_cannot_stretch_the_pop(factory, monkeypatch, delay, sent):
+    """About 2s are left when the clock is sampled; the delay comes after."""
+    await commit(factory, machine("m1", "destroy_queue"))
+    monkeypatch.setattr(phases, "DEADLINE_SECONDS", 3)
+    monkeypatch.setattr(phases, "DEADLINE_MARGIN_SECONDS", 0.5)
+    real = phases.read_claim
+
+    async def read_then_wait(db, machine_id):
+        async with factory() as other:
+            await other.execute(update(Machine).values(state_changed_at=ago(1)))
+            await other.commit()
+        found = await real(db, machine_id)
+        await asyncio.sleep(delay)
+        return found
+
+    monkeypatch.setattr(phases, "read_claim", read_then_wait)
+    svc = fly_service()
+
+    await process_one(svc, factory)
+
+    assert svc.destroy_machine.await_count == (1 if sent else 0)
+    assert (await row(factory, "m1")).pool == ("destroyed" if sent else "destroying")
