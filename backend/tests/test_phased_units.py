@@ -1,0 +1,725 @@
+"""Unit tests of the three-phase request flows: the cold-start retry and
+budget, the release poll, expiry, the TTL enforcer and the routes.
+
+Each test uses a SQLite *file* (see worker_support): its sessions have
+connections of their own, so a Fly mock can prove what was committed before
+it was called. Row locks and interleavings are in tests/pg/test_phased_flows.py.
+"""
+
+import asyncio
+from datetime import datetime, timedelta
+from unittest.mock import MagicMock
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, update
+
+from app.config import settings
+from app.db import operations as ops
+from app.db import states
+from app.db.engine import get_db
+from app.db.models import Machine, PoolConfig, PoolEvent, Session
+from app.main import app
+from app.routers.sessions import set_pool_manager
+from app.routers.ui import set_services
+from app.services import machine_flows
+from app.services.machine_flows import PoolPaused
+from app.services.machine_service import FlyResponseError
+from app.services.pool_manager import (
+    ALREADY_ENDED,
+    NOT_EXPIRED,
+    RELEASED,
+    NoMachines,
+    PoolManager,
+)
+from app.services.proxy_service import ProxyService
+from app.workers import phases, ttl_enforcer
+from app.workers.phases import Claim, FlyCallFailed
+from tests.worker_support import (
+    ago,
+    commit,
+    events,
+    file_engine,
+    flow_service,
+    machine,
+    row,
+    session_row,
+    sessions_for,
+    transitions,
+)
+
+
+@pytest_asyncio.fixture
+async def factory(tmp_path):
+    engine = await file_engine(tmp_path / "flows.db")
+    yield sessions_for(engine)
+    await engine.dispose()
+
+
+def make_pm(svc, factory) -> PoolManager:
+    return PoolManager(svc, MagicMock(), ProxyService(svc), session_factory=factory)
+
+
+def live_session(session_id, machine_id, *, expires_in=600, api_key="k") -> Session:
+    now = datetime.utcnow()
+    return Session(
+        id=session_id,
+        machine_id=machine_id,
+        status="live",
+        api_key=api_key,
+        ttl=600,
+        started_at=now,
+        expires_at=now + timedelta(seconds=expires_in),
+    )
+
+
+async def set_pool(factory, machine_id, pool):
+    """Move a row behind the code's back, as another actor would."""
+    async with factory() as db:
+        await db.execute(update(Machine).where(Machine.id == machine_id).values(pool=pool))
+        await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Cold-start retry
+# ---------------------------------------------------------------------------
+
+
+async def test_cold_start_retry_never_repeats_a_machine(factory):
+    """Each failed start is followed by a machine not tried yet, even when the
+    failed one is cold again (the watcher recovered it meanwhile): ``exclude``
+    is what keeps it from being picked a second time."""
+    await commit(factory, *(machine(f"m{i}", "cold") for i in range(4)))
+    svc = flow_service()
+    tried: list[str] = []
+
+    async def fail_and_recover(machine_id):
+        tried.append(machine_id)
+        await set_pool(factory, machine_id, "cold")
+        raise RuntimeError("Fly refused")
+
+    svc.start_machine.side_effect = fail_and_recover
+
+    with pytest.raises(NoMachines):
+        await make_pm(svc, factory).create_session(ttl=300)
+
+    assert len(tried) == 3 and len(set(tried)) == 3
+
+
+async def test_a_failed_start_moves_on_and_leaves_that_machine_starting(factory):
+    await commit(factory, machine("m1", "cold"), machine("m2", "cold"))
+    svc = flow_service()
+    tried: list[str] = []
+
+    async def first_fails(machine_id):
+        tried.append(machine_id)
+        if len(tried) == 1:
+            raise RuntimeError("Fly refused")
+
+    svc.start_machine.side_effect = first_fails
+
+    result = await make_pm(svc, factory).create_session(ttl=300)
+
+    failed, worked = tried
+    assert result["machine_id"] == worked
+    assert (await row(factory, failed)).pool == states.STARTING
+    assert (await row(factory, failed)).session_id is None
+    assert (await row(factory, worked)).pool == states.ASSIGNED
+
+
+async def test_a_failed_wait_moves_on_too(factory):
+    await commit(factory, machine("m1", "cold"), machine("m2", "cold"))
+    svc = flow_service()
+    svc.wait_for_state.side_effect = [False, True]
+
+    result = await make_pm(svc, factory).create_session(ttl=300)
+
+    assert svc.start_machine.await_count == 2
+    other = "m1" if result["machine_id"] == "m2" else "m2"
+    assert (await row(factory, other)).pool == states.STARTING
+
+
+async def test_a_claim_taken_over_during_the_start_moves_on(factory):
+    """The first machine is queued for destroy while its start is in flight
+    (pool stop, say): its phase 3 is refused, no session is written for it,
+    and the next machine is tried."""
+    await commit(factory, machine("m1", "cold"), machine("m2", "cold"))
+    svc = flow_service()
+    tried: list[str] = []
+
+    async def first_taken_over(machine_id):
+        tried.append(machine_id)
+        if len(tried) == 1:
+            await set_pool(factory, machine_id, states.DESTROY_QUEUE)
+
+    svc.start_machine.side_effect = first_taken_over
+
+    result = await make_pm(svc, factory).create_session(ttl=300)
+
+    taken, worked = tried
+    assert result["machine_id"] == worked
+    assert (await row(factory, taken)).pool == states.DESTROY_QUEUE
+    async with factory() as db:
+        sessions = (await db.execute(select(Session))).scalars().all()
+    assert [s.machine_id for s in sessions] == [worked]
+
+
+async def test_a_database_error_after_the_start_aborts_without_trying_another(
+    factory, monkeypatch
+):
+    await commit(factory, *(machine(f"m{i}", "cold") for i in range(3)))
+    svc = flow_service()
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(ops, "record_boot_metric", boom)
+
+    with pytest.raises(RuntimeError, match="database went away"):
+        await make_pm(svc, factory).create_session(ttl=300)
+
+    svc.start_machine.assert_awaited_once()
+    async with factory() as db:
+        pools = sorted((await db.execute(select(Machine.pool))).scalars().all())
+        assert (await db.execute(select(Session.id))).first() is None
+    assert pools == ["cold", "cold", "starting"]
+
+
+async def test_a_database_error_in_the_claim_aborts_without_a_start(factory, monkeypatch):
+    await commit(factory, machine("m1", "cold"))
+    svc = flow_service()
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(ops, "claim_cold_machine", boom)
+
+    with pytest.raises(RuntimeError, match="database went away"):
+        await make_pm(svc, factory).create_session(ttl=300)
+    svc.start_machine.assert_not_called()
+
+
+async def test_cold_start_is_committed_before_the_start_is_sent(factory):
+    """Phase 1 is its own transaction: another connection sees ``starting``
+    when the start request goes out."""
+    await commit(factory, machine("m1", "cold"))
+    svc = flow_service()
+    seen = []
+
+    async def start(machine_id):
+        seen.append((await row(factory, machine_id)).pool)
+
+    svc.start_machine.side_effect = start
+
+    await make_pm(svc, factory).create_session(ttl=300)
+
+    assert seen == [states.STARTING]
+
+
+# ---------------------------------------------------------------------------
+# Cold-start budget (phases.start_and_wait)
+# ---------------------------------------------------------------------------
+
+
+async def starting_claim(factory, age: float) -> Claim:
+    await commit(
+        factory,
+        machine("m1", "starting", generation=1, state_changed_at=ago(age)),
+    )
+    return Claim("m1", states.STARTING, 1)
+
+
+async def test_a_fresh_claim_starts_and_waits_for_the_full_wait(factory):
+    claim = await starting_claim(factory, 0)
+    svc = flow_service()
+
+    assert await phases.start_and_wait(factory, svc, claim) is True
+
+    svc.start_machine.assert_awaited_once_with("m1")
+    assert svc.wait_for_state.await_args.kwargs["timeout"] == phases.START_WAIT_SECONDS
+
+
+async def test_the_wait_asks_for_no_more_than_the_claim_has_left(factory):
+    """70s old: 20s to the deadline, less the 5s margin, so about 15s for the
+    start and the wait together; the wait asks for min(30, left - 5)."""
+    claim = await starting_claim(factory, 70)
+    svc = flow_service()
+
+    await phases.start_and_wait(factory, svc, claim)
+
+    timeout = svc.wait_for_state.await_args.kwargs["timeout"]
+    assert 8 <= timeout <= 9, timeout
+
+
+async def test_a_claim_too_old_sends_nothing(factory):
+    claim = await starting_claim(factory, 100)
+    svc = flow_service()
+
+    assert await phases.start_and_wait(factory, svc, claim) is False
+
+    svc.start_machine.assert_not_called()
+    svc.wait_for_state.assert_not_called()
+
+
+async def test_a_claim_inside_the_margin_sends_nothing(factory):
+    """88s old: 2s left, which is under the 5s margin."""
+    claim = await starting_claim(factory, 88)
+    svc = flow_service()
+
+    assert await phases.start_and_wait(factory, svc, claim) is False
+    svc.start_machine.assert_not_called()
+
+
+async def test_a_slow_start_leaves_too_little_time_and_does_not_wait(factory):
+    """78s old: about 7s for the whole phase. A start that takes 1.2s leaves
+    under 6s, which cannot hold the wait plus its 5s slack."""
+    claim = await starting_claim(factory, 78)
+    svc = flow_service()
+
+    async def slow_start(machine_id):
+        await asyncio.sleep(1.2)
+
+    svc.start_machine.side_effect = slow_start
+
+    with pytest.raises(FlyCallFailed, match="no time left"):
+        await phases.start_and_wait(factory, svc, claim)
+
+    svc.wait_for_state.assert_not_called()
+
+
+async def test_a_fast_start_in_the_same_window_still_waits(factory):
+    """The control of the test above: only the start's slowness changes it."""
+    claim = await starting_claim(factory, 78)
+    svc = flow_service()
+
+    assert await phases.start_and_wait(factory, svc, claim) is True
+    assert 1 <= svc.wait_for_state.await_args.kwargs["timeout"] <= 2
+
+
+async def test_a_start_that_hangs_ends_with_the_claims_window(factory):
+    """84s old: the whole phase ends in about a second; a start request that
+    never answers is cut off there, not after its own 30 seconds."""
+    claim = await starting_claim(factory, 84)
+    svc = flow_service()
+
+    async def hang(machine_id):
+        await asyncio.sleep(60)
+
+    svc.start_machine.side_effect = hang
+
+    with pytest.raises(FlyCallFailed):
+        await asyncio.wait_for(phases.start_and_wait(factory, svc, claim), 5)
+    svc.wait_for_state.assert_not_called()
+
+
+async def test_a_wait_that_reports_not_started_fails_the_phase(factory):
+    claim = await starting_claim(factory, 0)
+    svc = flow_service()
+    svc.wait_for_state.return_value = False
+
+    with pytest.raises(FlyCallFailed):
+        await phases.start_and_wait(factory, svc, claim)
+
+
+async def test_the_start_is_not_sent_when_the_claim_was_taken_over(factory):
+    claim = await starting_claim(factory, 0)
+    await set_pool(factory, "m1", states.DESTROY_QUEUE)
+    svc = flow_service()
+
+    assert await phases.start_and_wait(factory, svc, claim) is False
+    svc.start_machine.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Release: the poll bound and an unreadable answer
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def short_poll(monkeypatch):
+    """A 0.4s poll bound with 50ms between reads, for the stop poll of every
+    release (the bound is a default argument, so the poll is wrapped)."""
+    original = phases.poll_until_stopped
+
+    async def short(machine_svc, machine_id, seconds, **kwargs):
+        return await original(machine_svc, machine_id, 0.4, interval=0.05)
+
+    monkeypatch.setattr(machine_flows, "poll_until_stopped", short)
+
+
+async def assigned(factory, expires_in=600):
+    await commit(
+        factory,
+        machine("m1", "assigned", session_id="s1"),
+        live_session("s1", "m1", expires_in=expires_in),
+    )
+
+
+async def test_release_waits_for_stopped_then_marks_cold(factory, short_poll):
+    await assigned(factory)
+    svc = flow_service()
+    svc.find_machine.side_effect = [
+        {"id": "m1", "state": "stopping"},
+        {"id": "m1", "state": "stopping"},
+        {"id": "m1", "state": "stopped"},
+    ]
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.COLD)
+    assert svc.find_machine.await_count == 3
+    assert (await row(factory, "m1")).pool == states.COLD
+    assert await transitions(factory, "m1") == [
+        ("assigned", "stopping", "session_released: user_release"),
+        ("stopping", "cold", "session_released: user_release"),
+    ]
+
+
+async def test_release_at_the_poll_bound_leaves_the_machine_stopping(factory, short_poll):
+    """The session is released either way; the machine stays stopping for the
+    dead watcher, and is never written cold on a guess."""
+    await assigned(factory)
+    svc = flow_service(state="stopping")
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.STOPPING)
+    machine_row = await row(factory, "m1")
+    assert (machine_row.pool, machine_row.session_id) == (states.STOPPING, None)
+    assert (await session_row(factory, "s1")).status == "released"
+
+
+UNUSABLE = [
+    pytest.param(FlyResponseError("not a machine"), id="fly-response-error"),
+    pytest.param(RuntimeError("connection reset"), id="exception"),
+    pytest.param({"id": "m1"}, id="no-state"),
+    pytest.param({"state": ""}, id="empty-state"),
+    pytest.param({"unexpected": True}, id="garbled-dict"),
+    pytest.param({"id": "m1", "state": "started"}, id="still-started"),
+    pytest.param(None, id="404"),
+]
+
+
+@pytest.mark.parametrize("answer", UNUSABLE)
+async def test_an_unusable_poll_answer_never_marks_the_machine_cold(
+    factory, short_poll, answer
+):
+    await assigned(factory)
+    svc = flow_service()
+    svc.find_machine.side_effect = None
+    if isinstance(answer, Exception):
+        svc.find_machine.side_effect = answer
+    else:
+        svc.find_machine.return_value = answer
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.STOPPING
+    assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+async def test_polling_goes_on_after_an_unreadable_answer(factory, short_poll):
+    await assigned(factory)
+    svc = flow_service()
+    svc.find_machine.side_effect = [
+        RuntimeError("connection reset"),
+        FlyResponseError("garbled"),
+        {"id": "m1", "state": "stopped"},
+    ]
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.COLD
+
+
+async def test_release_is_committed_before_fly_is_called(factory, short_poll):
+    """Phase 1 commits the session ended and the machine ``stopping`` before
+    the cordon goes out."""
+    await assigned(factory)
+    svc = flow_service()
+    seen = []
+
+    async def cordon(machine_id):
+        seen.append(
+            ((await session_row(factory, "s1")).status, (await row(factory, "m1")).pool)
+        )
+
+    svc.cordon.side_effect = cordon
+
+    await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert seen == [("released", "stopping")]
+
+
+async def test_a_failed_cordon_still_stops_the_machine(factory, short_poll):
+    await assigned(factory)
+    svc = flow_service()
+    svc.cordon.side_effect = RuntimeError("cordon failed")
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    svc.stop_machine.assert_awaited_once_with("m1")
+    assert result.machine == machine_flows.COLD
+
+
+async def test_a_failed_stop_leaves_the_machine_stopping_and_polls_nothing(
+    factory, short_poll
+):
+    await assigned(factory)
+    svc = flow_service()
+    svc.stop_machine.side_effect = RuntimeError("stop failed")
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.STOPPING
+    svc.find_machine.assert_not_called()
+    assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+async def test_a_release_whose_machine_is_bound_to_another_session_sends_nothing(
+    factory,
+):
+    await commit(
+        factory,
+        machine("m1", "assigned", session_id="s_other"),
+        live_session("s_stale", "m1"),
+        live_session("s_other", "m1"),
+    )
+    svc = flow_service()
+    before = await row(factory, "m1")
+
+    result = await make_pm(svc, factory).release_session("s_stale", "user_release")
+
+    assert result.outcome == RELEASED and result.machine is None
+    assert svc.method_calls == []
+    assert await row(factory, "m1") == before
+    assert (await session_row(factory, "s_stale")).status == "released"
+    assert (await session_row(factory, "s_other")).status == "live"
+
+
+# ---------------------------------------------------------------------------
+# Expiry: resolve, extend, and the enforcer's expired_only
+# ---------------------------------------------------------------------------
+
+
+async def test_begin_release_with_expired_only_leaves_an_unexpired_session(factory):
+    await assigned(factory, expires_in=600)
+    svc = flow_service()
+
+    start = await make_pm(svc, factory).begin_release("s1", "ttl_expired", expired_only=True)
+
+    assert start.outcome == NOT_EXPIRED
+    assert (await session_row(factory, "s1")).status == "live"
+    assert (await row(factory, "m1")).pool == states.ASSIGNED
+    assert await events(factory) == []
+
+
+async def test_begin_release_with_expired_only_releases_an_expired_session(factory):
+    await assigned(factory, expires_in=-5)
+    svc = flow_service()
+
+    start = await make_pm(svc, factory).begin_release("s1", "ttl_expired", expired_only=True)
+
+    assert start.outcome == RELEASED
+    assert start.claim == Claim("m1", states.STOPPING, 1)
+
+
+async def test_the_enforcer_releases_only_expired_sessions(factory, short_poll):
+    await commit(
+        factory,
+        machine("m_old", "assigned", session_id="s_old"),
+        live_session("s_old", "m_old", expires_in=-5),
+        machine("m_new", "assigned", session_id="s_new"),
+        live_session("s_new", "m_new", expires_in=600),
+    )
+    svc = flow_service()
+
+    ended = await ttl_enforcer.run_once(make_pm(svc, factory), factory)
+
+    assert ended == ["s_old"]
+    assert (await session_row(factory, "s_old")).release_reason == "ttl_expired"
+    assert (await row(factory, "m_old")).pool == states.COLD
+    assert (await session_row(factory, "s_new")).status == "live"
+    assert (await row(factory, "m_new")).pool == states.ASSIGNED
+    svc.stop_machine.assert_awaited_once_with("m_old")
+
+
+async def test_one_failing_release_does_not_stop_the_enforcer_cycle(
+    factory, short_poll, monkeypatch
+):
+    await commit(
+        factory,
+        machine("m1", "assigned", session_id="s1"),
+        live_session("s1", "m1", expires_in=-10),
+        machine("m2", "assigned", session_id="s2"),
+        live_session("s2", "m2", expires_in=-5),
+    )
+    svc = flow_service()
+    pm = make_pm(svc, factory)
+    original = pm.begin_release
+
+    async def flaky(session_id, reason, **kwargs):
+        if session_id == "s1":
+            raise RuntimeError("database hiccup")
+        return await original(session_id, reason, **kwargs)
+
+    monkeypatch.setattr(pm, "begin_release", flaky)
+
+    ended = await ttl_enforcer.run_once(pm, factory)
+
+    assert ended == ["s2"]
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+KEY = {"Authorization": "Bearer k"}
+ADMIN = {"Authorization": "Bearer admin-secret"}
+
+
+@pytest_asyncio.fixture
+async def api(factory, monkeypatch, short_poll):
+    async def override_get_db():
+        async with factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    monkeypatch.setattr(settings, "api_keys", "k")
+    monkeypatch.setattr(settings, "admin_token", "admin-secret")
+    app.dependency_overrides[get_db] = override_get_db
+    svc = flow_service()
+    pm = make_pm(svc, factory)
+    set_pool_manager(pm)
+    set_services(svc, pm)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as http:
+        http.svc = svc
+        yield http
+    app.dependency_overrides.clear()
+
+
+async def test_delete_releases_synchronously_and_a_repeat_reports_already_ended(
+    api, factory
+):
+    await assigned(factory)
+
+    first = await api.delete("/sessions/s1", headers=KEY)
+    again = await api.delete("/sessions/s1", headers=KEY)
+
+    assert first.status_code == 200 and first.json() == {"status": "released"}
+    # Already cold by the time it answered: the response waited for the stop.
+    assert (await row(factory, "m1")).pool == states.COLD
+    assert again.status_code == 200
+    assert again.json() == {"status": "already_ended", "session_status": "released"}
+    api.svc.stop_machine.assert_awaited_once_with("m1")
+
+
+async def test_delete_reports_released_when_the_poll_bound_is_reached(api, factory):
+    await assigned(factory)
+    api.svc.find_machine.side_effect = None
+    api.svc.find_machine.return_value = {"id": "m1", "state": "stopping"}
+
+    response = await api.delete("/sessions/s1", headers=KEY)
+
+    assert response.json() == {"status": "released"}
+    assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+async def test_admin_delete_releases_with_the_admin_reason(api, factory):
+    await assigned(factory)
+
+    response = await api.delete("/api/ui/sessions/s1", headers=ADMIN)
+
+    assert response.json() == {"status": "released"}
+    assert (await session_row(factory, "s1")).release_reason == "admin_release"
+
+
+async def test_extend_of_an_expired_session_answers_400(api, factory):
+    await assigned(factory, expires_in=-5)
+
+    response = await api.patch(
+        "/sessions/s1/extend", json={"extend_by": 300}, headers=KEY
+    )
+
+    assert response.status_code == 400
+    assert "expired" in response.json()["detail"]
+    assert (await session_row(factory, "s1")).ttl == 600
+
+
+async def test_create_answers_503_while_the_pool_is_paused(api, factory):
+    await commit(factory, PoolConfig(id=1, paused=True), machine("m_hot", "hot"))
+
+    response = await api.post("/sessions", json={"ttl": 300}, headers=KEY)
+
+    assert response.status_code == 503
+    assert "paused" in response.json()["detail"]
+    assert (await row(factory, "m_hot")).pool == states.HOT
+    api.svc.start_machine.assert_not_called()
+
+
+async def test_admin_create_answers_503_while_the_pool_is_paused(api, factory):
+    await commit(factory, PoolConfig(id=1, paused=True), machine("m_hot", "hot"))
+
+    response = await api.post("/api/ui/sessions/create", headers=ADMIN)
+
+    assert response.status_code == 503
+
+
+async def test_create_answers_503_when_no_machine_is_available(api):
+    response = await api.post("/sessions", json={"ttl": 300}, headers=KEY)
+    assert response.status_code == 503
+    assert "No machines" in response.json()["detail"]
+
+
+async def test_admin_start_answers_503_while_the_pool_is_paused(api, factory):
+    await commit(factory, PoolConfig(id=1, paused=True), machine("m1", "cold"))
+
+    response = await api.post("/api/ui/machines/m1/start", headers=ADMIN)
+
+    assert response.status_code == 503
+    assert (await row(factory, "m1")).pool == states.COLD
+    api.svc.start_machine.assert_not_called()
+
+
+async def test_admin_start_failure_answers_502_and_leaves_the_machine_starting(
+    api, factory
+):
+    await commit(factory, machine("m1", "cold"))
+    api.svc.start_machine.side_effect = RuntimeError("Fly refused")
+
+    response = await api.post("/api/ui/machines/m1/start", headers=ADMIN)
+
+    assert response.status_code == 502
+    assert (await row(factory, "m1")).pool == states.STARTING
+
+
+async def test_admin_stop_reports_taken_over(api, factory, monkeypatch):
+    """The stop flow returning TAKEN_OVER is reported as such, not folded
+    into ``stopping``."""
+    await commit(factory, machine("m1", "hot"))
+
+    async def cordon(machine_id):
+        await set_pool(factory, machine_id, states.DESTROY_QUEUE)
+
+    api.svc.cordon.side_effect = cordon
+
+    response = await api.post("/api/ui/machines/m1/stop", headers=ADMIN)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "taken_over"}
+    api.svc.stop_machine.assert_not_called()
+
+
+async def test_admin_stop_reports_stopping_at_the_poll_bound(api, factory):
+    await commit(factory, machine("m1", "hot"))
+    api.svc.find_machine.side_effect = None
+    api.svc.find_machine.return_value = {"id": "m1", "state": "stopping"}
+
+    response = await api.post("/api/ui/machines/m1/stop", headers=ADMIN)
+
+    assert response.json() == {"status": "stopping"}

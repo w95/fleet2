@@ -285,12 +285,15 @@ async def test_a_registration_that_loses_to_adoption_skips_the_machine(
     svc.create_machine = AsyncMock(side_effect=create)
     svc.stop_machine = AsyncMock()
     svc.update_machine = AsyncMock()
+    svc.wait_for_state = AsyncMock(return_value=True)
+    svc.find_machine = AsyncMock(
+        side_effect=lambda machine_id: {"id": machine_id, "state": "stopped"}
+    )
     monkeypatch.setattr(settings, "browser_proxy_domain", "proxy.test")
-    monkeypatch.setattr(replenisher, "async_session_factory", pg_sessions)
     monkeypatch.setattr(replenisher, "asyncio", SimpleNamespace(sleep=sleep))
 
     with pytest.raises(_BreakLoop):
-        await replenisher.replenisher_loop(svc)
+        await replenisher.replenisher_loop(svc, pg_sessions)
 
     assert created == ["m1", "m2", "m3"]
     assert [c.args[0] for c in svc.stop_machine.await_args_list] == ["m2", "m3"]

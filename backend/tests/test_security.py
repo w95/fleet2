@@ -23,7 +23,7 @@ from app.db.operations import create_machine_record
 from app.main import app
 from app.routers.sessions import set_pool_manager
 from app.routers.ui import set_services
-from app.services.pool_manager import PoolManager
+from app.services.pool_manager import RELEASED, PoolManager, ReleaseResult
 
 INTERNAL_TOKEN = "internal-secret"
 INTERNAL_AUTH = {"Authorization": f"Bearer {INTERNAL_TOKEN}"}
@@ -123,7 +123,7 @@ async def seeded(factory):
 @pytest_asyncio.fixture
 async def client(seeded):
     mock_pm = MagicMock()
-    mock_pm.release_session = AsyncMock()
+    mock_pm.release_session = AsyncMock(return_value=ReleaseResult(RELEASED))
     mock_pm.extend_session = AsyncMock(
         return_value={"id": "s_live", "new_expires_at": "2099-01-01", "ttl": 900}
     )
@@ -269,6 +269,23 @@ async def test_resolve_refuses_session_not_bound_to_its_machine(client, session_
     assert resp.json()["detail"]["error"] == "session_machine_unbound"
 
 
+@pytest.mark.asyncio
+@patch("app.config.settings.internal_api_token", INTERNAL_TOKEN)
+async def test_resolve_refuses_a_live_session_past_its_expiry(client, seeded):
+    """Expiry is final at expires_at: the proxy must not route to a session
+    the TTL enforcer has not released yet. The refusal is final
+    (session_not_active), not the retryable session_machine_unbound."""
+    async with seeded() as db:
+        session = await db.get(Session, "s_live")
+        session.expires_at = datetime.utcnow() - timedelta(seconds=1)
+        await db.commit()
+
+    resp = await client.get("/internal/resolve/s_live", headers=INTERNAL_AUTH)
+
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == {"error": "session_not_active", "status": "expired"}
+
+
 # ---------------------------------------------------------------------------
 # Session ownership (public API)
 # ---------------------------------------------------------------------------
@@ -335,7 +352,7 @@ async def test_session_without_owner_is_not_accessible(client, seeded):
 
 @pytest.mark.asyncio
 async def test_session_id_is_128_bit_hex(
-    db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    db_session, session_factory, mock_machine_svc, mock_session_svc, mock_proxy_svc
 ):
     for i in range(2):
         await create_machine_record(
@@ -347,10 +364,13 @@ async def test_session_id_is_128_bit_hex(
             image="test:latest",
             pool="hot",
         )
-    pm = PoolManager(mock_machine_svc, mock_session_svc, mock_proxy_svc)
+    await db_session.commit()
+    pm = PoolManager(
+        mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory=session_factory
+    )
 
-    first = await pm.create_session(db_session, ttl=600, api_key="key-a")
-    second = await pm.create_session(db_session, ttl=600, api_key="key-a")
+    first = await pm.create_session(ttl=600, api_key="key-a")
+    second = await pm.create_session(ttl=600, api_key="key-a")
 
     # Lowercase hex only: the ID is used as a DNS label by the proxy.
     assert re.fullmatch(r"[0-9a-f]{32}", first["id"])
@@ -366,7 +386,9 @@ async def test_session_id_is_128_bit_hex(
 # would be handed the same shared, unauthenticated URL of the browser app.
 
 
-async def _pool_manager_with_hot_machine(db, machine_svc, session_svc, proxy_svc):
+async def _pool_manager_with_hot_machine(
+    db, machine_svc, session_svc, proxy_svc, session_factory
+):
     await create_machine_record(
         db,
         machine_id="m_hot",
@@ -376,41 +398,45 @@ async def _pool_manager_with_hot_machine(db, machine_svc, session_svc, proxy_svc
         image="test:latest",
         pool="hot",
     )
-    return PoolManager(machine_svc, session_svc, proxy_svc)
+    await db.commit()
+    return PoolManager(machine_svc, session_svc, proxy_svc, session_factory=session_factory)
 
 
 @pytest.mark.asyncio
 @patch("app.config.settings.browser_proxy_domain", "")
 async def test_create_session_refused_on_fly_without_proxy_domain(
-    monkeypatch, db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    monkeypatch, db_session, session_factory, mock_machine_svc, mock_session_svc,
+    mock_proxy_svc,
 ):
     monkeypatch.setenv("FLY_APP_NAME", "fleet-control")
     pm = await _pool_manager_with_hot_machine(
-        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory
     )
 
     with pytest.raises(RuntimeError, match="BROWSER_PROXY_DOMAIN"):
-        await pm.create_session(db_session, ttl=600, api_key="key-a")
+        await pm.create_session(ttl=600, api_key="key-a")
 
     # Refused before touching the pool: nothing claimed, started or uncordoned.
     machine = await db_session.get(Machine, "m_hot")
     assert machine.pool == "hot"
     assert machine.session_id is None
     mock_machine_svc.start_machine.assert_not_called()
-    mock_proxy_svc.register_session.assert_not_called()
+    mock_machine_svc.uncordon.assert_not_called()
+    mock_machine_svc.set_metadata.assert_not_called()
 
 
 @pytest.mark.asyncio
 @patch("app.config.settings.browser_proxy_domain", "proxy.test")
 async def test_create_session_allowed_on_fly_with_proxy_domain(
-    monkeypatch, db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    monkeypatch, db_session, session_factory, mock_machine_svc, mock_session_svc,
+    mock_proxy_svc,
 ):
     monkeypatch.setenv("FLY_APP_NAME", "fleet-control")
     pm = await _pool_manager_with_hot_machine(
-        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory
     )
 
-    result = await pm.create_session(db_session, ttl=600, api_key="key-a")
+    result = await pm.create_session(ttl=600, api_key="key-a")
 
     assert result["websocket_url"] == f"wss://{result['id']}.proxy.test"
 
@@ -418,14 +444,15 @@ async def test_create_session_allowed_on_fly_with_proxy_domain(
 @pytest.mark.asyncio
 @patch("app.config.settings.browser_proxy_domain", "")
 async def test_create_session_allowed_locally_without_proxy_domain(
-    monkeypatch, db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    monkeypatch, db_session, session_factory, mock_machine_svc, mock_session_svc,
+    mock_proxy_svc,
 ):
     monkeypatch.delenv("FLY_APP_NAME", raising=False)
     pm = await _pool_manager_with_hot_machine(
-        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+        db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory
     )
 
-    result = await pm.create_session(db_session, ttl=600, api_key="key-a")
+    result = await pm.create_session(ttl=600, api_key="key-a")
 
     assert result["status"] == "live"
     assert result["machine_id"] == "m_hot"

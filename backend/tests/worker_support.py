@@ -127,3 +127,27 @@ def fly_service(
 
 def cost_cents(seconds: int) -> int:
     return ceil(seconds * (settings.hourly_rate / 3600) * 100)
+
+
+def flow_service(state: str = "stopped") -> MagicMock:
+    """A mocked MachineService for the three-phase flows: every call a flow
+    can make is a coroutine mock, and ``find_machine`` (what a stop poll
+    reads) reports ``state`` for any machine. An un-mocked ``find_machine``
+    would make a poll spin until its bound, in real time."""
+    svc = MagicMock()
+    svc.create_machine = AsyncMock(return_value={"id": "m_new", "private_ip": "fdaa::9"})
+    svc.start_machine = AsyncMock()
+    svc.stop_machine = AsyncMock()
+    svc.destroy_machine = AsyncMock()
+    svc.wait_for_state = AsyncMock(return_value=True)
+    svc.cordon = AsyncMock()
+    svc.uncordon = AsyncMock()
+    svc.set_metadata = AsyncMock()
+    svc.update_machine = AsyncMock()
+    svc.list_machines = AsyncMock(return_value=[])
+
+    async def find(machine_id):
+        return {"id": machine_id, "state": state}
+
+    svc.find_machine = AsyncMock(side_effect=find)
+    return svc

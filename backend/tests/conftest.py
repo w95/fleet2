@@ -74,6 +74,13 @@ async def db_session(db_engine):
 
 
 @pytest_asyncio.fixture
+async def session_factory(db_engine):
+    """The factory the code under test is given: sessions of the same
+    in-memory database ``db_session`` uses."""
+    return async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+
+@pytest_asyncio.fixture
 async def seed_machines(db_session: AsyncSession):
     """Seed some test machines."""
     machines = [
@@ -161,6 +168,10 @@ def mock_machine_svc():
     svc.set_metadata = AsyncMock()
     svc.cordon = AsyncMock()
     svc.uncordon = AsyncMock()
+    svc.update_machine = AsyncMock()
+    # What a poll for "stopped" reads; tests override it where they need
+    # another answer. An un-mocked find_machine would make a poll spin.
+    svc.find_machine = AsyncMock(return_value={"id": "m_1", "state": "stopped"})
     return svc
 
 
@@ -185,6 +196,7 @@ def mock_proxy_svc():
     svc = MagicMock()
     svc.register_session = AsyncMock()
     svc.unregister_session = AsyncMock()
+    svc.registration_steps = MagicMock(return_value=[])
     svc.get_proxy_url = MagicMock(return_value="https://fleet-browsers.fly.dev")
     return svc
 

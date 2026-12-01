@@ -64,6 +64,18 @@ def _machine(mid: str, pool: str) -> Machine:
     )
 
 
+def _creation_svc(create: AsyncMock) -> MagicMock:
+    """A mocked Fly service for which a creation completes: the machine
+    boots, stops, takes its update and reads back as stopped."""
+    svc = MagicMock()
+    svc.create_machine = create
+    svc.wait_for_state = AsyncMock(return_value=True)
+    svc.stop_machine = AsyncMock()
+    svc.update_machine = AsyncMock()
+    svc.find_machine = AsyncMock(return_value={"id": "m", "state": "stopped"})
+    return svc
+
+
 class _BreakLoop(BaseException):
     """Custom exception to break out of infinite worker loops in tests.
 
@@ -142,10 +154,7 @@ async def test_pause_mid_creation_stops(db_session, session_factory):
                 await db.commit()
         return {"id": f"m_new_{call_count}", "private_ip": "fdaa::99"}
 
-    svc = MagicMock()
-    svc.create_machine = AsyncMock(side_effect=create_and_pause)
-    svc.stop_machine = AsyncMock()
-    svc.update_machine = AsyncMock()
+    svc = _creation_svc(AsyncMock(side_effect=create_and_pause))
 
     await _run_replenisher_once(session_factory, svc)
 
@@ -212,10 +221,7 @@ async def test_creates_machines_when_needed(db_session, session_factory):
         create_count += 1
         return {"id": f"m_new_{create_count}", "private_ip": "fdaa::99"}
 
-    svc = MagicMock()
-    svc.create_machine = AsyncMock(side_effect=mock_create)
-    svc.stop_machine = AsyncMock()
-    svc.update_machine = AsyncMock()
+    svc = _creation_svc(AsyncMock(side_effect=mock_create))
 
     await _run_replenisher_once(session_factory, svc)
 
@@ -259,12 +265,9 @@ async def test_warms_cold_machines(db_session, session_factory):
 @pytest.mark.asyncio
 async def test_no_config_uses_defaults(db_session, session_factory):
     """No pool_config row → uses settings defaults, doesn't crash."""
-    svc = MagicMock()
-    svc.create_machine = AsyncMock(
-        return_value={"id": "m1", "private_ip": "fdaa::1"}
+    svc = _creation_svc(
+        AsyncMock(return_value={"id": "m1", "private_ip": "fdaa::1"})
     )
-    svc.stop_machine = AsyncMock()
-    svc.update_machine = AsyncMock()
 
     # This should not crash even with no PoolConfig
     await _run_replenisher_once(session_factory, svc)
