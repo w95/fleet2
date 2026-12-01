@@ -7,12 +7,15 @@ queues all machines for destruction, and destroys orphans.
 import pytest
 import pytest_asyncio
 from datetime import datetime, timedelta, timezone
+from math import ceil
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.db.models import Base, Machine, PoolConfig, Session
+from app.config import settings
+from app.db.models import Base, Machine, MachineStateTransition, PoolConfig, Session
 from app.db.operations import get_machine, get_session, get_pool_config
 from app.main import app
 from app.db.engine import get_db
@@ -241,3 +244,51 @@ async def test_pool_resume_unpauses(client):
     async with factory() as db:
         config = await get_pool_config(db)
         assert config.paused is False
+
+
+# ---------------------------------------------------------------------------
+# 8. Pool stop keeps the running time of the machines it destroys
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("machine_id", ["m_hot1", "m_assigned"])
+@patch("app.config.settings.admin_token", "admin")
+async def test_pool_stop_closes_running_time_and_records_cost(client, machine_id):
+    ac, factory, _ = client
+    async with factory() as db:
+        # The extra half second keeps the floored elapsed time at 600 or more.
+        await db.execute(
+            update(Machine)
+            .where(Machine.id == machine_id)
+            .values(
+                hot_since=datetime.utcnow() - timedelta(seconds=600.5),
+                total_hot_seconds=100,
+            )
+        )
+        await db.commit()
+
+    resp = await ac.post("/api/ui/pool/stop", headers={"Authorization": "Bearer admin"})
+    assert resp.status_code == 200
+
+    async with factory() as db:
+        m = await get_machine(db, machine_id)
+        assert m.pool == "destroyed"
+        assert m.destroyed_at is not None
+        assert 700 <= m.total_hot_seconds <= 705
+        assert m.hot_since is None
+        assert m.cost_cents == ceil(
+            m.total_hot_seconds * (settings.hourly_rate / 3600) * 100
+        )
+        assert m.cost_cents > 0
+
+        log = await db.execute(
+            select(MachineStateTransition.from_state, MachineStateTransition.to_state)
+            .where(MachineStateTransition.machine_id == machine_id)
+            .order_by(MachineStateTransition.id)
+        )
+        assert [tuple(row) for row in log][-1] == ("destroy_queue", "destroyed")
+
+        # A machine that never ran costs nothing, rather than having no cost.
+        never_ran = await get_machine(db, "m_cold1")
+        assert never_ran.pool == "destroyed"
+        assert never_ran.cost_cents == 0
