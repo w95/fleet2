@@ -1240,3 +1240,135 @@ async def test_a_cold_start_phase_three_that_times_out_leaves_the_machine_starti
 
     assert (await _machine(pg_sessions, "m1")).pool == "starting"
     assert await _live_session_ids(pg_sessions) == []
+
+
+# ---------------------------------------------------------------------------
+# Generation guards: the same state with a new generation is not the claim
+# ---------------------------------------------------------------------------
+
+
+async def _move(pg_sessions, machine_id, to_state, from_state, **kwargs):
+    async with pg_sessions() as db:
+        result = await ops.transition_machine(
+            db, machine_id, to_state, {from_state}, reason="rebind", **kwargs
+        )
+        await db.commit()
+    assert result.applied, result
+
+
+async def _transition_log(pg_sessions, machine_id) -> list[tuple]:
+    async with pg_sessions() as db:
+        rows = await db.scalars(
+            select(MachineStateTransition)
+            .where(MachineStateTransition.machine_id == machine_id)
+            .order_by(MachineStateTransition.id)
+        )
+        return [(t.from_state, t.to_state, t.reason) for t in rows]
+
+
+async def test_release_phase_three_is_refused_when_the_row_was_reclaimed_while_stopping(
+    assigned, pg_sessions, pm, rec
+):
+    """Gated inside the poll. Another actor re-claims the row stopping ->
+    stopping (as the watcher's retry_stop does): same state, new generation.
+    Fly then reports stopped, but that stop is no longer this release's."""
+    gate = Gate()
+    reads = []
+
+    async def after_first_read(*args):
+        reads.append(args)
+        if len(reads) == 1:
+            await gate.wait()
+
+    rec.fly_state["m1"] = "stopping"
+    rec.hooks["find_machine"] = after_first_read
+
+    release = asyncio.create_task(pm.release_session("s1"))
+    try:
+        await gate.reached()
+        claimed = (await _machine(pg_sessions, "m1")).generation
+        await _move(pg_sessions, "m1", states.STOPPING, states.STOPPING)
+        rec.fly_state["m1"] = "stopped"
+        gate.open()
+        result = await asyncio.wait_for(release, DEFAULT_TIMEOUT)
+    finally:
+        release.cancel()
+
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.TAKEN_OVER)
+    machine = await _machine(pg_sessions, "m1")
+    assert (machine.pool, machine.generation) == ("stopping", claimed + 1)
+    assert ("stopping", "cold", "session_released: user_release") not in (
+        await _transition_log(pg_sessions, "m1")
+    )
+
+
+async def test_cold_start_phase_three_is_refused_when_the_row_was_reset_and_reclaimed(
+    pg_seed, pg_sessions, pm, rec, monkeypatch
+):
+    """Start A stalls; the machine goes back to cold and is claimed again by
+    start B (starting, new generation); A's result arrives. A must not bind
+    its session to a machine that is B's."""
+    await pg_seed(make_machine("m1", pool="cold"))
+    gate = Gate()
+    monkeypatch.setattr(
+        machine_flows, "start_and_wait", gated(machine_flows.start_and_wait, after=gate)
+    )
+
+    request = asyncio.create_task(pm.create_session(ttl=600, api_key="k"))
+    try:
+        await gate.reached()
+        claimed = (await _machine(pg_sessions, "m1")).generation
+        await _move(pg_sessions, "m1", states.COLD, states.STARTING)
+        await _move(pg_sessions, "m1", states.STARTING, states.COLD)
+        gate.open()
+        with pytest.raises(NoMachines):
+            await asyncio.wait_for(request, DEFAULT_TIMEOUT)
+    finally:
+        request.cancel()
+
+    machine = await _machine(pg_sessions, "m1")
+    assert (machine.pool, machine.session_id, machine.generation) == (
+        "starting", None, claimed + 2,
+    )
+    assert await _live_session_ids(pg_sessions) == []
+    async with pg_sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Session)) == 0
+
+
+async def test_a_release_never_calls_fly_for_a_machine_rebound_after_its_binding_read(
+    assigned, pg_seed, pg_sessions, pm, rec, monkeypatch
+):
+    """Gated after the binding is read. The machine is stopped, cooled, warmed
+    and assigned to another session through guarded moves that do not lock
+    the session being released. The release's move is guarded on the
+    generation it read, so it is refused: no Fly call, the other session
+    keeps its machine."""
+    await pg_seed(_live("s_other", "m1"))
+    gate = Gate()
+    monkeypatch.setattr(
+        ops, "read_machine_binding", gated(ops.read_machine_binding, after=gate)
+    )
+
+    release = asyncio.create_task(pm.release_session("s1"))
+    try:
+        await gate.reached()
+        await _move(pg_sessions, "m1", states.STOPPING, states.ASSIGNED, session_id=None)
+        await _move(pg_sessions, "m1", states.COLD, states.STOPPING)
+        await _move(pg_sessions, "m1", states.HOT, states.COLD)
+        await _move(
+            pg_sessions, "m1", states.ASSIGNED, states.HOT, session_id="s_other"
+        )
+        before = await _machine(pg_sessions, "m1")
+        gate.open()
+        result = await asyncio.wait_for(release, DEFAULT_TIMEOUT)
+    finally:
+        release.cancel()
+
+    assert (result.outcome, result.machine) == (RELEASED, None)
+    assert rec.calls == []
+    after = await _machine(pg_sessions, "m1")
+    assert (after.pool, after.session_id, after.generation) == (
+        "assigned", "s_other", before.generation,
+    )
+    assert (await _session(pg_sessions, "s1")).status == "released"
+    assert (await _session(pg_sessions, "s_other")).status == "live"

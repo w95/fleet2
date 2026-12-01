@@ -313,6 +313,23 @@ async def test_a_start_that_hangs_ends_with_the_claims_window(factory):
     svc.wait_for_state.assert_not_called()
 
 
+async def test_a_wait_that_hangs_ends_with_the_claims_window(factory):
+    """78s old: the whole phase has about 7s. The start returns at once and
+    leaves room for a 1s wait; a wait that never answers is cut off by the
+    window, not left to its own bound."""
+    claim = await starting_claim(factory, 78)
+    svc = flow_service()
+
+    async def hang(machine_id, state, timeout=None):
+        await asyncio.sleep(60)
+
+    svc.wait_for_state.side_effect = hang
+
+    with pytest.raises(FlyCallFailed):
+        await asyncio.wait_for(phases.start_and_wait(factory, svc, claim), 12)
+    svc.start_machine.assert_awaited_once()
+
+
 async def test_a_wait_that_reports_not_started_fails_the_phase(factory):
     claim = await starting_claim(factory, 0)
     svc = flow_service()
