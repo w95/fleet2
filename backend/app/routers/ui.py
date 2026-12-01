@@ -397,6 +397,22 @@ async def resume_pool(
     admin: str = Depends(verify_admin_token),
     db: AsyncSession = Depends(get_db),
 ):
-    await upsert_pool_config(db, paused=False)
-    await db.commit()
+    """Resume the pool, committed before the response. Takes the
+    ``pool_config`` row exclusively, like pool stop, so it waits for
+    allocations holding it shared; the wait is bounded, and if it runs out
+    the transaction is rolled back and the answer is 503 with nothing
+    changed."""
+    try:
+        await set_lock_timeout(db)
+        await upsert_pool_config(db, paused=False)
+        await db.commit()
+    except Exception as e:
+        if not is_lock_timeout(e):
+            raise
+        await db.rollback()
+        logger.warning(f"Pool resume gave up waiting for a lock: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Pool resume timed out waiting for a lock; nothing was changed. Retry.",
+        )
     return {"status": "resumed"}

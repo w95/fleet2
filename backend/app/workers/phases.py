@@ -99,30 +99,27 @@ async def fly_phase(
     too little time left; True once the call has returned. The call's own
     errors propagate, and running out of time raises ``TimeoutError``;
     either way the row is left as the claim left it.
+
+    Built on ``claimed_call``, so the dead watcher, the destroy processor and
+    the request flows share one re-check (``claim_window``); only the way a
+    failed call is reported differs.
     """
-    loop = asyncio.get_running_loop()
-    # Taken before the re-check: the time the re-check itself takes counts
-    # against the claim, never in its favour.
-    started = loop.time()
-    phase_end = started + FLY_PHASE_SECONDS
-    async with asyncio.timeout_at(phase_end):
-        left = await claim_time_left(session_factory, machine_id, state, generation)
-    if left is None:
-        return False
-    end = min(phase_end, started + left - DEADLINE_MARGIN_SECONDS)
-    if end <= loop.time():
-        return False
-    async with asyncio.timeout_at(end):
-        await call()
-    return True
+    try:
+        return await claimed_call(
+            session_factory, Claim(machine_id, state, generation), call
+        )
+    except FlyCallFailed as e:
+        # The watcher and the processor handle the call's own error.
+        raise e.__cause__ from None
 
 
-# --- Claimed Fly calls for the request flows and the replenisher ---
+# --- Claimed Fly calls ---
 #
-# The same rules as ``fly_phase``, in a form that lets a flow tell a failed
-# Fly call (``FlyCallFailed``: move on, leave the row in flight) from a failed
-# re-check (a database error: abort), and that bounds a compound phase (a
-# start and its wait) by the claim's deadline as a whole.
+# ``claim_window`` is the one re-check every Fly call under a claim goes
+# through (``fly_phase`` included). ``claimed_call`` reports a failed Fly call
+# as ``FlyCallFailed`` (move on, leave the row in flight), distinct from a
+# failed re-check (a database error: abort); ``start_and_wait`` bounds a
+# compound phase (a start and its wait) by the claim's deadline as a whole.
 
 # Fly's start request and the wait that follows, as the HTTP client bounds
 # them: a 30-second request, then a wait of up to 30 seconds that the client
@@ -199,7 +196,7 @@ async def claimed_call(
     claim: Claim,
     call: Callable[[], Awaitable[object]],
     *,
-    limit: float = FLY_PHASE_SECONDS,
+    limit: float | None = None,
 ) -> bool:
     """Re-check ``claim`` immediately before one Fly mutation, then send it
     within ``claim_window``. Returns False, without calling Fly, when the
@@ -209,6 +206,8 @@ async def claimed_call(
     A flow with several mutations calls this once per mutation, so each one
     is re-checked, and stops at the first False: the claim was taken over.
     """
+    if limit is None:
+        limit = FLY_PHASE_SECONDS  # read at call time, so it can be patched
     end = await claim_window(session_factory, claim, limit)
     if end is None:
         return False
