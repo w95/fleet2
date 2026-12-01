@@ -1,243 +1,196 @@
-"""Stress tests for destroy_processor retry logic.
+"""The destroy processor: pop and commit, delete with nothing open, finalise
+guarded on the pop's generation."""
 
-Tests the destroying intermediate state, API failure retry, and cost
-calculation from hot_seconds.
-"""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from datetime import datetime, timedelta, timezone
-from math import ceil
-from unittest.mock import AsyncMock, MagicMock, patch
+from sqlalchemy import update
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from app.db.models import Machine
+from app.workers import destroy_processor
+from app.workers.destroy_processor import process_one
+from tests.worker_support import (
+    ago,
+    commit,
+    cost_cents,
+    events,
+    file_engine,
+    fly_service,
+    machine,
+    row,
+    sessions_for,
+    transitions,
+)
 
-from app.db.models import Base, Machine
-from app.db.operations import get_machine, pop_destroy_queue
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
 
 @pytest_asyncio.fixture
-async def db_engine():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield engine
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+async def factory(tmp_path):
+    engine = await file_engine(tmp_path / "processor.db")
+    yield sessions_for(engine)
     await engine.dispose()
 
 
-@pytest_asyncio.fixture
-async def db_session(db_engine):
-    factory = async_sessionmaker(
-        db_engine, class_=AsyncSession, expire_on_commit=False
+async def test_success_finalises_with_the_cost(factory):
+    await commit(
+        factory,
+        machine("m1", "destroy_queue", total_hot_seconds=100, hot_since=ago(600.5)),
     )
-    async with factory() as session:
-        yield session
-        await session.rollback()
+    svc = fly_service()
+
+    assert await process_one(svc, factory) == "m1"
+
+    svc.destroy_machine.assert_awaited_once_with("m1")
+    after = await row(factory, "m1")
+    assert (after.pool, after.generation) == ("destroyed", 2)
+    assert 700 <= after.total_hot_seconds <= 705
+    assert after.hot_since is None
+    assert after.destroyed_at is not None
+    assert after.cost_cents == cost_cents(after.total_hot_seconds)
+    assert after.cost_cents > 0
+    assert await transitions(factory, "m1") == [
+        ("destroy_queue", "destroying", "destroy_processor"),
+        ("destroying", "destroyed", "destroy_processor"),
+    ]
+    assert await events(factory) == [("machine_destroyed", "m1", None)]
 
 
-@pytest_asyncio.fixture
-async def session_factory(db_engine):
-    return async_sessionmaker(
-        db_engine, class_=AsyncSession, expire_on_commit=False
+async def test_a_machine_that_never_ran_costs_nothing(factory):
+    await commit(factory, machine("m1", "destroy_queue"))
+
+    await process_one(fly_service(), factory)
+
+    assert (await row(factory, "m1")).cost_cents == 0
+
+
+async def test_cost_uses_the_hourly_rate_on_running_seconds(factory):
+    await commit(factory, machine("m1", "destroy_queue", total_hot_seconds=1800))
+
+    with patch("app.db.operations.settings", SimpleNamespace(hourly_rate=36.0)):
+        await process_one(fly_service(), factory)
+
+    # 1800 s at 36 an hour is 18, in cents.
+    assert (await row(factory, "m1")).cost_cents == 1800
+
+
+async def test_the_pop_is_committed_before_the_delete(factory):
+    await commit(factory, machine("m1", "destroy_queue"))
+    seen = []
+    svc = fly_service()
+
+    async def destroy(machine_id):
+        stored = await row(factory, machine_id)
+        seen.append((stored.pool, stored.generation, stored.destroyed_at))
+
+    svc.destroy_machine = AsyncMock(side_effect=destroy)
+
+    await process_one(svc, factory)
+
+    assert seen == [("destroying", 1, None)]
+
+
+async def test_a_failed_delete_leaves_the_machine_destroying(factory):
+    await commit(
+        factory,
+        machine("m1", "destroy_queue", generation=4, state_changed_at=ago(3600)),
+        machine("m2", "destroy_queue", state_changed_at=ago(60)),
     )
+    svc = fly_service()
+    svc.destroy_machine = AsyncMock(side_effect=[Exception("Fly API 500"), None])
+
+    assert await process_one(svc, factory) == "m1"
+
+    failed = await row(factory, "m1")
+    assert (failed.pool, failed.generation) == ("destroying", 5)  # the pop only
+    assert failed.destroyed_at is None
+    assert failed.cost_cents is None
+    assert await events(factory) == []
+
+    # It does not come round again; the next machine does.
+    assert await process_one(svc, factory) == "m2"
+    assert (await row(factory, "m2")).pool == "destroyed"
+    assert (await row(factory, "m1")).pool == "destroying"
 
 
-def _machine(mid: str, pool: str, **kw) -> Machine:
-    return Machine(
-        id=mid, pool=pool, fly_app="fleet-browsers", region="iad",
-        size="shared-cpu-2x", image="test:latest", ip="fdaa::1", **kw,
+async def test_the_queue_is_taken_oldest_first_unstamped_before_all(factory):
+    # IDs run against the expected order.
+    await commit(
+        factory,
+        machine("m_a_newest", "destroy_queue", state_changed_at=ago(60)),
+        machine("m_b_oldest", "destroy_queue", state_changed_at=ago(3600)),
+        machine("m_c_unstamped", "destroy_queue"),
     )
+    svc = fly_service()
+
+    done = [await process_one(svc, factory) for _ in range(4)]
+
+    assert done == ["m_c_unstamped", "m_b_oldest", "m_a_newest", None]
+    assert [c.args[0] for c in svc.destroy_machine.await_args_list] == done[:3]
+
+
+async def test_an_empty_queue_calls_nothing(factory):
+    await commit(factory, machine("m1", "destroying"), machine("m2", "hot"))
+    svc = fly_service()
+
+    assert await process_one(svc, factory) is None
+
+    svc.destroy_machine.assert_not_called()
+    assert (await row(factory, "m1")).generation == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Requeued meanwhile.
+        dict(pool="destroy_queue", generation=2),
+        # Requeued and popped again: the same state, another claim.
+        dict(generation=3),
+        # Another state at the same generation.
+        dict(pool="destroy_queue"),
+    ],
+    ids=["requeued", "popped-again", "other-state"],
+)
+async def test_a_machine_that_moved_on_is_not_finalised(factory, change):
+    await commit(factory, machine("m1", "destroy_queue"))
+    svc = fly_service()
+
+    async def move_on(machine_id):
+        async with factory() as db:
+            await db.execute(update(Machine).values(**change))
+            await db.commit()
+
+    svc.destroy_machine = AsyncMock(side_effect=move_on)
+
+    assert await process_one(svc, factory) == "m1"
+
+    after = await row(factory, "m1")
+    assert after.pool == change.get("pool", "destroying")
+    assert after.generation == change.get("generation", 1)
+    assert after.destroyed_at is None
+    assert after.cost_cents is None
+    assert await events(factory) == []
 
 
 class _BreakLoop(BaseException):
-    """Custom exception to break out of infinite worker loops in tests.
-
-    Inherits from BaseException (not Exception) so it is NOT caught by
-    ``except Exception`` guards inside the worker loops.
-    """
     pass
 
 
-async def _run_destroy_processor_once(session_factory, machine_svc):
-    """Run one iteration of the destroy_processor loop."""
-    from app.workers.destroy_processor import destroy_processor_loop
+async def test_the_loop_processes_one_machine_per_step(factory, monkeypatch):
+    await commit(
+        factory, machine("m1", "destroy_queue"), machine("m2", "destroy_queue")
+    )
+    sleeps = []
 
-    with patch("app.workers.destroy_processor.async_session_factory", session_factory):
-        with patch("app.workers.destroy_processor.asyncio.sleep", side_effect=_BreakLoop):
-            try:
-                await destroy_processor_loop(machine_svc)
-            except _BreakLoop:
-                pass
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        raise _BreakLoop
 
+    monkeypatch.setattr(destroy_processor, "asyncio", SimpleNamespace(sleep=sleep))
+    svc = fly_service()
 
-# ---------------------------------------------------------------------------
-# 1. pop_destroy_queue sets "destroying" not "destroyed"
-# ---------------------------------------------------------------------------
+    with pytest.raises(_BreakLoop):
+        await destroy_processor.destroy_processor_loop(svc, factory)
 
-@pytest.mark.asyncio
-async def test_pop_sets_destroying_state(db_session):
-    """pop_destroy_queue sets pool to 'destroying', NOT 'destroyed'."""
-    db_session.add(_machine("m1", "destroy_queue"))
-    await db_session.flush()
-
-    claim = await pop_destroy_queue(db_session)
-    assert claim is not None
-    m = claim.machine
-    assert m.pool == "destroying"
-    assert m.destroyed_at is None  # not yet final
-
-
-@pytest.mark.asyncio
-async def test_pop_skips_destroying(db_session):
-    """pop_destroy_queue takes only destroy_queue rows. A stuck 'destroying'
-    machine is the dead watcher's to requeue."""
-    db_session.add(_machine("m1", "destroying"))
-    await db_session.flush()
-
-    assert await pop_destroy_queue(db_session) is None
-
-
-@pytest.mark.asyncio
-async def test_pop_returns_none_when_empty(db_session):
-    """pop_destroy_queue returns None when no machines to destroy."""
-    m = await pop_destroy_queue(db_session)
-    assert m is None
-
-
-# ---------------------------------------------------------------------------
-# 2. Successful Fly API deletion → mark destroyed
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_successful_destroy_marks_destroyed(db_session, session_factory):
-    """Fly API succeeds → machine finalized as 'destroyed' with cost."""
-    db_session.add(_machine("m1", "destroy_queue", total_hot_seconds=3600))
-    await db_session.commit()
-
-    svc = MagicMock()
-    svc.destroy_machine = AsyncMock()
-
-    await _run_destroy_processor_once(session_factory, svc)
-
-    svc.destroy_machine.assert_called_once_with("m1")
-
-    # Re-read from DB
-    async with session_factory() as db:
-        m = await get_machine(db, "m1")
-        assert m.pool == "destroyed"
-        assert m.destroyed_at is not None
-        assert m.cost_cents is not None
-        assert m.cost_cents > 0
-
-
-# ---------------------------------------------------------------------------
-# 3. Fly API failure → return to destroy_queue for retry
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_api_failure_returns_to_queue(db_session, session_factory):
-    """Fly API fails → machine returned to destroy_queue, NOT lost."""
-    db_session.add(_machine("m1", "destroy_queue"))
-    await db_session.commit()
-
-    svc = MagicMock()
-    svc.destroy_machine = AsyncMock(side_effect=Exception("Fly API 500"))
-
-    await _run_destroy_processor_once(session_factory, svc)
-
-    async with session_factory() as db:
-        m = await get_machine(db, "m1")
-        assert m.pool == "destroy_queue"
-        assert m.destroyed_at is None  # not finalized
-
-
-# ---------------------------------------------------------------------------
-# 4. Cost based on hot_seconds, not total lifetime
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_cost_calculation_uses_hot_seconds(db_session, session_factory):
-    """Cost = ceil(hot_seconds * hourly_rate / 3600 * 100)."""
-    db_session.add(_machine("m1", "destroy_queue", total_hot_seconds=1800))  # 30 min
-    await db_session.commit()
-
-    svc = MagicMock()
-    svc.destroy_machine = AsyncMock()
-
-    with patch("app.db.operations.settings") as mock_settings:
-        mock_settings.hourly_rate = 0.0092
-        await _run_destroy_processor_once(session_factory, svc)
-
-    async with session_factory() as db:
-        m = await get_machine(db, "m1")
-        expected = ceil(1800 * (0.0092 / 3600) * 100)
-        assert m.cost_cents == expected
-
-
-@pytest.mark.asyncio
-async def test_zero_hot_seconds_zero_cost(db_session, session_factory):
-    """Machine never ran hot → cost_cents = 0."""
-    db_session.add(_machine("m1", "destroy_queue", total_hot_seconds=0))
-    await db_session.commit()
-
-    svc = MagicMock()
-    svc.destroy_machine = AsyncMock()
-
-    await _run_destroy_processor_once(session_factory, svc)
-
-    async with session_factory() as db:
-        m = await get_machine(db, "m1")
-        assert m.cost_cents == 0
-
-
-# ---------------------------------------------------------------------------
-# 5. Remaining hot_since accumulated at destruction
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_hot_since_accumulated_on_destroy(db_session, session_factory):
-    """Machine still running (hot_since set) at destroy time → accumulate."""
-    hot_since = datetime.utcnow() - timedelta(seconds=120)
-    db_session.add(_machine(
-        "m1", "destroy_queue",
-        total_hot_seconds=100,
-        hot_since=hot_since,
-    ))
-    await db_session.commit()
-
-    svc = MagicMock()
-    svc.destroy_machine = AsyncMock()
-
-    await _run_destroy_processor_once(session_factory, svc)
-
-    async with session_factory() as db:
-        m = await get_machine(db, "m1")
-        # Should have accumulated ~120 more seconds on top of existing 100
-        assert m.total_hot_seconds >= 200  # 100 + ~120
-        assert m.hot_since is None
-
-
-# ---------------------------------------------------------------------------
-# 6. Multiple machines processed sequentially
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_processes_one_machine_per_iteration(db_session, session_factory):
-    """Only one machine processed per iteration (pop is atomic)."""
-    db_session.add(_machine("m1", "destroy_queue"))
-    db_session.add(_machine("m2", "destroy_queue"))
-    await db_session.commit()
-
-    svc = MagicMock()
-    svc.destroy_machine = AsyncMock()
-
-    await _run_destroy_processor_once(session_factory, svc)
-
-    # Only one should have been processed
-    svc.destroy_machine.assert_called_once()
+    svc.destroy_machine.assert_awaited_once()
+    assert sleeps == [destroy_processor.INTERVAL_SECONDS]
