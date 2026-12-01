@@ -263,20 +263,22 @@ async def test_warms_cold_machines(db_session, session_factory):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_no_config_uses_defaults(db_session, session_factory):
-    """No pool_config row → uses settings defaults, doesn't crash."""
+async def test_no_config_creates_nothing(db_session, session_factory, caplog):
+    """No pool_config row: nothing is created (the pause check requires the
+    row, like the shared lock does), an error is logged, and no machine is
+    registered. Two cycles, as the reviewer ran them."""
+    import logging
+
     svc = _creation_svc(
         AsyncMock(return_value={"id": "m1", "private_ip": "fdaa::1"})
     )
 
-    # This should not crash even with no PoolConfig
-    await _run_replenisher_once(session_factory, svc)
+    with caplog.at_level(logging.ERROR):
+        await _run_replenisher_once(session_factory, svc)
+        await _run_replenisher_once(session_factory, svc)
 
-    # Should try to create machines based on default settings
-    assert svc.create_machine.called
-    # With no pool_config row the registration fails closed (the shared lock
-    # raises, as pool stop's does): nothing is registered, the machine is
-    # left on Fly for the watcher's orphan adoption, and no set-up is sent.
+    svc.create_machine.assert_not_called()
+    assert any("pool_config" in r.getMessage() for r in caplog.records)
     assert await list_machines(db_session) == []
     svc.stop_machine.assert_not_called()
     svc.update_machine.assert_not_called()

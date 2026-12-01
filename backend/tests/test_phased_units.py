@@ -786,3 +786,35 @@ async def test_fly_phase_sends_when_the_claim_holds(factory):
 
     assert await phases.fly_phase(factory, "m1", "stopping", 1, call) is True
     call.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Metadata is best effort when only its time budget runs out
+# ---------------------------------------------------------------------------
+
+
+async def test_a_metadata_write_refused_for_lack_of_time_still_answers_the_session(
+    factory, monkeypatch
+):
+    """The claim still holds but its window has run out before the metadata:
+    not a takeover, so the session is handed out (the metadata is best
+    effort). A takeover would fail the allocation (pg tests)."""
+    await commit(factory, machine("m1", "hot"))
+    svc = flow_service()
+    real = phases.claim_window
+    seen = []
+
+    async def window_gone_after_the_uncordon(session_factory, claim, limit):
+        seen.append(1)
+        if len(seen) == 1:
+            return await real(session_factory, claim, limit)
+        return None
+
+    monkeypatch.setattr(phases, "claim_window", window_gone_after_the_uncordon)
+
+    view = await make_pm(svc, factory).create_session(ttl=300, api_key="k")
+
+    assert view["status"] == "live"
+    svc.uncordon.assert_awaited_once()
+    svc.set_metadata.assert_not_called()
+    assert (await row(factory, "m1")).pool == states.ASSIGNED

@@ -626,7 +626,9 @@ async def test_registration_taken_over_between_the_uncordon_and_the_metadata(
         released = await pm.release_session(session_id)
         assert released.machine == machine_flows.COLD
         gate.open()
-        await asyncio.wait_for(request, DEFAULT_TIMEOUT)
+        # The session was ended by the release: it is not handed out.
+        with pytest.raises(pool_manager.AllocationFailed, match="taken over"):
+            await asyncio.wait_for(request, DEFAULT_TIMEOUT)
     finally:
         request.cancel()
 
@@ -1622,6 +1624,7 @@ async def test_a_persistent_uncordon_failure_ends_the_session_stops_the_machine_
     response = await api.post("/sessions", json={"ttl": 300}, headers=KEY)
 
     assert response.status_code == 502
+    assert "the session was ended and its machine stopped" in response.json()["detail"]
     assert rec.names.count("uncordon") == 3
     assert "set_metadata" not in rec.names
     # The machine was released through the normal flow: cordon, stop, poll.
@@ -1739,41 +1742,33 @@ async def test_the_sweep_leaves_a_healthy_bound_session_alone(pg_seed, pg_sessio
     assert await _events(pg_sessions, "session_lost") == 0
 
 
-async def test_a_sweep_racing_a_normal_release_does_not_end_the_session_twice(
+async def test_a_sweep_racing_a_normal_release_skips_the_held_session_and_ends_it_once(
     pg_seed, pg_sessions, pm, rec, monkeypatch
 ):
     """An unbound live session is released normally; held after the release's
-    UPDATE, with the session lock. The sweep (it listed the session) waits on
-    the lock and, after the release commits, finds the session ended."""
+    UPDATE, with the session lock. The sweep (it listed the session) skips
+    the held row at once instead of waiting, and the release ends it: one
+    session_released, no session_lost."""
     await pg_seed(make_machine("m_x", pool="cold"), _live("s_x", "m_x"))
     gate = Gate()
-    release_pids: list[int] = []
-    sweep_pids: list[int] = []
     monkeypatch.setattr(
         ops, "record_pool_event", gated(ops.record_pool_event, after=gate)
     )
-    releaser = PoolManager(
-        rec.svc, MagicMock(), ProxyService(rec.svc),
-        session_factory=recording_factory(pg_sessions, release_pids),
-    )
+    releaser = PoolManager(rec.svc, MagicMock(), ProxyService(rec.svc), session_factory=pg_sessions)
+    loop = asyncio.get_running_loop()
 
     release = asyncio.create_task(releaser.release_session("s_x"))
-    sweep = None
     try:
         await gate.reached()
-        sweep = asyncio.create_task(
-            dead_watcher.sweep_unbound_sessions(recording_factory(pg_sessions, sweep_pids))
-        )
-        await wait_until_blocked(pg_sessions, sweep, sweep_pids, release_pids[-1])
+        started = loop.time()
+        ended = await asyncio.wait_for(dead_watcher.sweep_unbound_sessions(pg_sessions), 3)
+        assert loop.time() - started < 1.5
+        assert ended == []
         gate.open()
         await asyncio.wait_for(release, DEFAULT_TIMEOUT)
-        ended = await asyncio.wait_for(sweep, DEFAULT_TIMEOUT)
     finally:
         release.cancel()
-        if sweep is not None:
-            sweep.cancel()
 
-    assert ended == []
     assert (await _session(pg_sessions, "s_x")).status == "released"
     assert await _events(pg_sessions, "session_released") == 1
     assert await _events(pg_sessions, "session_lost") == 0
@@ -1900,17 +1895,290 @@ async def test_an_allocation_fails_closed_when_the_configuration_row_is_missing(
     assert rec.calls == []
 
 
-async def test_the_replenisher_registers_nothing_when_the_configuration_row_is_missing(
-    pg_sessions, rec
+async def test_the_replenisher_creates_nothing_when_the_configuration_row_is_missing(
+    pg_sessions, rec, caplog
 ):
+    """Two cycles: the pause check requires the row, so no Fly create goes
+    out (it would be an orphan: registration fails closed too), an error is
+    logged, and no machine row exists."""
     async with pg_sessions() as db:
         await db.execute(PoolConfig.__table__.delete())
         await db.commit()
 
     with pytest.raises(RuntimeError, match="pool_config"):
         await replenisher.create_machine(pg_sessions, rec.svc, "iad", "img:1")
+    caplog.set_level(logging.ERROR)
+    await replenisher.run_once(rec.svc, pg_sessions)
+    await replenisher.run_once(rec.svc, pg_sessions)
 
-    # The machine exists on Fly and is left for the watcher's orphan adoption.
-    assert rec.names == ["create_machine"]
+    assert rec.calls == []
     async with pg_sessions() as db:
         assert await db.scalar(select(func.count()).select_from(Machine)) == 0
+
+
+# ===========================================================================
+# Fixup 2
+# ===========================================================================
+
+
+async def _always_fail(*args, **kwargs):
+    raise RuntimeError("Fly refuses")
+
+
+@pytest.fixture
+def quick_cleanup(monkeypatch):
+    """A short pause between clean-up attempts and a short lock wait for the
+    pool manager's own transactions (not phase 3 of a stop, which passes the
+    time it has left)."""
+    monkeypatch.setattr(pool_manager, "CLEANUP_PAUSE_SECONDS", 0.3)
+    monkeypatch.setattr(
+        ops, "set_lock_timeout", functools.partial(ops.set_lock_timeout, timeout=SHORT)
+    )
+
+
+async def _hold_session_from_the_first_uncordon(pg_sessions, rec, holder, release_after=None):
+    """The first uncordon attempt takes the session row FOR UPDATE on
+    ``holder`` (another connection) and, if ``release_after`` is given, lets
+    go of it that many seconds later; every attempt then fails."""
+    first = []
+
+    async def hook(*args, **kwargs):
+        if not first:
+            first.append(1)
+            (session_id,) = await _live_session_ids(pg_sessions)
+            await holder.execute(lock_session_row(session_id))
+            if release_after is not None:
+
+                async def let_go():
+                    await asyncio.sleep(release_after)
+                    await holder.rollback()
+
+                first.append(asyncio.create_task(let_go()))
+        raise RuntimeError("Fly refuses")
+
+    rec.hooks["uncordon"] = hook
+    return first
+
+
+# --- 1. A failed allocation's clean-up ---
+
+
+async def test_a_failed_allocation_whose_session_cannot_be_ended_says_so(
+    pg_seed, pg_sessions, api, rec, no_backoff, quick_cleanup, caplog
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    caplog.set_level(logging.ERROR)
+    holder = pg_sessions()
+    await holder.__aenter__()
+    try:
+        await _hold_session_from_the_first_uncordon(pg_sessions, rec, holder)
+        response = await asyncio.wait_for(
+            api.post("/sessions", json={"ttl": 300}, headers=KEY), 15
+        )
+    finally:
+        await holder.rollback()
+        await holder.__aexit__(None, None, None)
+
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert "could not be ended" in detail and "expires at" in detail
+    assert "was ended" not in detail
+    # Still live and bound: it holds the machine until its TTL.
+    (session_id,) = await _live_session_ids(pg_sessions)
+    assert (await _machine(pg_sessions, "m1")).pool == "assigned"
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(session_id in e and "m1" in e for e in errors), errors
+
+
+async def test_a_failed_allocations_cleanup_is_retried_when_the_row_is_freed_between_attempts(
+    pg_seed, pg_sessions, pm, rec, no_backoff, quick_cleanup
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    holder = pg_sessions()
+    await holder.__aenter__()
+    try:
+        first = await _hold_session_from_the_first_uncordon(
+            pg_sessions, rec, holder, release_after=0.45
+        )
+        with pytest.raises(pool_manager.AllocationFailed) as failed:
+            await asyncio.wait_for(pm.create_session(ttl=600, api_key="k"), 15)
+        await first[1]
+    finally:
+        await holder.__aexit__(None, None, None)
+
+    assert "the session was ended and its machine stopped" in str(failed.value), str(failed.value)
+    async with pg_sessions() as db:
+        session = (await db.scalars(select(Session))).one()
+    assert (session.status, session.release_reason) == ("released", "allocation_failed")
+    assert rec.names[-3:] == ["cordon", "stop_machine", "find_machine"]
+    assert (await _machine(pg_sessions, "m1")).pool == "cold"
+
+
+async def test_a_database_error_in_the_cleanup_is_not_retried_and_is_reported_honestly(
+    pg_seed, pg_sessions, pm, rec, no_backoff, quick_cleanup, caplog, monkeypatch
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    rec.hooks["uncordon"] = _always_fail
+    attempts = []
+
+    async def broken(*args, **kwargs):
+        attempts.append(1)
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(ops, "lock_session", broken)
+    caplog.set_level(logging.ERROR)
+
+    with pytest.raises(pool_manager.AllocationFailed) as failed:
+        await pm.create_session(ttl=600, api_key="k")
+
+    assert len(attempts) == 1
+    assert "could not be ended" in str(failed.value)
+    assert "was ended" not in str(failed.value)
+    assert len(await _live_session_ids(pg_sessions)) == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("database went away" in e for e in errors), errors
+
+
+# --- 2. Release phase 3 runs under the limit ---
+
+
+async def test_a_slow_phase_three_is_cut_off_at_the_release_limit(
+    assigned, pg_engine, pg_sessions, pm, rec, monkeypatch
+):
+    from sqlalchemy import text
+
+    monkeypatch.setattr(machine_flows, "RELEASE_LIMIT_SECONDS", 0.7)
+    monkeypatch.setattr(machine_flows, "_PHASE3_RESERVE_SECONDS", 0.3)
+    real = machine_flows.transition_machine
+
+    async def slow(db, *args, **kwargs):
+        await db.execute(text("select pg_sleep(1.1)"))
+        return await real(db, *args, **kwargs)
+
+    monkeypatch.setattr(machine_flows, "transition_machine", slow)
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    result = await asyncio.wait_for(pm.release_session("s1"), 5)
+    elapsed = loop.time() - started
+
+    assert result.outcome == RELEASED
+    assert elapsed < 1.05, elapsed
+    assert (await _machine(pg_sessions, "m1")).pool in ("cold", "stopping")
+    assert (await _session(pg_sessions, "s1")).status == "released"
+    await asyncio.sleep(0.3)
+    assert pg_engine.pool.checkedout() == 0
+    async with pg_sessions() as db:
+        idle = await db.scalar(
+            text(
+                "select count(*) from pg_stat_activity where datname = current_database() "
+                "and state like 'idle in transaction%' and pid <> pg_backend_pid()"
+            )
+        )
+    assert idle == 0
+
+
+# --- 3. A takeover seen during registration ---
+
+
+async def test_a_replacement_session_keeps_its_machine_when_the_first_request_is_taken_over(
+    pg_seed, pg_sessions, pm, rec
+):
+    """The reviewer's schedule: the uncordon is in flight; the session is
+    released and a new request takes the same machine. The first request
+    answers 502 and sends nothing further to the replacement's machine."""
+    await pg_seed(make_machine("m1", pool="hot"))
+    gate = Gate()
+    calls = []
+
+    async def gate_the_first(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            await gate.wait()
+
+    rec.hooks["uncordon"] = gate_the_first
+
+    first = asyncio.create_task(pm.create_session(ttl=600, api_key="k"))
+    try:
+        await gate.reached()
+        (first_id,) = await _live_session_ids(pg_sessions)
+        await pm.release_session(first_id)
+        second = await pm.create_session(ttl=600, api_key="k")
+        gate.open()
+        with pytest.raises(pool_manager.AllocationFailed) as failed:
+            await asyncio.wait_for(first, DEFAULT_TIMEOUT)
+    finally:
+        first.cancel()
+
+    assert second["id"] != first_id and second["machine_id"] == "m1"
+    # Cleaned up honestly: the first session had already been ended.
+    assert "taken over" in str(failed.value) and "already been ended" in str(failed.value)
+    # Metadata was written only for the replacement session.
+    written = [c[1] for c in rec.calls if c[0] == "set_metadata" and c[1][1] == "session_id"]
+    assert [w[2] for w in written] == [second["id"]]
+    machine = await _machine(pg_sessions, "m1")
+    assert (machine.pool, machine.session_id) == ("assigned", second["id"])
+    assert await _live_session_ids(pg_sessions) == [second["id"]]
+
+
+async def test_a_takeover_during_the_last_metadata_write_fails_the_allocation(
+    pg_seed, pg_sessions, pm, rec
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    gate = Gate()
+    writes = []
+
+    async def gate_the_last(*args):
+        writes.append(args)
+        if len(writes) == 2:
+            await gate.wait()
+
+    rec.hooks["set_metadata"] = gate_the_last
+
+    request = asyncio.create_task(pm.create_session(ttl=600, api_key="k"))
+    try:
+        await gate.reached()
+        await _take_over(pg_sessions, "m1", states.ASSIGNED)
+        gate.open()
+        with pytest.raises(pool_manager.AllocationFailed) as failed:
+            await asyncio.wait_for(request, DEFAULT_TIMEOUT)
+    finally:
+        request.cancel()
+
+    assert "taken over" in str(failed.value)
+    # The clean-up ended the session; the machine had already moved on.
+    assert "the session was ended; its machine had already moved on" in str(failed.value)
+    assert await _live_session_ids(pg_sessions) == []
+    assert (await _machine(pg_sessions, "m1")).pool == "destroy_queue"
+
+
+# --- 5. The sweep skips rows another transaction holds ---
+
+
+async def test_a_held_candidate_does_not_delay_the_rest_of_the_watcher_pass(
+    pg_seed, pg_sessions
+):
+    await pg_seed(
+        make_machine("m_a", pool="cold"),
+        make_machine("m_b", pool="cold"),
+        _live("s_a", "m_a"),
+        _live("s_b", "m_b"),
+    )
+    svc = fly_service([fly("m_a", "stopped"), fly("m_b", "stopped")])
+    loop = asyncio.get_running_loop()
+
+    async with holding(pg_sessions, lock_session_row("s_a")):
+        started = loop.time()
+        await asyncio.wait_for(dead_watcher.run_once(svc, pg_sessions), 10)
+        elapsed = loop.time() - started
+
+        # Far under the 5s lock timeout: it did not wait.
+        assert elapsed < 1.5, elapsed
+        assert (await _session(pg_sessions, "s_b")).release_reason == "unbound"
+        assert (await _session(pg_sessions, "s_a")).status == "live"
+        svc.list_machines.assert_awaited()
+
+    await dead_watcher.run_once(svc, pg_sessions)
+
+    ended = await _session(pg_sessions, "s_a")
+    assert (ended.status, ended.release_reason) == ("lost", "unbound")
