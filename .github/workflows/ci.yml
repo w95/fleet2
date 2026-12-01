@@ -139,19 +139,11 @@ jobs:
           print("dashboard served at /")
           '
 
-      # The release command needs the Alembic files in the image. Resolving
-      # the revision history needs no database.
-      - name: Check the image carries the migrations
-        run: |
-          docker run --rm --network none fleet-control:ci python -c '
-          from alembic.script import ScriptDirectory
-          from app.db.migrate import alembic_config, baseline_metadata
-          script = ScriptDirectory.from_config(alembic_config("postgresql+asyncpg://unused/x"))
-          heads = script.get_heads()
-          assert len(heads) == 1, heads
-          assert len(baseline_metadata(script).tables) == 7
-          print("migrations in image, head", heads[0])
-          '
+      # The real release command from the built image, against a throwaway
+      # Postgres container: the first run must create the schema, the second
+      # must find nothing to do and change nothing.
+      - name: Run the release command from the image
+        run: .github/scripts/check-release-command.sh fleet-control:ci
 
       - name: Build proxy image
         run: docker build -t fleet-proxy:ci proxy
