@@ -46,8 +46,8 @@ from app.db.operations import (
 )
 from app.services.machine_service import MachineService
 from app.services.proxy_service import ProxyService
+from app.workers import phases
 from app.workers.phases import (
-    STOP_POLL_SECONDS,
     STOPPED,
     Claim,
     FlyCallFailed,
@@ -147,14 +147,15 @@ async def stop_claimed(
     claim: Claim,
     *,
     reason: str,
-    poll_seconds: float = STOP_POLL_SECONDS,
+    poll_seconds: float | None = None,
 ) -> str:
     """Phases 2 and 3 of a release or an admin stop, for a claim in
     ``stopping``.
 
     Phase 2: cordon, then stop with the kill timeout, each re-checked
     immediately before it is sent. Then read the machine until Fly reports
-    it stopped, for at most ``poll_seconds``. The mutations are sent while the
+    it stopped, for at most ``poll_seconds`` (``phases.STOP_POLL_SECONDS`` by
+    default). The mutations are sent while the
     claim is young; the poll is a read and may outlast the claim's deadline.
 
     Phase 3: ``stopping → cold``, guarded on the claim's generation, only when
@@ -170,6 +171,9 @@ async def stop_claimed(
     logged and the row is left ``stopping``. A re-check that cannot be made
     sends nothing.
     """
+    if poll_seconds is None:
+        # Read at call time, not at import, so it can be patched.
+        poll_seconds = phases.STOP_POLL_SECONDS
     try:
         return await _stop_claimed(session_factory, machine_svc, claim, reason, poll_seconds)
     except Exception as e:
