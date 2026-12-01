@@ -39,8 +39,8 @@ class ProxyService:
         self, machine_id: str, session_id: str
     ) -> None:
         """Uncordon machine and set session metadata, with no claim
-        re-check. The application registers through
-        ``machine_flows.register_traffic`` instead."""
+        re-check. Kept for the integration tests; the application never
+        calls it: it registers through ``machine_flows.register_traffic``."""
         for name, call in self.registration_steps(machine_id, session_id):
             try:
                 await call()
@@ -48,7 +48,9 @@ class ProxyService:
                 logger.warning(f"Failed to {name} {machine_id}: {e}")
 
     async def unregister_session(self, machine_id: str) -> None:
-        """Cordon machine and clear session metadata."""
+        """Cordon machine and clear session metadata, with no claim
+        re-check. Kept for the integration tests; the application never
+        calls it: a release cordons through ``machine_flows.stop_claimed``."""
         try:
             await self.machine_svc.cordon(machine_id)
         except Exception as e:

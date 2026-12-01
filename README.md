@@ -294,8 +294,10 @@ fleet2/
 │   ├── tests/
 │   │   ├── conftest.py            # Fixtures (in-memory SQLite, mocks)
 │   │   ├── pg/                    # Postgres tier: fixtures, safety guard, interleaving helpers
-│   │   ├── test_operations.py     # DB operation tests (15 tests)
+│   │   ├── test_operations.py     # DB operation tests (24 tests)
 │   │   ├── test_pool_manager.py   # Pool manager logic tests
+│   │   ├── test_phased_units.py   # Three-phase flows: cold-start retry and budget, release poll, expiry, routes (46 tests)
+│   │   ├── test_replenisher_flows.py # Replenisher sizing, creation and warm-up phases (20 tests)
 │   │   ├── test_api.py            # API endpoint tests
 │   │   ├── test_machine_service.py # Machine service tests
 │   │   ├── test_dead_watcher.py   # Dead watcher reconcile table, deadline, claims, orphans (420 tests)
