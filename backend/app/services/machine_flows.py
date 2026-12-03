@@ -53,10 +53,12 @@ from app.services.proxy_service import ProxyService
 from app.workers import phases
 from app.workers.phases import (
     STOPPED,
+    LOST,
+    UNKNOWN,
     Claim,
     FlyCallFailed,
     SessionFactory,
-    claim_holds,
+    claim_status,
     claimed_call,
     poll_until_stopped,
     start_and_wait,
@@ -144,6 +146,9 @@ async def start_claimed(
 COLD = "cold"  # Fly reported the machine stopped and the row is now cold
 STOPPING = "stopping"  # left stopping: the stop failed, was not confirmed, or time ran out
 TAKEN_OVER = "taken_over"  # the claim no longer held; nothing more was sent
+# Fly reported the machine stopped, but phase 3 was cut off or failed, and
+# may or may not have committed: the row is cold or still stopping.
+UNCONFIRMED = "unconfirmed"
 
 # The whole of a release after its phase 1 commit (phases 2 and 3) ends
 # within this many seconds. Cordon (up to 10s at the HTTP client), stop (up
@@ -250,13 +255,15 @@ async def _stop_claimed(
     try:
         async with asyncio.timeout_at(deadline):
             return await _mark_cold(session_factory, claim, reason, left)
-    except TimeoutError:
+    except Exception as e:
+        # Cut off by the limit, or a database error: either may have come
+        # after the commit landed, so the outcome is not known.
         logger.warning(
-            f"Machine {machine_id} stopped, but marking it cold reached the "
-            f"release's {RELEASE_LIMIT_SECONDS}s limit; it is cold if that "
-            f"commit landed, else stopping until the dead watcher reconciles it"
+            f"Machine {machine_id} stopped, but marking it cold did not finish "
+            f"({e!r}); it is cold if that commit landed, else stopping until "
+            f"the dead watcher reconciles it"
         )
-        return STOPPING
+        return UNCONFIRMED
 
 
 async def _mark_cold(session_factory, claim, reason, left) -> str:
@@ -352,17 +359,18 @@ async def register_traffic(
     The uncordon is required: it is tried up to ``UNCORDON_ATTEMPTS`` times,
     each attempt re-checked against the assignment's claim (so it also stays
     inside the claim's deadline). A re-check that refuses is classified with
-    ``claim_holds``: a claim taken over (state or generation changed) is
-    ``TAKEN_OVER``; a claim that still holds but has no time left is
-    ``NOT_ROUTABLE``, as are an uncordon that failed every attempt and a
-    re-check that could not be made.
+    ``claim_status``: a claim a read shows taken over is ``TAKEN_OVER``;
+    otherwise (no time left, or the claim could not be read) the uncordon
+    was not sent and the outcome is ``NOT_ROUTABLE``, as it is for an
+    uncordon that failed every attempt or a re-check that could not be made.
 
     The metadata writes after it are best effort: each is re-checked, a
-    failure or a lapsed time budget is logged and ends them, but a claim
-    found taken over at any point, including a final check after the last
-    write, makes the result ``TAKEN_OVER``: the session has been ended by
-    whoever took the machine, and nothing more is sent to it. Never raises
-    an ``Exception``: the session is already committed.
+    failure, a lapsed time budget or an unreadable claim is logged and ends
+    them, but a claim a read shows taken over at any point, including a
+    final check after the last write, makes the result ``TAKEN_OVER``: the
+    session has been ended by whoever took the machine, and nothing more is
+    sent to it. A claim that cannot be read is never taken for lost. Never
+    raises an ``Exception``: the session is already committed.
     """
     (name, uncordon), *metadata = proxy_svc.registration_steps(
         claim.machine_id, session_id
@@ -400,38 +408,37 @@ async def register_traffic(
             )
             return READY
     # Confirm the assignment survived the writes before the session is
-    # handed out.
-    try:
-        if not await claim_holds(session_factory, claim):
-            logger.warning(
-                f"Machine {claim.machine_id} was taken over during registration"
-            )
-            return TAKEN_OVER
-    except Exception as e:
+    # handed out. Only a read that shows it lost fails the allocation: the
+    # uncordon succeeded, so an assignment that cannot be read is
+    # unconfirmed, not lost, and the session is handed out with a warning.
+    status = await claim_status(session_factory, claim)
+    if status == LOST:
+        logger.warning(f"Machine {claim.machine_id} was taken over during registration")
+        return TAKEN_OVER
+    if status == UNKNOWN:
         logger.warning(
-            f"Could not confirm machine {claim.machine_id} after registration ({e!r})"
+            f"Could not confirm machine {claim.machine_id} after registration; "
+            f"its uncordon succeeded, so session {session_id} is handed out"
         )
-        return NOT_ROUTABLE
     return READY
 
 
-async def _refused(session_factory, claim, name, if_still_held: str) -> str:
-    """A re-check before ``name`` refused. ``TAKEN_OVER`` if the claim no
-    longer holds; otherwise its time budget ran out, and the outcome is
-    ``if_still_held``. A failed read counts as not routable."""
-    try:
-        held = await claim_holds(session_factory, claim)
-    except Exception as e:
-        logger.warning(f"Could not read machine {claim.machine_id} ({e!r})")
-        return NOT_ROUTABLE
-    if not held:
+async def _refused(session_factory, claim, name, if_not_lost: str) -> str:
+    """A re-check before ``name`` refused, so nothing was sent. ``TAKEN_OVER``
+    only if a read shows the claim lost. Otherwise (its time budget ran out,
+    or the claim could not be read) the outcome is ``if_not_lost``: before
+    the uncordon that is ``NOT_ROUTABLE``, since the machine was not made
+    routable; before a metadata write, after the uncordon succeeded, it is
+    ``READY``."""
+    status = await claim_status(session_factory, claim)
+    if status == LOST:
         logger.warning(
             f"Machine {claim.machine_id} was taken over before {name}; "
             f"nothing more is sent to it"
         )
         return TAKEN_OVER
     logger.info(
-        f"Machine {claim.machine_id}: no time left in the assignment's window "
-        f"before {name}"
+        f"Machine {claim.machine_id}: re-check refused before {name} and the "
+        f"claim is {status}; nothing sent"
     )
-    return if_still_held
+    return if_not_lost

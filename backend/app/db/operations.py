@@ -106,6 +106,14 @@ def _dialect(db: AsyncSession) -> str:
     return db.get_bind().dialect.name
 
 
+async def set_statement_timeout(db: AsyncSession, timeout: str) -> None:
+    """Bound every statement of the current transaction (``SET LOCAL``),
+    on Postgres; nothing on SQLite. A statement that runs out is cancelled
+    and the transaction must be rolled back."""
+    if _dialect(db) == "postgresql":
+        await db.execute(text(f"SET LOCAL statement_timeout = '{timeout}'"))
+
+
 async def set_lock_timeout(db: AsyncSession, timeout: str = LOCK_TIMEOUT) -> None:
     """Bound every lock wait of the current transaction (``SET LOCAL``).
 

@@ -38,7 +38,7 @@ from app.models.api import (
 )
 from app.routers.sessions import release_response
 from app.services.machine_flows import COLD as STOPPED_COLD
-from app.services.machine_flows import STOPPING, TAKEN_OVER, PoolPaused
+from app.services.machine_flows import STOPPING, TAKEN_OVER, UNCONFIRMED, PoolPaused
 from app.services.machine_service import MachineService
 from app.services.pool_manager import (
     ADMIN_DESTROY_FROM,
@@ -176,7 +176,13 @@ _ADMIN_REFUSALS = (MachineNotFound, WrongState, StartFailed, LockBusy, PoolPause
 # What an admin stop reports: confirmed stopped (now cold), still stopping
 # when the poll bound was reached or the stop failed (the dead watcher
 # finishes it), or taken over by another actor before a Fly call was sent.
-_STOP_STATUS = {STOPPED_COLD: "stopped", STOPPING: "stopping", TAKEN_OVER: "taken_over"}
+_STOP_STATUS = {
+    STOPPED_COLD: "stopped",
+    STOPPING: "stopping",
+    TAKEN_OVER: "taken_over",
+    # Stopped on Fly; whether the row was marked cold is not known.
+    UNCONFIRMED: "unconfirmed",
+}
 
 
 def _require_pool_manager() -> PoolManager:

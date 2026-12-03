@@ -33,6 +33,7 @@ from app.services.machine_flows import (
     READY,
     STOPPING,
     TAKEN_OVER,
+    UNCONFIRMED,
     PoolPaused,
     register_traffic,
     release_deadline,
@@ -289,6 +290,8 @@ class PoolManager:
                         COLD: " and its machine stopped",
                         STOPPING: "; its machine is stopping",
                         TAKEN_OVER: "; its machine was taken over before it was stopped",
+                        UNCONFIRMED: "; its machine was stopped, but whether it was "
+                        "marked cold could not be confirmed",
                         None: "; its machine had already moved on",
                     }.get(result.machine, "")
                 if result.outcome == ALREADY_ENDED:

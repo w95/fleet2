@@ -38,7 +38,12 @@ from typing import NamedTuple, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.operations import read_claim, read_machine_state
+from app.db.operations import (
+    read_claim,
+    read_machine_state,
+    set_lock_timeout,
+    set_statement_timeout,
+)
 from app.services.machine_service import MachineService
 
 logger = logging.getLogger(__name__)
@@ -86,15 +91,47 @@ async def claim_time_left(
     return left if left > 0 else None
 
 
-async def claim_holds(session_factory: SessionFactory, claim: "Claim") -> bool:
+# Outcomes of ``claim_status``.
+HOLDS = "holds"  # the row has the claim's state and generation
+LOST = "lost"  # a read showed another state or generation, or no row
+UNKNOWN = "unknown"  # the row could not be read: neither held nor lost
+
+# Bounds on one ``claim_status`` read: in the database (statement and lock
+# waits) and, around it, in the application.
+CLAIM_READ_DB_TIMEOUT = "2s"
+CLAIM_READ_SECONDS = 3.0
+
+
+async def claim_status(session_factory: SessionFactory, claim: "Claim") -> str:
     """Whether the committed row still has the claim's state and generation,
-    whatever its age. Tells a claim that was taken over (False) from one
-    whose time budget ran out (True), where ``claim_window`` returns None for
-    both. Read in its own short transaction, without locking."""
-    async with session_factory() as db:
-        found = await read_machine_state(db, claim.machine_id)
-        await db.rollback()
-    return found == (claim.state, claim.generation)
+    whatever its age: ``HOLDS``, ``LOST`` or ``UNKNOWN``. Tells a claim that
+    was taken over from one whose time budget ran out, where
+    ``claim_window`` returns None for both.
+
+    Read in its own short transaction, without locking, bounded in the
+    database (statement and lock timeouts, ``CLAIM_READ_DB_TIMEOUT``, so a
+    table lock such as a migration's cannot hold it) and by
+    ``CLAIM_READ_SECONDS`` around it. A read that fails or runs out is
+    retried once; if it fails again the answer is ``UNKNOWN``. Only a read
+    that shows another state or generation is ``LOST``: a caller must never
+    take "could not read" for "taken over". Never raises an ``Exception``.
+    """
+    for attempt in (1, 2):
+        try:
+            async with asyncio.timeout(CLAIM_READ_SECONDS):
+                async with session_factory() as db:
+                    await set_statement_timeout(db, CLAIM_READ_DB_TIMEOUT)
+                    await set_lock_timeout(db, CLAIM_READ_DB_TIMEOUT)
+                    found = await read_machine_state(db, claim.machine_id)
+                    await db.rollback()
+        except Exception as e:
+            logger.warning(
+                f"Could not read machine {claim.machine_id} to check its claim "
+                f"(attempt {attempt} of 2): {e!r}"
+            )
+            continue
+        return HOLDS if found == (claim.state, claim.generation) else LOST
+    return UNKNOWN
 
 
 async def fly_phase(
