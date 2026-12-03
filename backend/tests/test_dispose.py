@@ -155,10 +155,38 @@ async def test_tracking_records_open_connections_and_drops_closed_ones(tmp_path)
                 await db.execute(text("SELECT 1"))
                 assert len([r for r in records if r.dbapi_connection is not None]) == 1
             await engine.dispose()
-        # Records of closed connections do not pile up.
-        assert len(records) == 1
+        # Records of closed connections do not pile up (they may already
+        # be gone: the registry holds them weakly).
+        assert len(records) <= 1
     finally:
         await engine.dispose()
+
+
+async def test_a_tracked_engine_is_freed_once_disposed_and_dropped(tmp_path):
+    """The registry must not keep an engine alive: a record holds its pool
+    and the pool holds the engine, so strong references from the registry
+    would retain every engine ever tracked, with its pool and records."""
+    import gc
+    import weakref
+
+    engine = await file_engine(tmp_path / "freed.db")
+    # file_engine opened a connection before tracking; start from an empty
+    # pool so the connection below goes through the tracked "connect" event.
+    await engine.dispose()
+    track_connections(engine)
+    async with sessions_for(engine)() as db:
+        await db.execute(text("SELECT 1"))
+    assert len(db_engine._records[engine.sync_engine]) == 1  # it was tracked
+    assert await dispose_within(engine) is True
+
+    sync_ref = weakref.ref(engine.sync_engine)
+    pool_ref = weakref.ref(engine.sync_engine.pool)
+    del engine, db
+    for _ in range(3):
+        gc.collect()
+
+    assert sync_ref() is None
+    assert pool_ref() is None
 
 
 async def test_the_lifespan_shutdown_is_bounded_when_dispose_never_returns(

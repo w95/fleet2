@@ -23,8 +23,14 @@ DISPOSE_SECONDS = 5.0
 DISPOSE_GRACE_SECONDS = 1.0
 
 # The connection records each tracked engine has opened (see
-# ``track_connections``), by sync engine.
-_records: "weakref.WeakKeyDictionary[object, set]" = weakref.WeakKeyDictionary()
+# ``track_connections``), by sync engine. Both levels are weak: a record
+# holds its pool, and the pool holds the engine, so a strong set here would
+# keep a disposed engine, its pool and its records alive for ever. While a
+# connection is idle, checked out or closing, SQLAlchemy itself holds its
+# record, which is the only time ``dispose_within`` needs it.
+_records: "weakref.WeakKeyDictionary[object, weakref.WeakSet]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def track_connections(engine: AsyncEngine) -> None:
@@ -33,7 +39,7 @@ def track_connections(engine: AsyncEngine) -> None:
     not, including one the pool is in the middle of closing. Records whose
     connection is closed are dropped at each new connection, so the set
     stays as small as the pool."""
-    records: set = set()
+    records: weakref.WeakSet = weakref.WeakSet()
     _records[engine.sync_engine] = records
 
     @event.listens_for(engine.sync_engine, "connect")
