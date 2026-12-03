@@ -12,6 +12,7 @@ Fleet is a control plane that manages a pool of on-demand [Steel Browser](https:
   - [Machine Lifecycle](#machine-lifecycle)
   - [Session Flow](#session-flow)
   - [Background Workers](#background-workers)
+  - [Multiple Control-Plane Instances](#multiple-control-plane-instances)
   - [Pool Strategy](#pool-strategy)
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
@@ -205,6 +206,19 @@ Dead watcher reconcile table. The Fly column is what a fresh read of the machine
 | `assigned` | stopped / stopping / gone / health critical | `cold` / `stopping` / `destroyed` / `destroy_queue`, session `lost` |
 | no row | `browser-*`, created over 60s ago, not destroying or destroyed, confirmed by a read by ID | adopt: insert a `destroy_queue` row for the ID (or requeue a `destroyed` row) for the destroy processor; any other existing row means it is not an orphan. A 404 or failed read, or a missing or unreadable `created_at`, means skip. The watcher never asks Fly to change an orphan |
 
+### Multiple Control-Plane Instances
+
+More than one control-plane instance can run against one database. Every instance serves the whole API; only the instance holding the worker lease runs the four background workers (`backend/app/workers/leader.py`). The lease does not make the pool correct: every Fly mutation a worker makes is already claimed in the database and re-checked before it is sent, so two workers cannot both act on one machine. It stops duplicate work, such as two replenishers counting the pool and both creating machines. So the rule for doubt is simple: an instance that is not sure it leads does nothing, and the work waits for whoever does.
+
+- **The lease** is the `worker_leases` row named `workers`. Its `holder` is the Fly machine ID (the hostname locally) plus a random suffix chosen when the process starts, so two processes on one machine are distinct. Each instance tries every 10 seconds to take or renew it with one statement: insert the row, or update it when it has expired or is already this holder's, and learn from the statement whether it holds it. The lease lasts 30 seconds by the database clock, and every comparison of `expires_at` uses the database clock.
+- **Local deadline.** An instance leads only until a local monotonic deadline: the moment its last successful attempt began, plus 30 seconds, minus a 5-second margin. A slow answer shortens leadership; it never extends it. An attempt that fails (an error, a timeout, a lock wait that runs out, a commit that does not confirm) leaves the deadline unchanged, so the instance leads until it passes and then stops, unless a later attempt succeeds first. Each attempt runs in its own transaction, bounded in the database (2-second statement and lock timeouts) and at 3 seconds in the application.
+- **Gating.** Each worker loop checks leadership at the top of every cycle and does nothing when the instance does not lead. Inside a cycle each worker asks again immediately before every Fly call: claimed mutations (through the one re-check, `claim_window`), and also the replenisher's create, the boot wait, the start and the wait after it, each read of a stop poll, the dead watcher's list and its reads by ID. Workers also ask before each step that leads to Fly calls (a creation, a warm-up claim, a release, a pop from the destroy queue, a dead-watcher repair or adoption). A cycle that loses leadership part-way begins nothing new, sends nothing more and leaves rows as they are; only the outcome of a Fly call already sent is still written (a created machine's row, a started machine moved to `hot`). In-flight rows are recovered by the next leader's dead watcher past their deadline. API requests (session creation, release, extend, the admin actions, pool stop) are never gated and behave the same on every instance: the shared flows take the check only from worker code.
+- **Seeing the leader:** `SELECT holder, expires_at FROM worker_leases WHERE name = 'workers';` (`expires_at` is UTC, database clock). An `expires_at` in the past, or no row, means nobody leads right now. Each instance logs its holder ID at start, and logs leadership gained and lost with it.
+- **Shutdown** stops admitting cycles, cancels the worker tasks, then deletes the row only if this instance still holds it, so an instance that has lost the lease cannot release another's. Another instance takes over at its next attempt, within 10 seconds. The release is bounded; if it fails, the lease expires by itself.
+- **Crash:** the workers pause until the lease expires, about 30 seconds after the last renewal, then another instance takes over at its next attempt. API requests are not affected. Machines left in flight are reconciled by the new leader's dead watcher, as after any interrupted Fly call.
+
+**Known limit.** A leader that stalls can still complete the one Fly call it had already sent when its deadline passed; nothing recalls a request Fly has accepted. The claims make that harmless for machines that have rows. What remains is one extra machine created per stale leader (its create was sent before the stall), which stays in the pool as stopped capacity, since nothing scales the pool down.
+
 ### Pool Strategy
 
 Unlike traditional cloud VMs where idle instances cost full price, Fly.io stopped machines cost nearly nothing (~$0.15/GB/month for rootfs storage). This enables an efficient two-tier pool:
@@ -282,7 +296,9 @@ fleet2/
 │   │   │   ├── replenisher.py      # Pool size maintenance (10s)
 │   │   │   ├── ttl_enforcer.py     # Session expiry enforcement (5s)
 │   │   │   ├── destroy_processor.py # Machine destruction queue (1s)
-│   │   │   └── dead_watcher.py     # Dead machine detection (15s)
+│   │   │   ├── dead_watcher.py     # Dead machine detection (15s)
+│   │   │   ├── phases.py           # Claim re-check and bounds shared by every Fly call
+│   │   │   └── leader.py           # Worker lease: which instance runs the workers
 │   │   ├── db/
 │   │   │   ├── engine.py          # SQLAlchemy async engine + session factory
 │   │   │   ├── url.py             # DATABASE_URL handling shared with Alembic
@@ -525,7 +541,7 @@ Tracks machine start times. Fields: `id`, `machine_id`, `region`, `start_request
 Single-row configuration (`id` = 1). Fields: `id`, `desired_pool_size`, `warm_pool_min`, `max_burst_size`, `default_region`, `machine_size`, `machine_memory_mb`, `browser_image`, `paused`, `updated_at`. Migration 0002 inserts the row if it is missing; see [Pool sizing and the `pool_config` row](#pool-sizing-and-the-pool_config-row).
 
 ### `worker_leases`
-Named leases for the background workers. Fields: `name` (PK), `holder`, `expires_at`. Not used yet.
+Named leases for the background workers. Fields: `name` (PK), `holder`, `expires_at` (UTC, database clock). One row, `workers`, says which control-plane instance runs the workers; see [Multiple Control-Plane Instances](#multiple-control-plane-instances).
 
 ---
 
@@ -624,6 +640,8 @@ cd proxy && fly deploy --app fleet-proxy && cd ..
 ```
 
 The state-change rework (the guarded transitions, the dead watcher and destroy queue, and the three-phase allocation, creation and release) is one deploy unit with no overlap of old and new code: stop the old instance before the new one starts. Before rolling back past it, queue every `provisioning` row for destroy (`UPDATE machines SET pool = 'destroy_queue' WHERE pool = 'provisioning'`): the older code does not know that state.
+
+The worker lease goes out the same way, with no overlap: an instance of older code runs its workers without the lease. From that deploy on, a second control-plane instance is safe (see [Multiple Control-Plane Instances](#multiple-control-plane-instances)); after a deploy, check that `worker_leases` names a holder of the new version.
 
 ### Migrations
 The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server.
