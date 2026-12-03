@@ -645,6 +645,41 @@ async def test_a_close_that_ends_in_time_is_not_terminated(
     assert "overran" not in caplog.text
 
 
+@pytest.mark.parametrize("by", ["cancel", "stop"])
+async def test_a_cancellation_while_the_close_stalls_terminates_the_connection(
+    factory, clock, stalls, monkeypatch, by
+):
+    sessions = stalls(terminable=True)
+    if by == "cancel":
+        lease = LeaderLease(sessions, holder="a", clock=clock)
+        attempt = asyncio.create_task(lease.attempt())
+    else:
+        # The renewer's attempt, cancelled by stop().
+        monkeypatch.setattr(leader, "RENEW_INTERVAL_SECONDS", 0.01)
+        lease = LeaderLease(factory, holder="a")
+        await lease.start()
+        lease._session_factory = sessions
+
+    async def closing():
+        while "close" not in sessions.events:
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(closing(), 2)
+    assert sessions.terminated == 0
+    if by == "cancel":
+        attempt.cancel()
+        done, _ = await asyncio.wait({attempt}, timeout=1)
+        assert done and attempt.cancelled()
+    else:
+        lease._session_factory = factory
+        await timed(lease.stop(), limit=1)
+
+    # Long before the close's own window (seconds away) ran out.
+    assert sessions.terminated == 1
+    await asyncio.sleep(0.05)
+    assert sessions.closed == 1 and not lease._closing
+
+
 def hanging_statement(monkeypatch, events: list[str], name="acquire_lease"):
     """The lease statement never answers. Returns an event set once it is in
     flight; its cancellation is recorded in ``events``."""

@@ -268,8 +268,9 @@ async def test_a_connection_lost_during_the_statement_is_backed_off(
 
 class Proxy:
     """A TCP relay to the test database that can stop passing on anything the
-    server says: what a client sees when the network, or the server, stalls.
-    Closing the client side closes the server side."""
+    server says, the end of the stream included: what a client sees when the
+    network, or the server, stalls. Closing the client side closes the server
+    side."""
 
     def __init__(self, host: str, port: int) -> None:
         self.host, self.port = host, port
@@ -299,6 +300,7 @@ class Proxy:
                     await self.flowing.wait()
                     client_writer.write(data)
                     await client_writer.drain()
+            await self.flowing.wait()
             client_writer.close()
 
         for pump in (up(), down()):
@@ -400,6 +402,79 @@ async def test_a_cancelled_attempt_on_a_silent_connection_ends_at_once(
 
     assert done and attempt.cancelled()
     assert loop.time() - started < 1
+    await until(lambda: not a._closing and engine.pool.checkedout() == 0, timeout=2)
+
+
+async def close_waiting_on_a_silent_rollback(proxy, monkeypatch):
+    """Make the next attempt's statement run and then fail, so closing its
+    session has a rollback to send, whose answer the relay withholds. Returns
+    an event set once that close is under way."""
+    closing = asyncio.Event()
+    real_close = AsyncSession.close
+    real = ops.acquire_lease
+
+    async def close(session):
+        if not proxy.flowing.is_set():
+            closing.set()
+        await real_close(session)
+
+    async def then_fail(*args):
+        await real(*args)
+        proxy.freeze()
+        raise RuntimeError("after the statement")
+
+    monkeypatch.setattr(AsyncSession, "close", close)
+    monkeypatch.setattr(leader, "acquire_lease", then_fail)
+    return closing
+
+
+async def test_a_cancellation_while_the_close_waits_on_a_silent_connection_gives_it_up(
+    proxied, monkeypatch
+):
+    proxy, engine, sessions = proxied
+    # Far past the assertions: only the cancellation can end the close here.
+    monkeypatch.setattr(leader, "LEASE_CALL_SECONDS", 8.0)
+    a = LeaderLease(sessions, holder="a")
+    assert await a.attempt() == HELD
+    assert engine.pool.checkedout() == 0
+    closing = await close_waiting_on_a_silent_rollback(proxy, monkeypatch)
+    attempt = asyncio.create_task(a.attempt())
+    await asyncio.wait_for(closing.wait(), 2)
+    await asyncio.sleep(0.1)  # the rollback is waiting for its answer
+    assert not attempt.done()
+    assert engine.pool.checkedout() == 1 and len(a._closing) == 1
+
+    attempt.cancel()
+    done, _ = await asyncio.wait({attempt}, timeout=1)
+
+    assert done and attempt.cancelled()
+    await until(lambda: not a._closing and engine.pool.checkedout() == 0, timeout=2)
+
+
+async def test_stop_during_a_silent_close_gives_the_connection_up_within_its_bound(
+    proxied, monkeypatch
+):
+    """The reviewer's reproduction: stop() cancels the renewer while its
+    session's rollback is unanswered."""
+    proxy, engine, sessions = proxied
+    monkeypatch.setattr(leader, "RENEW_INTERVAL_SECONDS", 0.1)
+    monkeypatch.setattr(leader, "LEASE_CALL_SECONDS", 8.0)
+    monkeypatch.setattr(leader, "RELEASE_CALL_SECONDS", BUDGET)
+    a = LeaderLease(sessions, holder="a")
+    await a.start()
+    assert a.is_leader()
+    closing = await close_waiting_on_a_silent_rollback(proxy, monkeypatch)
+    await asyncio.wait_for(closing.wait(), 2)
+    await asyncio.sleep(0.1)
+    assert len(a._closing) == 1
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    stop = asyncio.create_task(a.stop())
+    done, _ = await asyncio.wait({stop}, timeout=BUDGET + 4)
+
+    assert done, "shutdown is still waiting"
+    assert loop.time() - started < BUDGET + leader.SHUTDOWN_CLOSE_WAIT_SECONDS + 0.5
     await until(lambda: not a._closing and engine.pool.checkedout() == 0, timeout=2)
 
 
