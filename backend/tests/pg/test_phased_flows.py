@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 
 from app.config import settings
 from app.db import operations as ops
@@ -448,6 +448,14 @@ async def test_an_allocation_holding_the_shared_lock_makes_pool_stop_wait(
     monkeypatch.setattr(
         ops, "insert_live_session", gated(ops.insert_live_session, after=gate)
     )
+    # Registration is held until pool stop has answered: whether it ran
+    # before or after pool stop's commit would otherwise be a race.
+    registration = Gate()
+    monkeypatch.setattr(
+        pool_manager,
+        "register_traffic",
+        gated(pool_manager.register_traffic, before=registration),
+    )
     pm = PoolManager(
         rec.svc, MagicMock(), ProxyService(rec.svc),
         session_factory=recording_factory(pg_sessions, allocation_pids),
@@ -460,9 +468,11 @@ async def test_an_allocation_holding_the_shared_lock_makes_pool_stop_wait(
         stop = asyncio.create_task(pool_stop(stop_client))
         await wait_until_blocked(pg_sessions, stop, stop_client.pids, allocation_pids[-1])
         gate.open()
-        view, stopped = await asyncio.wait_for(
-            asyncio.gather(allocation, stop), DEFAULT_TIMEOUT
-        )
+        stopped = await asyncio.wait_for(stop, DEFAULT_TIMEOUT)
+        registration.open()
+        # Pool stop ended the session before it could be handed out.
+        with pytest.raises(pool_manager.AllocationFailed, match="taken over"):
+            await asyncio.wait_for(allocation, DEFAULT_TIMEOUT)
     finally:
         allocation.cancel()
         if stop is not None:
@@ -471,11 +481,14 @@ async def test_an_allocation_holding_the_shared_lock_makes_pool_stop_wait(
     # The session was committed before pool stop got the lock, so pool stop
     # saw it and ended it.
     assert stopped["sessions_ended"] == 1 and stopped["machines_queued"] == 1
-    session = await _session(pg_sessions, view["id"])
+    async with pg_sessions() as db:
+        session = (await db.scalars(select(Session))).one()
     assert (session.status, session.release_reason) == ("released", "pool_stopped")
     machine = await _machine(pg_sessions, "m1")
     assert (machine.pool, machine.session_id) == ("destroy_queue", None)
     assert await _live_session_ids(pg_sessions) == []
+    # Nothing was sent to the machine pool stop had taken.
+    assert rec.calls == []
 
 
 async def test_an_allocation_after_pool_stop_commits_is_refused(
@@ -2045,8 +2058,6 @@ async def test_a_database_error_in_the_cleanup_is_not_retried_and_is_reported_ho
 async def test_a_slow_phase_three_is_cut_off_at_the_release_limit(
     assigned, pg_engine, pg_sessions, pm, rec, monkeypatch
 ):
-    from sqlalchemy import text
-
     monkeypatch.setattr(machine_flows, "RELEASE_LIMIT_SECONDS", 0.7)
     monkeypatch.setattr(machine_flows, "_PHASE3_RESERVE_SECONDS", 0.3)
     real = machine_flows.transition_machine
@@ -2063,6 +2074,8 @@ async def test_a_slow_phase_three_is_cut_off_at_the_release_limit(
     elapsed = loop.time() - started
 
     assert result.outcome == RELEASED
+    # Cut off mid-phase-3: whether it committed is not known.
+    assert result.machine == machine_flows.UNCONFIRMED
     assert elapsed < 1.05, elapsed
     assert (await _machine(pg_sessions, "m1")).pool in ("cold", "stopping")
     assert (await _session(pg_sessions, "s1")).status == "released"
@@ -2182,3 +2195,176 @@ async def test_a_held_candidate_does_not_delay_the_rest_of_the_watcher_pass(
 
     ended = await _session(pg_sessions, "s_a")
     assert (ended.status, ended.release_reason) == ("lost", "unbound")
+
+
+# ===========================================================================
+# Fixup 3: an unreadable assignment is unconfirmed, not lost
+# ===========================================================================
+
+
+def _warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+async def _assert_handed_out(pg_sessions, rec, session_id) -> None:
+    """The session is live, its machine is assigned to it, and nothing was
+    done to stop it."""
+    assert (await _session(pg_sessions, session_id)).status == "live"
+    machine = await _machine(pg_sessions, "m1")
+    assert (machine.pool, machine.session_id) == ("assigned", session_id)
+    assert "cordon" not in rec.names and "stop_machine" not in rec.names
+
+
+@pytest.fixture
+def quick_claim_read(monkeypatch):
+    monkeypatch.setattr(phases, "CLAIM_READ_DB_TIMEOUT", "300ms")
+    monkeypatch.setattr(phases, "CLAIM_READ_SECONDS", 0.6)
+
+
+async def test_a_final_check_behind_a_table_lock_is_bounded_and_hands_the_session_out(
+    pg_seed, pg_sessions, api, rec, quick_claim_read, caplog
+):
+    """A migration's ACCESS EXCLUSIVE on machines, taken after the allocation
+    committed and during the last metadata write: the final read must give up
+    within its bound while the lock is still held, and the session is handed
+    out."""
+    await pg_seed(make_machine("m1", pool="hot"))
+    caplog.set_level(logging.WARNING)
+    holder = pg_sessions()
+    await holder.__aenter__()
+    writes = []
+
+    async def lock_the_table_during_the_last_write(*args):
+        writes.append(args)
+        if len(writes) == 2:
+            await holder.execute(text("LOCK TABLE machines IN ACCESS EXCLUSIVE MODE"))
+
+    rec.hooks["set_metadata"] = lock_the_table_during_the_last_write
+    loop = asyncio.get_running_loop()
+    try:
+        started = loop.time()
+        response = await asyncio.wait_for(
+            api.post("/sessions", json={"ttl": 300}, headers=KEY), 6
+        )
+        elapsed = loop.time() - started
+        # Answered while the lock was still held.
+        assert len(writes) == 2
+        assert elapsed < 3, elapsed
+    finally:
+        await holder.rollback()
+        await holder.__aexit__(None, None, None)
+
+    assert response.status_code == 200, response.text
+    assert any("Could not confirm machine m1" in w for w in _warnings(caplog))
+    await _assert_handed_out(pg_sessions, rec, response.json()["id"])
+
+
+async def test_a_cancelled_statement_in_the_final_check_is_retried(
+    pg_seed, pg_sessions, pm, rec, monkeypatch, caplog
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(phases, "CLAIM_READ_DB_TIMEOUT", "200ms")
+    real = phases.read_machine_state
+    reads = []
+
+    async def first_one_is_cancelled(db, machine_id):
+        reads.append(1)
+        if len(reads) == 1:
+            # A real statement the database cancels (statement_timeout).
+            await db.execute(text("select pg_sleep(1)"))
+        return await real(db, machine_id)
+
+    monkeypatch.setattr(phases, "read_machine_state", first_one_is_cancelled)
+
+    view = await asyncio.wait_for(pm.create_session(ttl=600, api_key="k"), 6)
+
+    assert len(reads) == 2
+    assert any(
+        "attempt 1 of 2" in w and "statement timeout" in w for w in _warnings(caplog)
+    ), _warnings(caplog)
+    # The retry read it: nothing was left unconfirmed.
+    assert not any("Could not confirm" in w for w in _warnings(caplog))
+    await _assert_handed_out(pg_sessions, rec, view["id"])
+
+
+async def test_a_final_check_that_fails_twice_hands_the_session_out_untouched(
+    pg_seed, pg_sessions, pm, rec, monkeypatch, caplog
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    caplog.set_level(logging.WARNING)
+    reads = []
+
+    async def unreadable(db, machine_id):
+        reads.append(1)
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(phases, "read_machine_state", unreadable)
+
+    view = await pm.create_session(ttl=600, api_key="k")
+
+    assert len(reads) == 2
+    assert any("Could not confirm machine m1" in w for w in _warnings(caplog))
+    assert rec.names == ["uncordon", "set_metadata", "set_metadata"]
+    await _assert_handed_out(pg_sessions, rec, view["id"])
+
+
+async def test_the_claim_read_is_bounded_in_the_database(pg_seed, pg_sessions, monkeypatch):
+    await pg_seed(make_machine("m1", pool="hot"))
+    real = phases.read_machine_state
+    seen = []
+
+    async def look(db, machine_id):
+        for name in ("statement_timeout", "lock_timeout"):
+            seen.append(await db.scalar(text(f"show {name}")))
+        return await real(db, machine_id)
+
+    monkeypatch.setattr(phases, "read_machine_state", look)
+
+    status = await phases.claim_status(pg_sessions, phases.Claim("m1", "hot", 0))
+
+    assert status == phases.HOLDS
+    assert seen == ["2s", "2s"]
+
+
+# --- A clean-up cut off in phase 3 does not claim the machine is stopping ---
+
+
+@pytest.mark.parametrize("committed", [True, False], ids=["commit-landed", "not-committed"])
+async def test_a_failed_allocation_whose_phase_three_is_cut_off_says_it_is_unconfirmed(
+    pg_seed, pg_sessions, api, rec, no_backoff, monkeypatch, committed
+):
+    await pg_seed(make_machine("m1", pool="hot"))
+    rec.hooks["uncordon"] = _always_fail
+    monkeypatch.setattr(machine_flows, "RELEASE_LIMIT_SECONDS", 0.7)
+    monkeypatch.setattr(machine_flows, "_PHASE3_RESERVE_SECONDS", 0.3)
+    if committed:
+        real_mark = machine_flows._mark_cold
+
+        async def slow_after_the_commit(*args):
+            outcome = await real_mark(*args)
+            await asyncio.sleep(2)
+            return outcome
+
+        monkeypatch.setattr(machine_flows, "_mark_cold", slow_after_the_commit)
+    else:
+        real_transition = machine_flows.transition_machine
+
+        async def slow_before_the_commit(db, *args, **kwargs):
+            result = await real_transition(db, *args, **kwargs)
+            await db.execute(text("select pg_sleep(1.1)"))
+            return result
+
+        monkeypatch.setattr(machine_flows, "transition_machine", slow_before_the_commit)
+
+    response = await asyncio.wait_for(
+        api.post("/sessions", json={"ttl": 300}, headers=KEY), 6
+    )
+
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert "the session was ended; its machine was stopped" in detail
+    assert "could not be confirmed" in detail
+    assert "is stopping" not in detail
+    assert (await _machine(pg_sessions, "m1")).pool == ("cold" if committed else "stopping")
+    assert await _live_session_ids(pg_sessions) == []

@@ -818,3 +818,154 @@ async def test_a_metadata_write_refused_for_lack_of_time_still_answers_the_sessi
     svc.uncordon.assert_awaited_once()
     svc.set_metadata.assert_not_called()
     assert (await row(factory, "m1")).pool == states.ASSIGNED
+
+
+# ---------------------------------------------------------------------------
+# claim_status: holds, lost or unknown
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "stored, expected",
+    [
+        (dict(pool="assigned", generation=3), "holds"),
+        (dict(pool="assigned", generation=3, state_changed_at=ago(600)), "holds"),
+        (dict(pool="destroy_queue", generation=3), "lost"),
+        (dict(pool="assigned", generation=4), "lost"),
+        (None, "lost"),
+    ],
+    ids=["holds", "holds-however-old", "other-state", "other-generation", "no-row"],
+)
+async def test_claim_status_tells_held_from_lost(factory, stored, expected):
+    if stored is not None:
+        pool = stored.pop("pool")
+        await commit(factory, machine("m1", pool, **stored))
+        stored["pool"] = pool
+
+    found = await phases.claim_status(factory, Claim("m1", states.ASSIGNED, 3))
+
+    assert found == expected
+    assert {phases.HOLDS, phases.LOST, phases.UNKNOWN} == {"holds", "lost", "unknown"}
+
+
+@pytest.mark.parametrize("failures, expected", [(1, "holds"), (2, "unknown"), (5, "unknown")])
+async def test_claim_status_tries_twice_and_never_calls_an_unreadable_claim_lost(
+    factory, monkeypatch, failures, expected
+):
+    await commit(factory, machine("m1", "assigned", generation=3))
+    real = phases.read_machine_state
+    reads = []
+
+    async def flaky(db, machine_id):
+        reads.append(1)
+        if len(reads) <= failures:
+            raise RuntimeError("connection reset")
+        return await real(db, machine_id)
+
+    monkeypatch.setattr(phases, "read_machine_state", flaky)
+
+    found = await phases.claim_status(factory, Claim("m1", states.ASSIGNED, 3))
+
+    assert found == expected
+    assert len(reads) == 2
+
+
+async def test_claim_status_gives_up_on_a_read_that_hangs(factory, monkeypatch):
+    """The application's own deadline, whatever the database does."""
+    monkeypatch.setattr(phases, "CLAIM_READ_SECONDS", 0.2)
+
+    async def hang(db, machine_id):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(phases, "read_machine_state", hang)
+
+    found = await asyncio.wait_for(
+        phases.claim_status(factory, Claim("m1", states.ASSIGNED, 3)), 5
+    )
+
+    assert found == phases.UNKNOWN
+
+
+def refuse_from(monkeypatch, first_refused: int):
+    """Make claim_window refuse from its ``first_refused``-th call on, and the
+    claim unreadable."""
+    real = phases.claim_window
+    seen = []
+
+    async def window(session_factory, claim, limit):
+        seen.append(1)
+        if len(seen) >= first_refused:
+            return None
+        return await real(session_factory, claim, limit)
+
+    async def unreadable(db, machine_id):
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(phases, "claim_window", window)
+    monkeypatch.setattr(phases, "read_machine_state", unreadable)
+
+
+async def test_a_refused_metadata_recheck_with_an_unreadable_claim_still_answers_the_session(
+    factory, monkeypatch
+):
+    await commit(factory, machine("m1", "hot"))
+    refuse_from(monkeypatch, 2)
+    svc = flow_service()
+
+    view = await make_pm(svc, factory).create_session(ttl=300, api_key="k")
+
+    assert view["status"] == "live"
+    svc.uncordon.assert_awaited_once()
+    svc.set_metadata.assert_not_called()
+    svc.stop_machine.assert_not_called()
+    assert (await row(factory, "m1")).pool == states.ASSIGNED
+
+
+async def test_a_refused_uncordon_recheck_with_an_unreadable_claim_fails_the_allocation(
+    factory, monkeypatch
+):
+    """Before the uncordon nothing was sent, so the machine is not routable."""
+    from app.services.pool_manager import AllocationFailed
+
+    await commit(factory, machine("m1", "hot"))
+    refuse_from(monkeypatch, 1)
+    svc = flow_service()
+
+    with pytest.raises(AllocationFailed, match="could not be made routable"):
+        await make_pm(svc, factory).create_session(ttl=300, api_key="k")
+
+    svc.uncordon.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# A phase 3 whose outcome is not known
+# ---------------------------------------------------------------------------
+
+
+async def test_a_database_error_in_phase_three_of_a_release_is_unconfirmed(
+    factory, short_poll, monkeypatch
+):
+    await assigned(factory)
+
+    async def broken(*args):
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(machine_flows, "_mark_cold", broken)
+
+    result = await make_pm(flow_service(), factory).release_session("s1", "user_release")
+
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.UNCONFIRMED)
+
+
+async def test_admin_stop_reports_unconfirmed(api, factory, monkeypatch):
+    await commit(factory, machine("m1", "hot"))
+
+    async def broken(*args):
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(machine_flows, "_mark_cold", broken)
+
+    response = await api.post("/api/ui/machines/m1/stop", headers=ADMIN)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "unconfirmed"}
