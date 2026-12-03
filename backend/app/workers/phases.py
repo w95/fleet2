@@ -109,11 +109,15 @@ async def claim_time_left(
     ``seen_lost``."""
     async with session_factory() as db:
         found = await read_claim(db, machine_id)
+        if found is None or (found[0], found[1]) != (state, generation):
+            # Recorded as soon as it is read: ending the transaction can
+            # still fail (a dropped connection), and that must not erase
+            # what the read showed.
+            lost = (machine_id, state, generation)
+            kept = tuple(c for c in _seen_lost.get() if c != lost)
+            _seen_lost.set((*kept, lost)[-_SEEN_LOST_KEPT:])
         await db.rollback()
     if found is None or (found[0], found[1]) != (state, generation):
-        lost = (machine_id, state, generation)
-        kept = tuple(c for c in _seen_lost.get() if c != lost)
-        _seen_lost.set((*kept, lost)[-_SEEN_LOST_KEPT:])
         return None
     pool, found_generation, changed_at, now = found
     if changed_at is None:
@@ -148,19 +152,31 @@ async def claim_status(session_factory: SessionFactory, claim: "Claim") -> str:
     take "could not read" for "taken over". Never raises an ``Exception``.
     """
     for attempt in (1, 2):
+        read = False
+        found = None
         try:
             async with asyncio.timeout(CLAIM_READ_SECONDS):
                 async with session_factory() as db:
                     await set_statement_timeout(db, CLAIM_READ_DB_TIMEOUT)
                     await set_lock_timeout(db, CLAIM_READ_DB_TIMEOUT)
                     found = await read_machine_state(db, claim.machine_id)
+                    # The answer is the read. Ending the transaction can
+                    # still fail (a dropped connection), and that must not
+                    # turn an answer already in hand into "unknown".
+                    read = True
                     await db.rollback()
         except Exception as e:
-            logger.warning(
-                f"Could not read machine {claim.machine_id} to check its claim "
-                f"(attempt {attempt} of 2): {e!r}"
-            )
-            continue
+            if read:
+                logger.warning(
+                    f"Read machine {claim.machine_id} but could not end the "
+                    f"read's transaction: {e!r}"
+                )
+            else:
+                logger.warning(
+                    f"Could not read machine {claim.machine_id} to check its claim "
+                    f"(attempt {attempt} of 2): {e!r}"
+                )
+                continue
         return HOLDS if found == (claim.state, claim.generation) else LOST
     return UNKNOWN
 

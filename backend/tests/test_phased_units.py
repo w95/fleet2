@@ -1040,6 +1040,118 @@ async def test_a_takeover_the_recheck_saw_fails_the_allocation_even_if_no_later_
 
 
 # ---------------------------------------------------------------------------
+# What a read showed survives a failure to end its transaction
+# ---------------------------------------------------------------------------
+
+
+def rollback_fails(factory):
+    """A session factory whose sessions run their statements, then fail to
+    roll back: the connection dropped after the answer came back."""
+
+    def broken():
+        session = factory()
+
+        async def dropped():
+            raise RuntimeError("connection was closed in the middle of operation")
+
+        session.rollback = dropped
+        return session
+
+    return broken
+
+
+async def test_a_takeover_is_remembered_even_if_the_rechecks_rollback_fails(factory):
+    await commit(factory, machine("m1", "assigned", generation=5, state_changed_at=ago(0)))
+    claim = Claim("m1", states.ASSIGNED, 1)
+
+    with pytest.raises(RuntimeError, match="connection was closed"):
+        await phases.claim_time_left(rollback_fails(factory), "m1", states.ASSIGNED, 1)
+
+    assert phases.seen_lost(claim) is True
+
+
+async def test_a_holding_claim_is_not_remembered_as_lost_when_the_rollback_fails(factory):
+    await commit(factory, machine("m1", "assigned", generation=1, state_changed_at=ago(0)))
+
+    with pytest.raises(RuntimeError, match="connection was closed"):
+        await phases.claim_time_left(rollback_fails(factory), "m1", states.ASSIGNED, 1)
+
+    assert phases.seen_lost(Claim("m1", states.ASSIGNED, 1)) is False
+
+
+@pytest.mark.parametrize(
+    "stored_generation, expected", [(1, "holds"), (5, "lost")], ids=["holds", "lost"]
+)
+async def test_claim_status_keeps_its_answer_when_the_rollback_fails(
+    factory, stored_generation, expected
+):
+    await commit(
+        factory,
+        machine("m1", "assigned", generation=stored_generation, state_changed_at=ago(0)),
+    )
+    broken = rollback_fails(factory)
+    opened = []
+
+    def counting():
+        opened.append(1)
+        return broken()
+
+    found = await phases.claim_status(counting, Claim("m1", states.ASSIGNED, 1))
+
+    assert found == expected
+    assert len(opened) == 1  # the answer was in hand: no second attempt
+
+
+@pytest.mark.parametrize("taken_over_before", ["first-metadata-write", "uncordon"])
+async def test_a_takeover_read_by_a_recheck_that_then_fails_still_fails_the_allocation(
+    factory, monkeypatch, taken_over_before
+):
+    """The re-check reads the replacement's generation and then cannot end
+    its transaction, so it raises instead of returning. The allocation must
+    still fail as taken over, not be handed out as "could not re-check"."""
+    from app.services.pool_manager import AllocationFailed
+
+    await commit(factory, machine("m1", "hot"))
+    svc = flow_service()
+    taken = []
+
+    async def take_over():
+        async with factory() as db:
+            await db.execute(
+                update(Machine)
+                .where(Machine.id == "m1")
+                .values(generation=Machine.generation + 2, session_id="s_other")
+            )
+            await db.commit()
+        taken.append(1)
+
+    real = phases.claim_time_left
+
+    async def recheck(session_factory, machine_id, state, generation):
+        if taken_over_before == "uncordon" and not taken:
+            await take_over()
+        if taken:
+            session_factory = rollback_fails(session_factory)
+        return await real(session_factory, machine_id, state, generation)
+
+    monkeypatch.setattr(phases, "claim_time_left", recheck)
+    if taken_over_before == "first-metadata-write":
+
+        async def uncordon_then_taken_over(machine_id):
+            await take_over()
+
+        svc.uncordon = AsyncMock(side_effect=uncordon_then_taken_over)
+
+    with pytest.raises(AllocationFailed, match="taken over"):
+        await make_pm(svc, factory).create_session(ttl=300, api_key="k")
+
+    svc.set_metadata.assert_not_called()
+    svc.stop_machine.assert_not_called()
+    after = await row(factory, "m1")
+    assert (after.pool, after.session_id) == (states.ASSIGNED, "s_other")
+
+
+# ---------------------------------------------------------------------------
 # A phase 3 whose outcome is not known
 # ---------------------------------------------------------------------------
 

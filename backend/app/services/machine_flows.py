@@ -393,7 +393,8 @@ async def register_traffic(
                 f"Could not re-check machine {claim.machine_id} before {name} "
                 f"({e!r}); registration stopped"
             )
-            return NOT_ROUTABLE
+            # The re-check may have read the row before it failed.
+            return TAKEN_OVER if phases.seen_lost(claim) else NOT_ROUTABLE
 
     for name, call in metadata:
         try:
@@ -406,7 +407,9 @@ async def register_traffic(
                 f"Could not re-check machine {claim.machine_id} before {name} "
                 f"({e!r}); metadata skipped"
             )
-            return READY
+            # The re-check may have read the row before it failed: a takeover
+            # it read stands, whatever went wrong afterwards.
+            return TAKEN_OVER if phases.seen_lost(claim) else READY
     # Confirm the assignment survived the writes before the session is
     # handed out. Only a read that shows it lost fails the allocation: the
     # uncordon succeeded, so an assignment that cannot be read is
