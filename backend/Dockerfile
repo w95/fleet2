@@ -36,4 +36,7 @@ COPY --from=frontend /frontend/dist/ ./static/
 
 EXPOSE 8080
 
-CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+# One dual-stack socket on port 8080, IPv6 and IPv4 (app/serve.py). Fly's
+# private network (<app>.internal, used by the proxy) is IPv6 only, and
+# uvicorn's own --host binds a single address family.
+CMD ["python", "-m", "app.serve"]
