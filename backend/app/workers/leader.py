@@ -458,27 +458,39 @@ class LeaderLease:
         self, db: AsyncSession, raw, terminate_at: float, end: float
     ) -> None:
         """Close ``db``: wait until ``terminate_at`` (loop clock), then
-        terminate its connection and wait until ``end``; see ``_bounded``."""
+        terminate its connection and wait until ``end``; see ``_bounded``.
+
+        If the caller is cancelled while the close is still running (``stop``
+        cancelling the renewer), the connection is terminated before the
+        cancellation goes on, so a close stalled on a silent connection does
+        not keep that connection checked out. ``_terminate`` reaches it only
+        while this session still holds it: once returned to the pool its
+        fairy no longer exposes a driver connection."""
         loop = asyncio.get_running_loop()
         closing = asyncio.create_task(db.close())
         self._track(closing)
-        done, _ = await asyncio.wait(
-            {closing}, timeout=max(0.0, terminate_at - loop.time())
-        )
-        if done:
-            return
-        terminated = _terminate(raw)
-        logger.warning(
-            f"Worker lease: closing a lease session of {self.holder} overran its "
-            f"budget; "
-            + ("its connection was terminated" if terminated else "its connection could not be terminated")
-        )
-        done, _ = await asyncio.wait({closing}, timeout=max(0.0, end - loop.time()))
-        if not done:
-            logger.warning(
-                f"Worker lease: a lease session of {self.holder} is still closing; "
-                f"left to finish on its own"
+        try:
+            done, _ = await asyncio.wait(
+                {closing}, timeout=max(0.0, terminate_at - loop.time())
             )
+            if done:
+                return
+            terminated = _terminate(raw)
+            logger.warning(
+                f"Worker lease: closing a lease session of {self.holder} overran its "
+                f"budget; "
+                + ("its connection was terminated" if terminated else "its connection could not be terminated")
+            )
+            done, _ = await asyncio.wait({closing}, timeout=max(0.0, end - loop.time()))
+            if not done:
+                logger.warning(
+                    f"Worker lease: a lease session of {self.holder} is still closing; "
+                    f"left to finish on its own"
+                )
+        except asyncio.CancelledError:
+            if not closing.done():
+                _terminate(raw)
+            raise
 
     def _closed(self, task: asyncio.Task) -> None:
         self._closing.discard(task)

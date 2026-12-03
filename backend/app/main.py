@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
-from app.db.engine import engine
+from app.db.engine import dispose_within, engine
 from app.models.api import HealthResponse
 from app.routers import analytics, internal, pool, sessions, ui
 from app.services.machine_service import MachineService
@@ -124,7 +124,9 @@ async def lifespan(app: FastAPI):
         await lease.stop()
 
         await http_client.aclose()
-        await engine.dispose()
+        # Bounded: a pooled connection whose server is gone but whose socket
+        # never closes would otherwise hold shutdown for ever.
+        await dispose_within(engine)
         logger.info("Shutdown complete")
 
 
