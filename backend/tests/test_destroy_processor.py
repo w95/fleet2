@@ -193,7 +193,7 @@ async def test_the_loop_processes_one_machine_per_step(factory, monkeypatch):
     svc = fly_service()
 
     with pytest.raises(_BreakLoop):
-        await destroy_processor.destroy_processor_loop(svc, factory)
+        await destroy_processor.destroy_processor_loop(svc, factory, is_leader=lambda: True)
 
     svc.destroy_machine.assert_awaited_once()
     assert sleeps == [destroy_processor.INTERVAL_SECONDS]

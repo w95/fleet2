@@ -293,7 +293,7 @@ async def test_a_registration_that_loses_to_adoption_skips_the_machine(
     monkeypatch.setattr(replenisher, "asyncio", SimpleNamespace(sleep=sleep))
 
     with pytest.raises(_BreakLoop):
-        await replenisher.replenisher_loop(svc, pg_sessions)
+        await replenisher.replenisher_loop(svc, pg_sessions, is_leader=lambda: True)
 
     assert created == ["m1", "m2", "m3"]
     assert [c.args[0] for c in svc.stop_machine.await_args_list] == ["m2", "m3"]

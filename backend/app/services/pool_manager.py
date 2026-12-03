@@ -43,7 +43,7 @@ from app.services.machine_flows import (
 from app.services.machine_service import MachineService
 from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
-from app.workers.phases import Claim, FlyCallFailed, SessionFactory
+from app.workers.phases import Claim, FlyCallFailed, LeaderCheck, SessionFactory
 
 logger = logging.getLogger(__name__)
 
@@ -528,18 +528,28 @@ class PoolManager:
         return Claim(machine_id, states.STOPPING, result.generation)
 
     async def finish_release(
-        self, claim: Claim, reason: str, deadline: float | None = None
+        self,
+        claim: Claim,
+        reason: str,
+        deadline: float | None = None,
+        *,
+        is_leader: LeaderCheck | None = None,
     ) -> str:
         """Phases 2 and 3 of a release: cordon, stop, poll, ``stopping →
         cold``, all within ``deadline`` (``RELEASE_LIMIT_SECONDS`` from now
         by default). Returns a ``machine_flows`` stop outcome; never raises
-        an ``Exception``."""
+        an ``Exception``.
+
+        ``is_leader`` is passed only by the TTL enforcer, a worker: its stops
+        are sent only while this process leads (``stop_claimed``). A request
+        (``release_session``) never passes it."""
         return await stop_claimed(
             self.session_factory,
             self.machine_svc,
             claim,
             reason=f"session_released: {reason}",
             deadline=deadline,
+            is_leader=is_leader,
         )
 
     async def release_session(

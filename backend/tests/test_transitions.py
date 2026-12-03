@@ -553,7 +553,7 @@ async def _run_once(module: str, loop, factory, machine_svc) -> None:
     with patch(f"{module}.async_session_factory", factory):
         with patch(f"{module}.asyncio.sleep", side_effect=_BreakLoop):
             with pytest.raises(_BreakLoop):
-                await loop(machine_svc)
+                await loop(machine_svc, is_leader=lambda: True)
 
 
 async def test_failed_destroy_goes_to_the_back_of_the_queue(factory):

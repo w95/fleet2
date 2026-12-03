@@ -28,6 +28,16 @@ What ``fly_phase`` guarantees, and what it cannot:
 * It cannot recall a request Fly has already accepted, and Fly has no
   fencing: a call sent just before a takeover still takes effect. The
   window is the gap between the re-check and Fly acting on the request.
+
+Worker leadership (``app.workers.leader``): every helper here that makes or
+leads to a Fly call takes an optional ``is_leader`` check. Only worker code
+supplies it; API requests never do, and with None nothing about a helper
+changes. When it is given, the helper calls it immediately before each Fly
+call it makes (in ``bounded_fly`` for calls under a claim, and in
+``claim_window``, the one re-check, after its read) and raises
+``NotLeader`` instead of calling Fly when it answers False. Nothing else is
+written on the way out: rows are left as the flow left them, as for any
+failure in a Fly phase.
 """
 
 import asyncio
@@ -71,6 +81,30 @@ CONFIRM_READ_SECONDS = 10
 CONFIRM_CONCURRENCY = 4
 
 assert FLY_PHASE_SECONDS + DEADLINE_MARGIN_SECONDS < DEADLINE_SECONDS
+
+
+# --- Worker leadership ---
+
+# A local check of whether this process may run worker steps
+# (``LeaderLease.is_leader``): no I/O, never raises.
+LeaderCheck = Callable[[], bool]
+
+
+class NotLeader(Exception):
+    """A worker step stopped because this process is not, or is no longer,
+    the worker leader. Raised immediately before a Fly call, instead of
+    making it. Says nothing about any machine: rows are left as the flow
+    left them, and whoever leads next recovers in-flight ones."""
+
+    def __init__(self) -> None:
+        super().__init__("not the worker leader; nothing sent to Fly")
+
+
+def require_leader(is_leader: LeaderCheck | None) -> None:
+    """Raise ``NotLeader`` if ``is_leader`` is given and answers False. With
+    None (every API request) it does nothing."""
+    if is_leader is not None and not is_leader():
+        raise NotLeader()
 
 
 # The claims a re-check in this task has read and found gone or changed, as
@@ -187,13 +221,16 @@ async def fly_phase(
     state: str,
     generation: int,
     call: Callable[[], Awaitable[object]],
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Re-check the claim, then make the Fly call within the bounds above.
 
     Returns False, without calling Fly, if the claim no longer holds or has
     too little time left; True once the call has returned. The call's own
     errors propagate, and running out of time raises ``TimeoutError``;
-    either way the row is left as the claim left it.
+    either way the row is left as the claim left it. ``is_leader``: see the
+    module docstring (``NotLeader``).
 
     Built on ``claimed_call``, so the dead watcher, the destroy processor and
     the request flows share one re-check (``claim_window``); only the way a
@@ -201,7 +238,10 @@ async def fly_phase(
     """
     try:
         return await claimed_call(
-            session_factory, Claim(machine_id, state, generation), call
+            session_factory,
+            Claim(machine_id, state, generation),
+            call,
+            is_leader=is_leader,
         )
     except FlyCallFailed as e:
         # The watcher and the processor handle the call's own error.
@@ -252,7 +292,11 @@ class FlyCallFailed(Exception):
 
 
 async def claim_window(
-    session_factory: SessionFactory, claim: Claim, limit: float
+    session_factory: SessionFactory,
+    claim: Claim,
+    limit: float,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> float | None:
     """Re-check ``claim`` and return the instant, on the event loop's clock,
     by which a Fly call started now must end: ``limit`` seconds from now, or
@@ -263,6 +307,11 @@ async def claim_window(
     window. The re-check itself is bounded by ``FLY_PHASE_SECONDS``; running
     out raises ``TimeoutError``. A database error propagates as it is: it is
     not a Fly failure.
+
+    The one re-check for claimed mutations, so the worker leadership check
+    lives here: with ``is_leader`` given, it is asked after the read (the
+    read can be slow) and ``NotLeader`` is raised when it answers False.
+    ``bounded_fly`` asks again immediately before each call it sends.
     """
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -270,15 +319,26 @@ async def claim_window(
         left = await claim_time_left(
             session_factory, claim.machine_id, claim.state, claim.generation
         )
+    require_leader(is_leader)
     if left is None:
         return None
     end = min(started + limit, started + left - DEADLINE_MARGIN_SECONDS)
     return end if end > loop.time() else None
 
 
-async def bounded_fly(end: float, call: Callable[[], Awaitable[T]]) -> T:
+async def bounded_fly(
+    end: float,
+    call: Callable[[], Awaitable[T]],
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> T:
     """Run one Fly call until ``end`` (loop clock). Anything it raises, and
-    running out of time, becomes ``FlyCallFailed``."""
+    running out of time, becomes ``FlyCallFailed``.
+
+    With ``is_leader`` given, it is asked immediately before the call is
+    sent; ``NotLeader`` is raised, and nothing sent, when it answers False.
+    """
+    require_leader(is_leader)
     try:
         async with asyncio.timeout_at(end):
             return await call()
@@ -292,26 +352,32 @@ async def claimed_call(
     call: Callable[[], Awaitable[object]],
     *,
     limit: float | None = None,
+    is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Re-check ``claim`` immediately before one Fly mutation, then send it
     within ``claim_window``. Returns False, without calling Fly, when the
     claim no longer holds or has too little time left; True once the call
-    has returned. The call failing raises ``FlyCallFailed``.
+    has returned. The call failing raises ``FlyCallFailed``; ``is_leader``
+    answering False raises ``NotLeader``, with nothing sent.
 
     A flow with several mutations calls this once per mutation, so each one
     is re-checked, and stops at the first False: the claim was taken over.
     """
     if limit is None:
         limit = FLY_PHASE_SECONDS  # read at call time, so it can be patched
-    end = await claim_window(session_factory, claim, limit)
+    end = await claim_window(session_factory, claim, limit, is_leader=is_leader)
     if end is None:
         return False
-    await bounded_fly(end, call)
+    await bounded_fly(end, call, is_leader=is_leader)
     return True
 
 
 async def start_and_wait(
-    session_factory: SessionFactory, machine_svc: MachineService, claim: Claim
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    claim: Claim,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Phase 2 of a cold start or a warm-up: ask Fly to start the claimed
     machine, then wait until Fly reports it started.
@@ -325,15 +391,18 @@ async def start_and_wait(
 
     Returns False, with nothing sent, when the claim no longer holds. Raises
     ``FlyCallFailed`` when the start fails, the wait fails or ends without
-    the machine started, or time runs out.
+    the machine started, or time runs out. With ``is_leader`` given, it is
+    asked before the start and again before the wait; ``NotLeader`` is
+    raised, with nothing more sent, when it answers False.
     """
     loop = asyncio.get_running_loop()
-    end = await claim_window(session_factory, claim, DEADLINE_SECONDS)
+    end = await claim_window(session_factory, claim, DEADLINE_SECONDS, is_leader=is_leader)
     if end is None:
         return False
     await bounded_fly(
         min(end, loop.time() + START_REQUEST_SECONDS),
         lambda: machine_svc.start_machine(claim.machine_id),
+        is_leader=is_leader,
     )
     left = end - loop.time()
     wait = min(START_WAIT_SECONDS, int(left) - _WAIT_CLIENT_SLACK_SECONDS)
@@ -342,6 +411,7 @@ async def start_and_wait(
     started = await bounded_fly(
         end,
         lambda: machine_svc.wait_for_state(claim.machine_id, "started", timeout=wait),
+        is_leader=is_leader,
     )
     if not started:
         raise FlyCallFailed("Fly did not report the machine started in time")
@@ -369,6 +439,7 @@ async def poll_until_stopped(
     seconds: float,
     *,
     interval: float = STOP_POLL_INTERVAL_SECONDS,
+    is_leader: LeaderCheck | None = None,
 ) -> Polled:
     """Read the machine from Fly until it reports ``stopped``, for at most
     ``seconds``. A read only: it changes nothing on Fly.
@@ -378,7 +449,8 @@ async def poll_until_stopped(
     when time runs out first. A read that fails or answers something
     unusable confirms nothing: polling goes on, and it is never taken for
     stopped. Each read is bounded by ``CONFIRM_READ_SECONDS`` and by the
-    time left.
+    time left. With ``is_leader`` given, it is asked before each read;
+    ``NotLeader`` is raised, and no more reads made, when it answers False.
     """
     loop = asyncio.get_running_loop()
     end = loop.time() + seconds
@@ -387,6 +459,7 @@ async def poll_until_stopped(
         left = end - loop.time()
         if left <= 0:
             return Polled(NOT_CONFIRMED, last_seen)
+        require_leader(is_leader)
         try:
             async with asyncio.timeout(min(CONFIRM_READ_SECONDS, left)):
                 fresh = await machine_svc.find_machine(machine_id)
@@ -410,10 +483,18 @@ async def poll_until_stopped(
         await asyncio.sleep(min(interval, left))
 
 
-async def confirm(machine_svc: MachineService, machine_id: str) -> dict | None:
+async def confirm(
+    machine_svc: MachineService,
+    machine_id: str,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> dict | None:
     """Read one machine from Fly, within ``CONFIRM_READ_SECONDS``. None means
     Fly answered 404. A failure, an unusable answer or running out of time
-    raises; the caller then knows nothing about the machine."""
+    raises; the caller then knows nothing about the machine. With
+    ``is_leader`` given and answering False, raises ``NotLeader`` without
+    reading."""
+    require_leader(is_leader)
     async with asyncio.timeout(CONFIRM_READ_SECONDS):
         return await machine_svc.find_machine(machine_id)
 
@@ -424,13 +505,20 @@ async def run_bounded(
 ) -> None:
     """Run ``(machine_id, job)`` pairs at most ``limit`` at a time
     (``CONFIRM_CONCURRENCY`` by default, read at call time). A job that
-    raises is logged and does not affect the others."""
+    raises is logged and does not affect the others. A job stopped by
+    ``NotLeader`` stopped before a Fly call; the jobs after it stop the same
+    way, at their first one."""
     semaphore = asyncio.Semaphore(limit or CONFIRM_CONCURRENCY)
 
     async def one(machine_id: str, job: Callable[[], Awaitable[object]]) -> None:
         async with semaphore:
             try:
                 await job()
+            except NotLeader:
+                logger.info(
+                    f"Dead watcher stopped on machine {machine_id} before a "
+                    f"Fly call: not the worker leader"
+                )
             except Exception as e:
                 logger.error(f"Dead watcher failed on machine {machine_id}: {e!r}")
 

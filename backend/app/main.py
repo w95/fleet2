@@ -22,6 +22,7 @@ from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
 from app.workers.dead_watcher import dead_watcher_loop
 from app.workers.destroy_processor import destroy_processor_loop
+from app.workers.leader import LeaderLease
 from app.workers.replenisher import replenisher_loop
 from app.workers.ttl_enforcer import ttl_enforcer_loop
 
@@ -69,34 +70,50 @@ async def lifespan(app: FastAPI):
     app.state.proxy_svc = proxy_svc
     app.state.pool_mgr = pool_mgr
 
-    # Start background workers
+    # Worker leadership: only the process holding the lease runs worker
+    # cycles; every instance serves the API. The first attempt is made here
+    # (bounded, never raises), so a lone instance leads from the start.
+    lease = LeaderLease()
+    app.state.worker_lease = lease
+    await lease.start()
+    is_leader = lease.is_leader
+
+    # Start background workers. Each idles while this process does not lead.
     _background_tasks.extend(
         [
             asyncio.create_task(
-                ttl_enforcer_loop(machine_svc, session_svc, proxy_svc),
+                ttl_enforcer_loop(
+                    machine_svc, session_svc, proxy_svc, is_leader=is_leader
+                ),
                 name="ttl_enforcer",
             ),
             asyncio.create_task(
-                replenisher_loop(machine_svc), name="replenisher"
+                replenisher_loop(machine_svc, is_leader=is_leader),
+                name="replenisher",
             ),
             asyncio.create_task(
-                destroy_processor_loop(machine_svc), name="destroy_processor"
+                destroy_processor_loop(machine_svc, is_leader=is_leader),
+                name="destroy_processor",
             ),
             asyncio.create_task(
-                dead_watcher_loop(machine_svc), name="dead_watcher"
+                dead_watcher_loop(machine_svc, is_leader=is_leader),
+                name="dead_watcher",
             ),
         ]
     )
-    logger.info("Background workers started")
+    logger.info(f"Background workers started (worker lease holder ID {lease.holder})")
 
     yield
 
-    # Shutdown
+    # Shutdown: stop admitting worker cycles, cancel the workers, then
+    # release the lease if this process still holds it.
     logger.info("Shutting down Fleet control plane...")
+    lease.stop_admitting()
     for task in _background_tasks:
         task.cancel()
     await asyncio.gather(*_background_tasks, return_exceptions=True)
     _background_tasks.clear()
+    await lease.stop()
 
     await http_client.aclose()
     await engine.dispose()

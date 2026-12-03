@@ -804,10 +804,10 @@ async def test_a_metadata_write_refused_for_lack_of_time_still_answers_the_sessi
     real = phases.claim_window
     seen = []
 
-    async def window_gone_after_the_uncordon(session_factory, claim, limit):
+    async def window_gone_after_the_uncordon(session_factory, claim, limit, **kwargs):
         seen.append(1)
         if len(seen) == 1:
-            return await real(session_factory, claim, limit)
+            return await real(session_factory, claim, limit, **kwargs)
         return None
 
     monkeypatch.setattr(phases, "claim_window", window_gone_after_the_uncordon)
@@ -892,11 +892,11 @@ def refuse_from(monkeypatch, first_refused: int):
     real = phases.claim_window
     seen = []
 
-    async def window(session_factory, claim, limit):
+    async def window(session_factory, claim, limit, **kwargs):
         seen.append(1)
         if len(seen) >= first_refused:
             return None
-        return await real(session_factory, claim, limit)
+        return await real(session_factory, claim, limit, **kwargs)
 
     async def unreadable(db, machine_id):
         raise RuntimeError("connection reset")
@@ -1019,9 +1019,9 @@ async def test_a_takeover_the_recheck_saw_fails_the_allocation_even_if_no_later_
     else:
         real_window = phases.claim_window
 
-        async def taken_over_then_checked(session_factory, claim, limit):
+        async def taken_over_then_checked(session_factory, claim, limit, **kwargs):
             await take_over()
-            return await real_window(session_factory, claim, limit)
+            return await real_window(session_factory, claim, limit, **kwargs)
 
         monkeypatch.setattr(phases, "claim_window", taken_over_then_checked)
 

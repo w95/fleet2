@@ -97,7 +97,7 @@ async def _run_replenisher_once(session_factory, machine_svc):
     with patch("app.workers.replenisher.async_session_factory", session_factory):
         with patch("app.workers.replenisher.asyncio.sleep", side_effect=_mock_sleep):
             try:
-                await replenisher_loop(machine_svc)
+                await replenisher_loop(machine_svc, is_leader=lambda: True)
             except _BreakLoop:
                 pass
 
