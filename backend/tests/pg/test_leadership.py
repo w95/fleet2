@@ -355,7 +355,9 @@ async def test_lease_statements_are_bounded_in_the_database(
     seen = []
 
     async def spy(db, *args):
-        for setting in ("statement_timeout", "lock_timeout"):
+        for setting in (
+            "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout",
+        ):
             seen.append(await db.scalar(text(f"SHOW {setting}")))
         return await real(db, *args)
 
@@ -363,7 +365,8 @@ async def test_lease_statements_are_bounded_in_the_database(
 
     await getattr(lease_of(pg_sessions, "a"), operation)()
 
-    assert seen == [leader.LEASE_DB_TIMEOUT] * 2 == ["2s", "2s"]
+    assert seen == [leader.LEASE_DB_TIMEOUT] * 2 + [leader.LEASE_IDLE_TIMEOUT]
+    assert seen == ["2s", "2s", "5s"]
 
 
 async def test_a_release_whose_lock_wait_runs_out_is_not_reported_released(
