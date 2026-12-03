@@ -2,6 +2,7 @@
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import delete, update
 from datetime import datetime, timedelta, timezone
 
 from app.db.operations import (
@@ -10,18 +11,24 @@ from app.db.operations import (
     count_machines_by_pool,
     create_machine_record,
     create_session_record,
-    get_expired_sessions,
+    end_live_sessions,
+    expired_session_ids,
     get_machine,
+    get_pool_config,
     get_session,
+    is_lock_timeout,
     list_machines,
     list_sessions,
+    lock_pool_config,
     pop_destroy_queue,
     record_pool_event,
     record_state_transition,
-    update_machine_pool,
+    set_lock_timeout,
+    transition_machine,
     update_session_status,
+    upsert_pool_config,
 )
-from app.db.models import Machine
+from app.db.models import Machine, PoolConfig, Session
 
 
 @pytest.mark.asyncio
@@ -61,16 +68,19 @@ async def test_get_machine(db_session):
 
 @pytest.mark.asyncio
 async def test_claim_hot_machine(db_session, seed_machines):
-    machine = await claim_hot_machine(db_session)
-    assert machine is not None
+    claim = await claim_hot_machine(db_session)
+    assert claim is not None
+    machine = claim.machine
+    assert claim.generation == machine.generation == 1
     assert machine.pool == "assigned"
     assert machine.id in ("m_hot1", "m_hot2")
 
 
 @pytest.mark.asyncio
 async def test_claim_cold_machine(db_session, seed_machines):
-    machine = await claim_cold_machine(db_session)
-    assert machine is not None
+    claim = await claim_cold_machine(db_session)
+    assert claim is not None
+    machine = claim.machine
     assert machine.pool == "starting"
     assert machine.id == "m_cold1"
 
@@ -84,12 +94,14 @@ async def test_count_machines_by_pool(db_session, seed_machines):
 
 
 @pytest.mark.asyncio
-async def test_update_machine_pool(db_session, seed_machines):
-    machine = await update_machine_pool(
-        db_session, "m_hot1", "assigned", "test"
+async def test_transition_machine(db_session, seed_machines):
+    result = await transition_machine(
+        db_session, "m_hot1", "assigned", {"hot"}, reason="test"
     )
-    assert machine is not None
+    assert result.applied
+    machine = await get_machine(db_session, "m_hot1")
     assert machine.pool == "assigned"
+    assert machine.generation == result.generation == 1
 
 
 @pytest.mark.asyncio
@@ -103,8 +115,9 @@ async def test_pop_destroy_queue(db_session):
         image="test:latest",
         pool="destroy_queue",
     )
-    machine = await pop_destroy_queue(db_session)
-    assert machine is not None
+    claim = await pop_destroy_queue(db_session)
+    assert claim is not None
+    machine = claim.machine
     assert machine.id == "m_destroy"
     assert machine.pool == "destroying"
 
@@ -127,7 +140,7 @@ async def test_create_and_get_session(db_session, seed_machines):
 
 
 @pytest.mark.asyncio
-async def test_get_expired_sessions(db_session, seed_machines):
+async def test_expired_session_ids(db_session, seed_machines):
     now = datetime.now(timezone.utc)
     # Create an expired session
     await create_session_record(
@@ -141,9 +154,8 @@ async def test_get_expired_sessions(db_session, seed_machines):
     session.expires_at = now - timedelta(seconds=10)
     await db_session.flush()
 
-    expired = await get_expired_sessions(db_session)
-    assert len(expired) >= 1
-    assert any(s.id == "sess_expired" for s in expired)
+    expired = await expired_session_ids(db_session)
+    assert expired == ["sess_expired"]
 
 
 @pytest.mark.asyncio
@@ -192,3 +204,117 @@ async def test_record_pool_event(db_session):
         details="test details",
     )
     # No error means success
+
+
+# ---------------------------------------------------------------------------
+# Ending every live session, and the pool configuration row
+# ---------------------------------------------------------------------------
+
+
+async def test_end_live_sessions_ends_all_of_them_and_nothing_else(db_session):
+    # More than list_sessions returns by default.
+    live = {f"s_live{i:03}" for i in range(130)}
+    others = {"pending", "released", "expired", "lost"}
+    db_session.add_all(
+        [Session(id=i, status="live", ttl=600) for i in live]
+        + [Session(id=f"s_{s}", status=s, ttl=600) for s in others]
+    )
+    await db_session.flush()
+
+    ended = await end_live_sessions(db_session, "released", "why")
+
+    assert sorted(ended) == sorted(live)
+    stored = {
+        s.id: (s.status, s.release_reason, s.released_at is not None)
+        for s in await list_sessions(db_session, limit=1000)
+    }
+    for session_id in live:
+        assert stored[session_id] == ("released", "why", True)
+    for status in others:
+        assert stored[f"s_{status}"] == (status, None, False)
+
+
+async def test_end_live_sessions_with_none_live(db_session):
+    assert await end_live_sessions(db_session, "released", "why") == []
+
+
+async def _without_the_row(db_session):
+    """The schema fixture seeds row 1, as migration 0002 does; these tests
+    are about a database that lacks it."""
+    await db_session.execute(delete(PoolConfig))
+    await db_session.flush()
+
+
+async def test_lock_pool_config_requires_the_row(db_session):
+    await _without_the_row(db_session)
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await lock_pool_config(db_session)
+
+
+async def test_upsert_pool_config_does_not_insert(db_session):
+    await _without_the_row(db_session)
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await upsert_pool_config(db_session, paused=True)
+
+    assert await get_pool_config(db_session) is None
+
+
+async def test_the_shared_lock_requires_the_row_like_the_exclusive_one(db_session):
+    """An allocation must not go ahead where pool stop could not run."""
+    from app.db.operations import allocation_paused, lock_pool_config_shared
+
+    await _without_the_row(db_session)
+
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await lock_pool_config_shared(db_session)
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await allocation_paused(db_session)
+
+
+async def test_upsert_pool_config_updates_the_row(db_session):
+    await db_session.execute(update(PoolConfig).values(paused=False, warm_pool_min=3))
+    await db_session.flush()
+
+    await upsert_pool_config(db_session, paused=True)
+
+    config = await get_pool_config(db_session)
+    assert (config.paused, config.warm_pool_min) == (True, 3)
+
+
+# ---------------------------------------------------------------------------
+# Lock waits (the Postgres side is in tests/pg/)
+# ---------------------------------------------------------------------------
+
+
+class _PgError(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+def _wrapped(sqlstate: str, how: str) -> Exception:
+    outer = Exception("wrapped")
+    if how == "orig":
+        outer.orig = _PgError(sqlstate)
+    elif how == "cause":
+        outer.__cause__ = _PgError(sqlstate)
+    else:
+        outer.orig = Exception("dbapi")
+        outer.orig.__cause__ = _PgError(sqlstate)
+    return outer
+
+
+@pytest.mark.parametrize("how", ["orig", "cause", "orig-then-cause"])
+def test_is_lock_timeout_looks_through_wrappers(how):
+    assert is_lock_timeout(_wrapped("55P03", how))
+    assert not is_lock_timeout(_wrapped("23505", how))
+
+
+def test_is_lock_timeout_on_other_errors():
+    assert is_lock_timeout(_PgError("55P03"))
+    assert not is_lock_timeout(RuntimeError("lock timeout"))
+    assert not is_lock_timeout(TimeoutError())
+
+
+async def test_set_lock_timeout_does_nothing_on_sqlite(db_session):
+    await set_lock_timeout(db_session)

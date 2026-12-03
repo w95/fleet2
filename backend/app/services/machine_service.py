@@ -8,6 +8,22 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Seconds Fly waits after SIGTERM before it kills a stopping machine.
+DEFAULT_STOP_KILL_TIMEOUT = 10
+
+
+class FlyResponseError(Exception):
+    """Fly answered with a success status but a body that is not what the
+    call promises. Callers treat it like any other failed call: it says
+    nothing about the machine."""
+
+
+def _json(resp: httpx.Response):
+    try:
+        return resp.json()
+    except ValueError as e:
+        raise FlyResponseError(f"Fly answered {resp.status_code} with no JSON body") from e
+
 
 class MachineService:
     """Manages Fly.io machine lifecycle via Machines API."""
@@ -112,11 +128,21 @@ class MachineService:
         resp.raise_for_status()
         return resp.json()
 
-    async def update_machine(self, machine_id: str, config: dict) -> dict:
-        """Update a machine's configuration."""
+    async def update_machine(
+        self, machine_id: str, config: dict, *, skip_launch: bool = False
+    ) -> dict:
+        """Update a machine's configuration.
+
+        With ``skip_launch`` Fly applies the update without starting the
+        machine; it ends up ``stopped`` (Fly's Machines API documentation).
+        Not allowed for spot machines.
+        """
+        body: dict = {"config": config}
+        if skip_launch:
+            body["skip_launch"] = True
         resp = await self.client.post(
             self._url(f"machines/{machine_id}"),
-            json={"config": config},
+            json=body,
             headers=self._headers(),
             timeout=30.0,
         )
@@ -132,23 +158,39 @@ class MachineService:
         )
         resp.raise_for_status()
 
-    async def stop_machine(self, machine_id: str) -> None:
-        """Stop a running machine."""
+    async def stop_machine(
+        self, machine_id: str, kill_timeout: int = DEFAULT_STOP_KILL_TIMEOUT
+    ) -> None:
+        """Ask Fly to stop a running machine.
+
+        Fly sends SIGTERM, then SIGKILL after ``kill_timeout`` seconds.
+        Without a timeout Chromium can take over 90 seconds to exit on its
+        own. A successful call means Fly accepted the stop, not that the
+        machine has stopped.
+        """
         resp = await self.client.post(
             self._url(f"machines/{machine_id}/stop"),
+            json={"timeout": f"{kill_timeout}s"},
             headers=self._headers(),
             timeout=30.0,
         )
         resp.raise_for_status()
 
     async def destroy_machine(self, machine_id: str) -> None:
-        """Delete/destroy a machine permanently."""
+        """Delete/destroy a machine permanently.
+
+        A 404 means the machine no longer exists, which is the outcome asked
+        for, so it counts as success. Any other error status raises.
+        """
         resp = await self.client.delete(
             self._url(f"machines/{machine_id}"),
             headers=self._headers(),
             params={"force": "true"},
             timeout=30.0,
         )
+        if resp.status_code == 404:
+            logger.info(f"Machine {machine_id} was already gone from Fly (404)")
+            return
         resp.raise_for_status()
 
     async def get_machine(self, machine_id: str) -> dict:
@@ -161,15 +203,59 @@ class MachineService:
         resp.raise_for_status()
         return resp.json()
 
+    async def find_machine(self, machine_id: str) -> dict | None:
+        """Get one machine, or None when Fly answers 404: the only answer
+        that means the machine does not exist.
+
+        A success must be a JSON object for the machine asked for (same
+        ``id``) with a non-empty ``state`` string; anything else raises
+        ``FlyResponseError``. Any other error status raises
+        ``httpx.HTTPStatusError``.
+        """
+        resp = await self.client.get(
+            self._url(f"machines/{machine_id}"),
+            headers=self._headers(),
+            timeout=10.0,
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        data = _json(resp)
+        if not isinstance(data, dict):
+            raise FlyResponseError(
+                f"Fly answered {resp.status_code} for machine {machine_id} "
+                f"with {type(data).__name__}, not a machine"
+            )
+        if data.get("id") != machine_id:
+            raise FlyResponseError(
+                f"Fly answered for machine {data.get('id')!r} when asked "
+                f"for {machine_id}"
+            )
+        state = data.get("state")
+        if not isinstance(state, str) or not state:
+            raise FlyResponseError(f"Fly gave machine {machine_id} no state")
+        return data
+
     async def list_machines(self) -> list[dict]:
-        """List all machines in the app."""
+        """List all machines in the app.
+
+        A success must be a JSON array; anything else raises
+        ``FlyResponseError``. Entries are returned as Fly sent them; callers
+        use only entries that are objects with a string ``id``.
+        """
         resp = await self.client.get(
             self._url("machines"),
             headers=self._headers(),
             timeout=15.0,
         )
         resp.raise_for_status()
-        return resp.json()
+        data = _json(resp)
+        if not isinstance(data, list):
+            raise FlyResponseError(
+                f"Fly answered {resp.status_code} for the machine list "
+                f"with {type(data).__name__}, not a list"
+            )
+        return data
 
     async def wait_for_state(
         self, machine_id: str, state: str, timeout: int = 60

@@ -5,7 +5,11 @@ primary_region = "iad"
   dockerfile = "Dockerfile"
 
 [env]
-  BACKEND_URL = "http://fleet-control.flycast"
+  # The control plane over Fly's private network (6PN, WireGuard), straight
+  # to its machines on port 8080. Not Flycast: the control plane forces
+  # HTTPS, which Fly's documentation says not to combine with Flycast. A
+  # BACKEND_URL secret, if set, takes precedence over this value.
+  BACKEND_URL = "http://fleet-control.internal:8080"
 
 [http_service]
   internal_port = 8080

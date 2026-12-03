@@ -1,280 +1,952 @@
-"""Dead watcher — detects dead/unhealthy machines on a 15s interval.
+"""Dead watcher: reconciles the database with the Fly Machines API every 15s.
 
-This is the single source of truth reconciliation loop. It compares
-the DB state against the Fly Machines API and fixes any drift.
+One pass:
+
+0. End every live session that its machine is not bound to exactly
+   (``sweep_unbound_sessions``): such a session can never be routed, and
+   only older code could leave one. Database only; no Fly call.
+1. Snapshot every machine row that is not ``destroyed`` (ID, state,
+   generation, ``state_changed_at``, session link, and for ``stopping`` rows
+   when the current stop began) and the database clock, in one short
+   transaction.
+2. List the machines on Fly, with no transaction open.
+3. Adopt orphans: a ``browser-*`` machine on Fly with no row in the
+   snapshot, created at least ``ORPHAN_GRACE_SECONDS`` ago, gets a row in
+   ``destroy_queue`` (or its ``destroyed`` tombstone row is requeued), if a
+   fresh read by ID confirms it is a live machine that is still an orphan.
+   The destroy processor deletes it. This step reads from Fly but never
+   asks Fly to change anything.
+4. For each snapshot row, ``decide`` from the list whether it may need a
+   repair. The list only nominates: the machine is then read from Fly by ID,
+   with no transaction open, and ``decide`` runs again on that answer. Only
+   a repair the fresh answer still calls for is applied, in its own short
+   transaction.
+
+Every read by ID is bounded by ``phases.CONFIRM_READ_SECONDS``, and steps 3
+and 4 run at most ``phases.CONFIRM_CONCURRENCY`` machines at a time, so one
+slow machine does not hold up the others. Only a 404 means a machine is
+gone; a read that fails, runs out of time or returns anything but this
+machine with a state skips it for the pass.
+
+Rules every repair follows:
+
+* **Deadline.** Rows in an in-flight state (``states.IN_FLIGHT``) belong to
+  whoever moved them there until ``state_changed_at`` is
+  ``DEADLINE_SECONDS`` old; a null ``state_changed_at`` counts as old.
+  Stable states are handled at once.
+* **Confirm before acting.** A repair is decided from a fresh read of the
+  machine by ID, never from the list alone. A read that fails skips the
+  machine for this pass; a 404 means gone.
+* **Claim before acting.** Every write is guarded on the state and
+  generation in the snapshot, so a machine that moved on since is skipped.
+  A repair that calls Fly first commits a claim (the move to ``stopping``),
+  then re-checks the claim immediately before the call and calls Fly only
+  if it still holds and is younger than the deadline, within
+  ``phases.FLY_PHASE_SECONDS`` and before the claim's deadline. A request Fly
+  has already accepted cannot be recalled (see ``app.workers.phases``).
+* **One transaction per repair.** It locks the machine's session (if the
+  snapshot links one) before the machine, ends that session as ``lost``
+  only if it is still live and bound to this machine, and only if the
+  machine's move applied. The machine's session link is cleared in the same
+  write as its move. Every lock wait is bounded; a repair that runs out is
+  skipped for this pass.
+* **No guessing.** A Fly call that fails leaves the row in its in-flight
+  state; the next pass past the deadline decides from what Fly reports.
+  ``stopping`` is bounded in total: after ``STOPPING_LIMIT_SECONDS`` without
+  a confirmed stop the machine is queued for destroy.
+
+Leadership (``app.workers.leader``): the loop runs a pass only while this
+process leads, with a check bound to the epoch the pass began in. Within a
+pass the check is asked before each step (each unbound session ended, the
+snapshot, each queued job before its first read) and immediately before
+every Fly call (the list, each read by ID, each stop), and before each
+repair and each adoption is written; once it fails, after any lapse, the
+pass sends nothing more and writes no new repair. A stop repair whose claim
+committed just before leadership ended leaves the row ``stopping`` for the
+leader's dead watcher.
 """
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
-ORPHAN_GRACE_SECONDS = 60  # ignore Fly machines younger than this before destroying
+from sqlalchemy import select
 
+from app.config import settings
+from app.db import states
 from app.db.engine import async_session_factory
+from app.db.models import Machine
 from app.db.operations import (
-    get_machine,
-    list_machines,
+    db_utc_now,
+    end_session,
+    is_exactly_bound,
+    finalize_destroyed,
+    insert_machine_if_absent,
+    is_lock_timeout,
+    lock_session,
+    read_machine_state,
     record_pool_event,
-    update_machine_pool,
+    record_state_transition,
+    set_lock_timeout,
+    stopping_since,
+    transition_machine,
+    unbound_live_session_ids,
     update_session_status,
 )
 from app.services.machine_service import MachineService
+from app.workers.phases import (
+    DEADLINE_SECONDS,
+    LeaderCheck,
+    Leadership,
+    NotLeader,
+    SessionFactory,
+    confirm,
+    fly_phase,
+    require_leader,
+    run_bounded,
+)
 
 logger = logging.getLogger(__name__)
 
+INTERVAL_SECONDS = 15
 
-async def _mark_session_lost(
-    db, machine, reason: str
-) -> None:
-    """Mark a machine's session as lost and clear the bidirectional link."""
-    if machine.session_id:
-        await update_session_status(db, machine.session_id, "lost", reason)
-        session_id = machine.session_id
-        machine.session_id = None
+# DEADLINE_SECONDS (imported from phases): how long a row may stay in an
+# in-flight state before the watcher takes it over.
+
+# How long a machine may stay stopping in total, across resent stops, before
+# it is queued for destroy instead.
+STOPPING_LIMIT_SECONDS = 600
+
+# Fly machines younger than this with no row are left alone: the replenisher
+# inserts a machine's row only after Fly has created it.
+ORPHAN_GRACE_SECONDS = 60
+
+ORPHAN_NAME_PREFIX = "browser-"
+
+# Fly states of a machine that is already going away. Not an orphan to adopt.
+_FLY_GOING = frozenset({"destroying", "destroyed"})
+
+
+@dataclass(frozen=True)
+class MachineSnapshot:
+    """What the watcher read about one machine row, as plain values."""
+
+    id: str
+    pool: str
+    generation: int
+    state_changed_at: datetime | None
+    session_id: str | None
+    # For a stopping row: when its current stop began, by the transition log
+    # (``operations.stopping_since``). None when the log has nothing.
+    stopping_since: datetime | None = None
+
+
+# Repair actions.
+MOVE = "move"  # database only: transition to ``to_state``
+FINALIZE = "finalize"  # database only: ``destroyed`` with cost
+STOP = "stop"  # claim to ``stopping``, commit, then ask Fly to stop
+
+
+@dataclass(frozen=True)
+class Repair:
+    action: str
+    reason: str
+    to_state: str | None = None
+    # Why the machine's live session, if it has one, ends as lost.
+    session_reason: str = "machine_lost"
+    event: str | None = None
+    details: str | None = None
+
+
+# --- Deciding ---
+
+
+def past_deadline(snapshot: MachineSnapshot, now: datetime) -> bool:
+    """Whether an in-flight row is old enough for the watcher to act on.
+    ``now`` and ``state_changed_at`` both come from the database clock."""
+    if snapshot.state_changed_at is None:
+        return True
+    return (now - snapshot.state_changed_at).total_seconds() >= DEADLINE_SECONDS
+
+
+def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
+    """Whether a stopping row has been stopping for ``STOPPING_LIMIT_SECONDS``
+    in total. Without a log entry it falls back to ``state_changed_at``; with
+    neither it counts as too long, as a null deadline counts as passed."""
+    since = snapshot.stopping_since or snapshot.state_changed_at
+    if since is None:
+        return True
+    return (now - since).total_seconds() >= STOPPING_LIMIT_SECONDS
+
+
+def _health_critical(fly: dict) -> bool:
+    """Whether Fly reports a critical health check. Checks in a shape Fly
+    does not document say nothing, so they never count as critical."""
+    checks = fly.get("checks")
+    if not isinstance(checks, list):
+        return False
+    return any(isinstance(c, dict) and c.get("status") == "critical" for c in checks)
+
+
+def decide(
+    snapshot: MachineSnapshot, fly: dict | None, now: datetime
+) -> Repair | None:
+    """The reconcile table: what to do with one row, given what Fly reports
+    for it (``None`` when Fly does not have it). Returns None to leave it.
+
+    A Fly state of ``destroyed`` counts as missing.
+    """
+    pool = snapshot.pool
+    if pool in states.IN_FLIGHT and not past_deadline(snapshot, now):
+        return None
+
+    fly_state = fly.get("state", "") if fly is not None else None
+    gone = fly is None or fly_state == "destroyed"
+    seen = "missing" if fly is None else fly_state
+
+    def lost() -> Repair:
+        return Repair(
+            FINALIZE,
+            "missing_from_fly_api" if fly is None else "destroyed_on_fly",
+            session_reason=(
+                "machine_disappeared" if fly is None else "machine_destroyed"
+            ),
+            event="machine_lost",
+            details=f"Machine {seen} on Fly (was {pool})",
+        )
+
+    def reconciled(to_state: str, reason: str = "dead_watcher_reconcile") -> Repair:
+        return Repair(
+            MOVE,
+            reason,
+            to_state=to_state,
+            event="machine_state_reconciled",
+            details=f"{pool}->{to_state} (Fly says {seen})",
+        )
+
+    if pool == states.PROVISIONING:
+        # Recreating is cheaper than finishing a half-set-up machine.
+        return reconciled(states.DESTROY_QUEUE, "provisioning_timeout")
+
+    if pool == states.STARTING:
+        if gone:
+            return lost()
+        if fly_state == "started":
+            return reconciled(states.HOT)
+        if fly_state == "stopped":
+            return reconciled(states.COLD)
+        return reconciled(states.DESTROY_QUEUE, f"start_stuck: fly={fly_state}")
+
+    if pool == states.STOPPING:
+        if gone:
+            return lost()
+        if fly_state == "stopped":
+            return reconciled(states.COLD)
+        if stopping_too_long(snapshot, now):
+            # Not cold: the stop was never confirmed.
+            return Repair(
+                MOVE,
+                "stop_timeout",
+                to_state=states.DESTROY_QUEUE,
+                event="machine_stop_timed_out",
+                details=(
+                    f"stopping for over {STOPPING_LIMIT_SECONDS}s, Fly says {seen}"
+                ),
+            )
+        if fly_state == "started":
+            # The stop did not take: send it again. The claim gives the row a
+            # fresh timestamp, so the next attempt waits a full deadline.
+            return Repair(
+                STOP,
+                "retry_stop",
+                event="machine_stop_retried",
+                details="stopping in DB, started on Fly",
+            )
+        # Not in the table (Fly stopping, created, ...): leave it until it
+        # resolves or the stopping limit is reached.
+        logger.warning(
+            f"Machine {snapshot.id} is past its deadline in stopping "
+            f"and Fly says {fly_state}; leaving it"
+        )
+        return None
+
+    if pool == states.DESTROYING:
+        if gone:
+            return Repair(
+                FINALIZE,
+                "confirmed_destroyed",
+                session_reason="machine_destroyed",
+                event="machine_destroyed",
+                details=f"Fly says {seen}; finalised by the dead watcher",
+            )
+        # The delete failed or its outcome was never written. Requeueing
+        # gives a fresh timestamp, which puts it at the back of the queue.
+        return reconciled(states.DESTROY_QUEUE, "retry_destroy")
+
+    if pool == states.DESTROY_QUEUE:
+        if gone:
+            return Repair(
+                FINALIZE,
+                "confirmed_destroyed",
+                session_reason="machine_destroyed",
+                event="machine_destroyed",
+                details=f"Fly says {seen}; finalised by the dead watcher",
+            )
+        return None
+
+    if pool == states.COLD:
+        if gone:
+            return lost()
+        if fly_state == "started":
+            # Billing leak. cold means confirmed stopped, so no grace.
+            return Repair(
+                STOP,
+                "billing_leak",
+                event="billing_leak_stopped",
+                details="cold in DB but started on Fly, stopping",
+            )
+        return None
+
+    if pool == states.HOT:
+        if gone:
+            return lost()
+        if fly_state == "stopped":
+            return reconciled(states.COLD)
+        if fly_state == "stopping":
+            return reconciled(states.STOPPING)
+        if _health_critical(fly):
+            return Repair(
+                MOVE,
+                "health_check_failed",
+                to_state=states.DESTROY_QUEUE,
+                event="machine_unhealthy",
+                details="Health checks critical",
+            )
+        return None
+
+    if pool == states.ASSIGNED:
+        if gone:
+            return lost()
+        if fly_state in ("stopped", "stopping"):
+            # cold only on a confirmed stop; a stopping machine stays
+            # stopping until Fly reports it stopped.
+            to_state = states.COLD if fly_state == "stopped" else states.STOPPING
+            return Repair(
+                MOVE,
+                f"unexpected_{fly_state}",
+                to_state=to_state,
+                session_reason=f"machine_{fly_state}",
+                event="machine_unexpected_state",
+                details=f"expected=assigned, actual={fly_state}",
+            )
+        if _health_critical(fly):
+            return Repair(
+                MOVE,
+                "health_check_failed",
+                to_state=states.DESTROY_QUEUE,
+                session_reason="health_check_failed",
+                event="machine_unhealthy",
+                details="Health checks critical",
+            )
+        return None
+
+    return None
+
+
+# --- Applying ---
+
+
+def _target(repair: Repair) -> str:
+    """The state a repair moves the machine to."""
+    if repair.action == FINALIZE:
+        return states.DESTROYED
+    if repair.action == STOP:
+        return states.STOPPING
+    return repair.to_state
+
+
+async def _commit_repair(db, snapshot: MachineSnapshot, repair: Repair) -> int | None:
+    """Write one repair in ``db``'s transaction. Returns the generation the
+    machine's move produced, or None if it did not apply, in which case
+    nothing else is written.
+
+    Lock order: the session row, then the machine row.
+    """
+    session = None
+    if snapshot.session_id:
+        session = await lock_session(db, snapshot.session_id)
+        if session is not None and not (
+            session.status == "live" and session.machine_id == snapshot.id
+        ):
+            session = None  # no longer this machine's live session
+
+    guard = dict(
+        expected_generation=snapshot.generation,
+        reason=repair.reason,
+        # No watcher move ends in assigned, the only state with a link.
+        session_id=None,
+    )
+    if repair.action == FINALIZE:
+        result = await finalize_destroyed(db, snapshot.id, {snapshot.pool}, **guard)
+    else:
+        result = await transition_machine(
+            db, snapshot.id, _target(repair), {snapshot.pool}, **guard
+        )
+    if not result.applied:
+        return None
+
+    if session is not None:
+        await update_session_status(db, session.id, "lost", repair.session_reason)
         await record_pool_event(
             db,
             event_type="session_lost",
-            machine_id=machine.id,
-            session_id=session_id,
-            details=reason,
+            machine_id=snapshot.id,
+            session_id=session.id,
+            details=repair.session_reason,
         )
+    if repair.event:
+        await record_pool_event(
+            db,
+            event_type=repair.event,
+            machine_id=snapshot.id,
+            details=repair.details,
+        )
+    return result.generation
 
 
-async def dead_watcher_loop(machine_svc: MachineService) -> None:
-    """Background loop that detects dead/unhealthy machines."""
-    while True:
-        try:
-            async with async_session_factory() as db:
-                # Get all non-destroyed machines from DB (including destroying
-                # so we can re-queue stuck destroys)
-                db_machines = await list_machines(db, include_destroying=True)
+async def apply_repair(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    snapshot: MachineSnapshot,
+    repair: Repair,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> bool:
+    """Claim and commit the repair in its own transaction; then, for a stop,
+    run the Fly phase with no transaction open. Returns whether the claim
+    applied.
 
-                # Get actual machine states from Fly API
-                try:
-                    fly_machines = await machine_svc.list_machines()
-                except Exception as e:
-                    logger.error(f"Failed to list machines from Fly API: {e}")
-                    await asyncio.sleep(15)
-                    continue
-
-                fly_states = {m["id"]: m for m in fly_machines}
-
-                # --- Phase 1: Destroy Fly orphans (exist on Fly, not in DB) ---
-                db_ids = {m.id for m in db_machines}
-                for fly_machine in fly_machines:
-                    mid = fly_machine["id"]
-                    name = fly_machine.get("name", "")
-                    if mid not in db_ids and name.startswith("browser-"):
-                        # Grace period: skip machines that may still be mid-registration
-                        created_at_str = fly_machine.get("created_at", "")
-                        if created_at_str:
-                            try:
-                                created_at = datetime.fromisoformat(
-                                    created_at_str.replace("Z", "+00:00")
-                                )
-                                age = (datetime.now(timezone.utc) - created_at).total_seconds()
-                                if age < ORPHAN_GRACE_SECONDS:
-                                    continue
-                            except (ValueError, TypeError):
-                                pass
-                        logger.warning(
-                            f"Orphan machine {mid} ({name}) found on Fly, destroying"
-                        )
-                        try:
-                            await machine_svc.destroy_machine(mid)
-                        except Exception as e:
-                            logger.error(f"Failed to destroy orphan {mid}: {e}")
-
-                # --- Phase 2: Reconcile each DB machine ---
-                for db_machine in db_machines:
-                    fly_data = fly_states.get(db_machine.id)
-
-                    # Machine exists in DB but not on Fly — it's gone
-                    if not fly_data:
-                        if db_machine.pool not in ("destroyed", "destroying", "destroy_queue"):
-                            logger.warning(
-                                f"Machine {db_machine.id} missing from Fly API, "
-                                f"marking as destroyed"
-                            )
-                            await _mark_session_lost(db, db_machine, "machine_disappeared")
-                            await update_machine_pool(
-                                db,
-                                db_machine.id,
-                                "destroyed",
-                                "missing_from_fly_api",
-                            )
-                            await record_pool_event(
-                                db,
-                                event_type="machine_lost",
-                                machine_id=db_machine.id,
-                                details="Machine not found in Fly API",
-                            )
-                        continue
-
-                    fly_state = fly_data.get("state", "")
-
-                    # --- "destroying" machines that still exist on Fly ---
-                    # The destroy_processor failed; re-queue for retry.
-                    if db_machine.pool == "destroying":
-                        if fly_state == "destroyed":
-                            await update_machine_pool(
-                                db, db_machine.id, "destroyed", "confirmed_destroyed"
-                            )
-                        else:
-                            logger.warning(
-                                f"Machine {db_machine.id} stuck in destroying "
-                                f"(Fly: {fly_state}), re-queuing"
-                            )
-                            await update_machine_pool(
-                                db, db_machine.id, "destroy_queue", "retry_destroy"
-                            )
-                        continue
-
-                    # --- "starting" machines: backend may have reloaded mid-warmup ---
-                    if db_machine.pool == "starting":
-                        if fly_state == "started":
-                            logger.info(
-                                f"Machine {db_machine.id} stuck in starting, "
-                                f"Fly says started -> promoting to hot"
-                            )
-                            await update_machine_pool(
-                                db, db_machine.id, "hot", "dead_watcher_reconcile"
-                            )
-                        elif fly_state in ("stopped", "stopping"):
-                            logger.info(
-                                f"Machine {db_machine.id} stuck in starting, "
-                                f"Fly says {fly_state} -> resetting to cold"
-                            )
-                            await update_machine_pool(
-                                db, db_machine.id, "cold", "dead_watcher_reconcile"
-                            )
-                        continue
-
-                    # --- "stopping" machines: reconcile to actual Fly state ---
-                    if db_machine.pool == "stopping":
-                        if fly_state in ("stopped", "created"):
-                            await update_machine_pool(
-                                db, db_machine.id, "cold", "dead_watcher_reconcile"
-                            )
-                        elif fly_state == "started":
-                            # Stop didn't take effect; try again
-                            try:
-                                await machine_svc.stop_machine(db_machine.id)
-                            except Exception:
-                                pass
-                            await update_machine_pool(
-                                db, db_machine.id, "cold", "retry_stop"
-                            )
-                        continue
-
-                    # --- "cold" machine that is actually running on Fly ---
-                    # This is a billing leak! Stop the machine to save money.
-                    if db_machine.pool == "cold" and fly_state == "started":
-                        logger.warning(
-                            f"Machine {db_machine.id} is cold in DB but "
-                            f"started on Fly -> STOPPING to prevent billing leak"
-                        )
-                        try:
-                            await machine_svc.stop_machine(db_machine.id)
-                        except Exception as e:
-                            logger.error(
-                                f"Failed to stop leaked machine {db_machine.id}: {e}"
-                            )
-                            # If we can't stop it, queue for destruction
-                            await update_machine_pool(
-                                db, db_machine.id, "destroy_queue",
-                                "cannot_stop_leaked_machine"
-                            )
-                        await record_pool_event(
-                            db,
-                            event_type="billing_leak_stopped",
-                            machine_id=db_machine.id,
-                            details="cold in DB but started on Fly, stopped",
-                        )
-                        continue
-
-                    # --- "hot" machine that is actually stopped on Fly ---
-                    if db_machine.pool == "hot" and fly_state in (
-                        "stopped",
-                        "stopping",
-                    ):
-                        logger.info(
-                            f"Machine {db_machine.id} is hot in DB but "
-                            f"{fly_state} on Fly -> resetting to cold"
-                        )
-                        await update_machine_pool(
-                            db, db_machine.id, "cold", "dead_watcher_reconcile"
-                        )
-                        await record_pool_event(
-                            db,
-                            event_type="machine_state_reconciled",
-                            machine_id=db_machine.id,
-                            details=f"hot->cold (Fly says {fly_state})",
-                        )
-                        continue
-
-                    # --- "assigned" machine unexpectedly stopped/destroyed ---
-                    if db_machine.pool == "assigned" and fly_state in (
-                        "stopped",
-                        "stopping",
-                        "destroyed",
-                    ):
-                        logger.warning(
-                            f"Machine {db_machine.id} unexpectedly {fly_state}, "
-                            f"session {db_machine.session_id} lost"
-                        )
-                        await _mark_session_lost(
-                            db, db_machine, f"machine_{fly_state}"
-                        )
-                        new_pool = (
-                            "destroyed"
-                            if fly_state == "destroyed"
-                            else "cold"
-                        )
-                        await update_machine_pool(
-                            db,
-                            db_machine.id,
-                            new_pool,
-                            f"unexpected_{fly_state}",
-                        )
-                        await record_pool_event(
-                            db,
-                            event_type="machine_unexpected_state",
-                            machine_id=db_machine.id,
-                            details=f"expected=assigned, actual={fly_state}",
-                        )
-                        continue
-
-                    # --- Health check failures (hot or assigned machines) ---
-                    checks = fly_data.get("checks", [])
-                    if checks and db_machine.pool in ("hot", "assigned"):
-                        failing = [
-                            c
-                            for c in checks
-                            if c.get("status") == "critical"
-                        ]
-                        if failing:
-                            logger.warning(
-                                f"Machine {db_machine.id} failing health checks"
-                            )
-                            await _mark_session_lost(
-                                db, db_machine, "health_check_failed"
-                            )
-                            await update_machine_pool(
-                                db,
-                                db_machine.id,
-                                "destroy_queue",
-                                "health_check_failed",
-                            )
-                            await record_pool_event(
-                                db,
-                                event_type="machine_unhealthy",
-                                machine_id=db_machine.id,
-                                details="Health checks critical",
-                            )
-
+    ``is_leader`` is asked before the repair is written (``NotLeader``,
+    nothing written) and, for a stop, again immediately before the Fly call
+    (nothing sent; the row stays ``stopping`` and True is returned).
+    """
+    require_leader(is_leader)
+    try:
+        async with session_factory() as db:
+            await set_lock_timeout(db)
+            generation = await _commit_repair(db, snapshot, repair)
+            if generation is not None:
                 await db.commit()
-        except Exception as e:
-            logger.error(f"Dead watcher error: {e}")
+            else:
+                # Ends the transaction at once: a refused guard can still
+                # hold the row lock it waited for.
+                await db.rollback()
+    except Exception as e:
+        if is_lock_timeout(e):
+            logger.warning(
+                f"Machine {snapshot.id}: lock wait ran out; skipped this pass"
+            )
+            return False
+        raise
 
-        await asyncio.sleep(15)
+    if generation is None:
+        logger.info(
+            f"Machine {snapshot.id} moved on since the snapshot "
+            f"({snapshot.pool}, generation {snapshot.generation}); skipped"
+        )
+        return False
+
+    logger.warning(
+        f"Machine {snapshot.id}: {snapshot.pool} -> {_target(repair)} ({repair.reason})"
+    )
+    if repair.action == STOP:
+        try:
+            sent = await fly_phase(
+                session_factory,
+                snapshot.id,
+                states.STOPPING,
+                generation,
+                lambda: machine_svc.stop_machine(snapshot.id),
+                is_leader=is_leader,
+            )
+        except NotLeader:
+            logger.warning(
+                f"Machine {snapshot.id}: not the worker leader, so the stop was "
+                f"not sent; it stays stopping until the leader's dead watcher "
+                f"reconciles it"
+            )
+        except Exception as e:
+            # The row stays stopping; a later pass decides from Fly.
+            logger.error(f"Failed to stop machine {snapshot.id}: {e!r}")
+        else:
+            if not sent:
+                logger.warning(
+                    f"Machine {snapshot.id} was taken over before the stop "
+                    f"was sent; not stopping it"
+                )
+    return True
+
+
+def _usable_state(fly: dict) -> bool:
+    state = fly.get("state")
+    return isinstance(state, str) and bool(state)
+
+
+def nominated(snapshot: MachineSnapshot, listed: dict | None, now: datetime) -> bool:
+    """Whether the list gives reason to read this row's machine by ID: the
+    table calls for a repair on what the list says, or the list carries the
+    machine but no usable state, so only a read can tell. In-flight rows
+    inside their deadline are never nominated."""
+    if snapshot.pool in states.IN_FLIGHT and not past_deadline(snapshot, now):
+        return False
+    if listed is not None and not _usable_state(listed):
+        return True
+    return decide(snapshot, listed, now) is not None
+
+
+async def reconcile(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    snapshot: MachineSnapshot,
+    listed: dict | None,
+    now: datetime,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> bool:
+    """Repair one row if the list nominates it and a fresh read by ID
+    confirms it. Returns whether a repair was applied.
+
+    Only a 404 means gone. A read that fails, runs out of time or returns
+    something that is not this machine skips the row for this pass.
+    ``NotLeader`` propagates: the read was not made.
+    """
+    if not nominated(snapshot, listed, now):
+        return False
+    try:
+        fresh = await confirm(machine_svc, snapshot.id, is_leader=is_leader)
+    except NotLeader:
+        raise
+    except Exception as e:
+        logger.warning(
+            f"Could not read machine {snapshot.id} from Fly ({e!r}); "
+            f"skipped this pass"
+        )
+        return False
+    repair = decide(snapshot, fresh, now)
+    if repair is None:
+        logger.info(
+            f"Machine {snapshot.id}: the list was stale "
+            f"(listed {(listed or {}).get('state', 'missing')}, "
+            f"read {(fresh or {}).get('state', 'missing')}); nothing to do"
+        )
+        return False
+    return await apply_repair(
+        session_factory, machine_svc, snapshot, repair, is_leader=is_leader
+    )
+
+
+# --- Orphans ---
+
+
+def _created_at(fly: dict) -> datetime | None:
+    raw = fly.get("created_at")
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if created.tzinfo is None:
+        return None  # Fly reports UTC with an offset; anything else is unreadable
+    return created
+
+
+def _text(value: object, limit: int) -> str | None:
+    """A non-empty string that fits its column, or None."""
+    if isinstance(value, str) and value and len(value) <= limit:
+        return value
+    return None
+
+
+def _orphan_row(fly: dict) -> dict:
+    """Columns for an adopted orphan's row, from Fly's confirmed read, with
+    the settings the replenisher would have used wherever Fly gives nothing
+    usable. Never raises on an odd shape: an orphan that cannot be adopted
+    would keep running, and billing, for ever."""
+    config = fly.get("config")
+    config = config if isinstance(config, dict) else {}
+    guest = config.get("guest")
+    guest = guest if isinstance(guest, dict) else {}
+    cpu_kind, cpus = guest.get("cpu_kind"), guest.get("cpus")
+    size = (
+        f"{cpu_kind}-cpu-{cpus}x"
+        if isinstance(cpu_kind, str) and cpu_kind and isinstance(cpus, int) and not isinstance(cpus, bool) and cpus > 0
+        else None
+    )
+    return dict(
+        machine_id=fly["id"],
+        fly_app=settings.fly_browser_app,
+        region=_text(fly.get("region"), 10) or settings.default_region,
+        size=_text(size, 50) or settings.machine_size,
+        image=_text(config.get("image"), 10_000) or "unknown",
+        ip=_text(fly.get("private_ip"), 100),
+    )
+
+
+async def adopt_orphan(
+    session_factory: SessionFactory,
+    fly: dict,
+    tombstone_generation: int | None = None,
+) -> str | None:
+    """Give an orphan a ``destroy_queue`` row, in one short transaction.
+
+    Returns "adopted" (row inserted), "revived" (a ``destroyed`` tombstone
+    requeued) or None (any other row exists: not an orphan, or not the
+    tombstone the caller confirmed against). A tombstone is revived only if
+    it still has ``tombstone_generation``; with None, none is. The ID is
+    the primary key, so a registration racing with this conflicts instead
+    of slipping through.
+    """
+    machine_id = fly["id"]
+    async with session_factory() as db:
+        await set_lock_timeout(db)
+        if await insert_machine_if_absent(db, pool=states.DESTROY_QUEUE, **_orphan_row(fly)):
+            await record_state_transition(
+                db,
+                machine_id,
+                "orphan",
+                states.DESTROY_QUEUE,
+                "orphan_adopted",
+                created_at=await db_utc_now(db),
+            )
+            await record_pool_event(
+                db,
+                event_type="orphan_adopted",
+                machine_id=machine_id,
+                details=fly.get("name"),
+            )
+            await db.commit()
+            return "adopted"
+
+        if tombstone_generation is not None:
+            result = await transition_machine(
+                db,
+                machine_id,
+                states.DESTROY_QUEUE,
+                {states.DESTROYED},
+                expected_generation=tombstone_generation,
+                reason="orphan_tombstone_revived",
+            )
+            if result.applied:
+                await record_pool_event(
+                    db,
+                    event_type="orphan_adopted",
+                    machine_id=machine_id,
+                    details=f"{fly.get('name')} (destroyed row requeued)",
+                )
+                await db.commit()
+                return "revived"
+        await db.rollback()
+    return None
+
+
+def orphan_candidate(fly: object, known_ids: set[str], now: datetime) -> bool:
+    """Whether a Fly entry is an orphan worth adopting: a ``browser-*``
+    machine with no row in the snapshot, not already going away, created at
+    least ``ORPHAN_GRACE_SECONDS`` before ``now`` by a readable,
+    timezone-aware ``created_at``."""
+    if not isinstance(fly, dict):
+        return False
+    machine_id = fly.get("id")
+    name = fly.get("name")
+    if not isinstance(machine_id, str) or not machine_id or machine_id in known_ids:
+        return False
+    if len(machine_id) > Machine.id.type.length:
+        return False  # cannot be one of ours: no row could hold it
+    if not isinstance(name, str) or not name.startswith(ORPHAN_NAME_PREFIX):
+        return False
+    state = fly.get("state")
+    # A state that is not a string says nothing; the read by ID that every
+    # candidate gets before adoption requires a real one.
+    if isinstance(state, str) and state in _FLY_GOING:
+        return False
+    created = _created_at(fly)
+    if created is None:
+        logger.warning(
+            f"Fly machine {machine_id} ({name}) has no readable created_at; "
+            f"not treating it as an orphan"
+        )
+        return False
+    return (now - created).total_seconds() >= ORPHAN_GRACE_SECONDS
+
+
+async def adopt_if_confirmed(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    listed: dict,
+    known_ids: set[str],
+    now: datetime,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> str | None:
+    """Adopt an orphan the list nominated, if a fresh read by ID confirms
+    it: Fly must return a live machine that is still an orphan candidate. A
+    404, a failed or unusable read, or a machine now going away means skip.
+    Reads only; never asks Fly to change anything. ``is_leader`` is asked
+    before the database pre-read, before the read by ID and before the
+    adoption is written; ``NotLeader`` propagates, with nothing adopted."""
+    machine_id = listed["id"]
+    # A queued job that has not started does not start once leadership is
+    # gone, not even its database read.
+    require_leader(is_leader)
+    # What the database holds before the read: a tombstone may be revived
+    # only if it is still the one this read was made against, so a delete
+    # that completes after the read is not undone.
+    async with session_factory() as db:
+        before = await read_machine_state(db, machine_id)
+        await db.rollback()
+    if before is not None and before[0] != states.DESTROYED:
+        return None  # it has a live row now: not an orphan
+    try:
+        fresh = await confirm(machine_svc, machine_id, is_leader=is_leader)
+    except NotLeader:
+        raise
+    except Exception as e:
+        logger.warning(
+            f"Could not read orphan {machine_id} from Fly ({e!r}); skipped this pass"
+        )
+        return None
+    if fresh is None or not orphan_candidate(fresh, known_ids, now):
+        logger.info(f"Orphan {machine_id} not confirmed by a fresh read; skipped")
+        return None
+    require_leader(is_leader)
+    try:
+        outcome = await adopt_orphan(
+            session_factory,
+            fresh,
+            tombstone_generation=before[1] if before is not None else None,
+        )
+    except Exception as e:
+        if not is_lock_timeout(e):
+            raise
+        logger.warning(
+            f"Orphan {machine_id}: lock wait ran out (a registration may be "
+            f"in progress); skipped this pass"
+        )
+        return None
+    if outcome:
+        logger.warning(
+            f"Orphan machine {machine_id} ({fresh.get('name')}) {outcome}; "
+            f"queued for destroy"
+        )
+    return outcome
+
+
+# --- Live sessions without their machine ---
+
+
+async def end_unbound_session(session_factory: SessionFactory, session_id: str) -> bool:
+    """End one live session whose machine is not bound to it exactly, as
+    ``lost`` with reason ``unbound``, in its own short transaction. The
+    session row is locked and the binding checked again under the lock; a
+    row another transaction holds is skipped for this pass. The machine is
+    neither locked nor changed, and Fly is not called. Returns whether it
+    ended the session.
+
+    No grace period: a session and its binding are committed together (hot
+    claim, cold-start phase 3) and ended together, and a binding is never
+    added to an existing session, so a live session found unbound under its
+    lock stays unbound.
+    """
+    async with session_factory() as db:
+        await set_lock_timeout(db)
+        # A row another transaction holds is skipped, not waited for: the
+        # sweep runs first in the pass and must not hold up the repairs.
+        # The next pass looks at it again.
+        session = await lock_session(db, session_id, skip_locked=True)
+        if session is None or session.status != "live" or await is_exactly_bound(db, session):
+            await db.rollback()
+            return False
+        machine_id = session.machine_id
+        await end_session(db, session_id, "lost", "unbound")
+        await record_pool_event(
+            db,
+            event_type="session_lost",
+            machine_id=machine_id,
+            session_id=session_id,
+            details="unbound",
+        )
+        await db.commit()
+    logger.warning(
+        f"Session {session_id} was live but machine {machine_id} is not bound "
+        f"to it; ended as lost"
+    )
+    return True
+
+
+async def sweep_unbound_sessions(
+    session_factory: SessionFactory, *, is_leader: LeaderCheck | None = None
+) -> list[str]:
+    """End every live session whose machine is not bound to it exactly.
+    Returns the IDs ended. A session whose row another transaction holds is
+    skipped for this pass, without waiting. ``is_leader`` is asked before the
+    candidates are read and before each session is ended; ``NotLeader``
+    propagates, with the sessions not yet reached left as they are."""
+    require_leader(is_leader)
+    async with session_factory() as db:
+        candidates = await unbound_live_session_ids(db)
+        await db.rollback()
+    ended = []
+    for session_id in candidates:
+        require_leader(is_leader)
+        try:
+            if await end_unbound_session(session_factory, session_id):
+                ended.append(session_id)
+        except Exception as e:
+            if not is_lock_timeout(e):
+                raise
+            logger.warning(f"Session {session_id}: lock wait ran out; skipped this pass")
+    return ended
+
+
+# --- One pass ---
+
+
+async def take_snapshot(
+    session_factory: SessionFactory,
+) -> tuple[list[MachineSnapshot], datetime]:
+    """Every row that is not ``destroyed``, and the database clock, read in
+    one short transaction."""
+    async with session_factory() as db:
+        now = await db_utc_now(db)
+        rows = (
+            await db.execute(
+                select(
+                    Machine.id,
+                    Machine.pool,
+                    Machine.generation,
+                    Machine.state_changed_at,
+                    Machine.session_id,
+                ).where(Machine.pool != states.DESTROYED)
+            )
+        ).all()
+        since = await stopping_since(
+            db, [row.id for row in rows if row.pool == states.STOPPING]
+        )
+        await db.rollback()
+    return [MachineSnapshot(*row, stopping_since=since.get(row.id)) for row in rows], now
+
+
+async def run_once(
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> None:
+    """One reconciliation pass. No transaction is open during a Fly call, and
+    nothing is changed on the strength of the list alone.
+
+    With ``is_leader`` given (the loop passes it), ``NotLeader`` is raised
+    instead of listing when it answers False, and every later Fly call of
+    the pass is gated on it too."""
+    session_factory = session_factory or async_session_factory
+
+    try:
+        await sweep_unbound_sessions(session_factory, is_leader=is_leader)
+    except NotLeader:
+        raise
+    except Exception as e:
+        # The sweep never holds up the machine repairs.
+        logger.error(f"Sweep of unbound live sessions failed: {e!r}")
+
+    require_leader(is_leader)
+    snapshots, now = await take_snapshot(session_factory)
+
+    require_leader(is_leader)
+    try:
+        fly_machines = await machine_svc.list_machines()
+    except Exception as e:
+        logger.error(f"Failed to list machines from Fly API: {e}")
+        return
+    entries = [
+        m for m in fly_machines if isinstance(m, dict) and isinstance(m.get("id"), str)
+    ]
+    listed = {m["id"]: m for m in entries}
+    known_ids = {s.id for s in snapshots}
+    wall_now = datetime.now(timezone.utc)
+
+    # The list only nominates. Every nomination is confirmed by a bounded
+    # read by ID, a few at a time, and acted on in its own transaction.
+    # One job per ID, however often Fly lists it. Filter first, then keep the
+    # first eligible entry: a later duplicate that lacks a name or a creation
+    # time must not hide an entry that qualifies.
+    orphans: dict[str, dict] = {}
+    for m in entries:
+        if m["id"] not in orphans and orphan_candidate(m, known_ids, wall_now):
+            orphans[m["id"]] = m
+    jobs = [
+        (
+            machine_id,
+            _bind(
+                adopt_if_confirmed,
+                session_factory,
+                machine_svc,
+                m,
+                known_ids,
+                wall_now,
+                is_leader=is_leader,
+            ),
+        )
+        for machine_id, m in orphans.items()
+    ]
+    jobs += [
+        (
+            snapshot.id,
+            _bind(
+                reconcile,
+                session_factory,
+                machine_svc,
+                snapshot,
+                listed.get(snapshot.id),
+                now,
+                is_leader=is_leader,
+            ),
+        )
+        # reconcile returns at once, with no read, for rows the list does
+        # not nominate.
+        for snapshot in snapshots
+    ]
+    await run_bounded(jobs)
+
+
+def _bind(fn, *args, **kwargs):
+    """A job for ``run_bounded``: ``fn(*args, **kwargs)`` when awaited."""
+    return lambda: fn(*args, **kwargs)
+
+
+async def dead_watcher_loop(
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    leadership: Leadership,
+) -> None:
+    """Background loop: one pass every ``INTERVAL_SECONDS``, run only when
+    ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
+    The pass asks that check before every step and every Fly call; it fails
+    from the first lapse in leadership on.
+
+    ``session_factory`` defaults to the application's
+    ``async_session_factory``, looked up at each pass.
+    """
+    while True:
+        is_leader = leadership.begin_cycle()
+        if is_leader is not None:
+            try:
+                await run_once(machine_svc, session_factory, is_leader=is_leader)
+            except NotLeader:
+                logger.info("Dead watcher pass stopped: not the worker leader")
+            except Exception as e:
+                logger.error(f"Dead watcher error: {e}")
+
+        await asyncio.sleep(INTERVAL_SECONDS)

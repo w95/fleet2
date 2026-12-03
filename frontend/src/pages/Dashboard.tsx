@@ -69,10 +69,12 @@ export default function Dashboard() {
         />
       </div>
 
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+        <Card title="Provisioning" value={pool.provisioning} />
         <Card title="Starting" value={pool.starting} />
         <Card title="Stopping" value={pool.stopping} />
         <Card title="Destroy Queue" value={pool.destroy_queue} />
+        <Card title="Destroying" value={pool.destroying} />
       </div>
     </div>
   );

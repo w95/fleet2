@@ -175,6 +175,9 @@ async def test_list_sessions_admin(client):
 @pytest.mark.asyncio
 @patch("app.config.settings.admin_token", "admin-secret")
 async def test_pool_pause_resume(client):
+    # The row migration 0002 creates; create_all does not.
+    async for db in app.dependency_overrides[get_db]():
+        db.add(PoolConfig(id=1))
     resp = await client.post(
         "/api/ui/pool/stop",
         headers={"Authorization": "Bearer admin-secret"},

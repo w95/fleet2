@@ -4,6 +4,7 @@ import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -96,8 +97,15 @@ async def _warnings(caplog, session_factory) -> list[str]:
 
 
 async def _set_pool_image(factory, image):
+    """Set ``pool_config.browser_image``, or remove the row when ``image`` is
+    None. The test schema seeds row 1, as migration 0002 does."""
     async with factory() as db:
-        db.add(PoolConfig(id=1, browser_image=image))
+        if image is None:
+            await db.execute(delete(PoolConfig).where(PoolConfig.id == 1))
+        else:
+            await db.execute(
+                update(PoolConfig).where(PoolConfig.id == 1).values(browser_image=image)
+            )
         await db.commit()
 
 
@@ -125,8 +133,7 @@ async def test_unpinned_setting_warns_without_a_pool_image(
     monkeypatch, caplog, factory, pool_image
 ):
     monkeypatch.setattr(settings, "browser_image", UNPINNED)
-    if pool_image is not None:
-        await _set_pool_image(factory, pool_image)
+    await _set_pool_image(factory, pool_image)
 
     (message,) = await _warnings(caplog, factory)
 
@@ -140,8 +147,7 @@ async def test_pinned_setting_is_quiet_without_a_pool_image(
     monkeypatch, caplog, factory, pool_image
 ):
     monkeypatch.setattr(settings, "browser_image", PINNED)
-    if pool_image is not None:
-        await _set_pool_image(factory, pool_image)
+    await _set_pool_image(factory, pool_image)
 
     assert await _warnings(caplog, factory) == []
 

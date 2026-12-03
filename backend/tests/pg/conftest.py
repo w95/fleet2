@@ -9,7 +9,8 @@ Unlike the SQLite unit tier, tests here use independent connections and
 committed data:
 
 * ``pg_engine``   engine on a clean database (schema migrated to head, tables
-                  empty).
+                  empty except the ``pool_config`` row 1 that migration 0002
+                  guarantees, at its model defaults).
 * ``pg_sessions`` session factory; each session checks out its own connection.
 * ``pg_seed``     adds rows in a session of its own and commits them.
 
@@ -22,7 +23,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import insert, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -31,8 +32,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from app.db.engine import dispose_within, track_connections
 from app.db.migrate import migrate
-from app.db.models import Base
+from app.db.models import Base, PoolConfig
 from tests.pg.safety import (
     UnsafeTestDatabase,
     assert_migration_target,
@@ -89,6 +91,8 @@ async def _reset_database(engine: AsyncEngine, url: URL) -> None:
         await conn.execute(text(f"SET LOCAL lock_timeout = '{_SETUP_LOCK_TIMEOUT}'"))
         tables = ", ".join(t.name for t in Base.metadata.sorted_tables)
         await conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
+        # Migration 0002 guarantees this row; the code relies on it.
+        await conn.execute(insert(PoolConfig).values(id=1))
     _schema["ready"] = True
 
 
@@ -96,11 +100,14 @@ async def _reset_database(engine: AsyncEngine, url: URL) -> None:
 async def pg_engine(pg_url: URL) -> AsyncIterator[AsyncEngine]:
     """Engine on a freshly emptied test database, pooled like the app's."""
     engine = create_async_engine(pg_url, echo=False, pool_size=10, max_overflow=20)
+    track_connections(engine)
     try:
         await _reset_database(engine, pg_url)
         yield engine
     finally:
-        await engine.dispose()
+        # Bounded, so a connection whose server side has gone but whose
+        # socket never closes cannot hold the run (see dispose_within).
+        await dispose_within(engine)
 
 
 @pytest.fixture
