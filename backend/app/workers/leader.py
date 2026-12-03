@@ -381,30 +381,78 @@ class LeaderLease:
         """Run ``work(db)`` in a session and transaction of their own, within
         ``budget`` seconds in all, clean-up included.
 
-        The statements (the timeouts first, then ``work``) must end
-        ``CLEANUP_RESERVE_SECONDS`` (at most half the budget) before the
-        budget runs out, or ``TimeoutError`` is raised. Closing the session
-        then has half the reserve. A close still running after that has its
-        connection terminated, is awaited until the budget runs out, and is
-        otherwise left to finish on its own: SQLAlchemy shields a session's
-        close from cancellation, so an outer timeout alone would wait for it.
-        An exception from ``work`` propagates once the close is done or
+        The statements (the timeouts first, then ``work``) run as a task of
+        their own and must end ``CLEANUP_RESERVE_SECONDS`` (at most half the
+        budget) before the budget runs out. If they have not, the driver
+        connection is terminated first and the task cancelled after, and
+        ``TimeoutError`` is raised. The order matters: a cancelled statement,
+        commit or rollback makes SQLAlchemy invalidate the connection with a
+        graceful close of its own (up to two seconds for asyncpg) that no
+        timeout around it can cut; on a terminated connection that close
+        returns at once. The same is done when the caller is cancelled.
+
+        Closing the session then has what is left: a close still running
+        near the end has its connection terminated, is awaited until the
+        budget runs out, and is otherwise left to finish on its own
+        (SQLAlchemy also shields a session's close from cancellation). An
+        exception from ``work`` propagates once the close is done or
         abandoned."""
         loop = asyncio.get_running_loop()
         end = loop.time() + budget
         reserve = min(CLEANUP_RESERVE_SECONDS, budget / 2)
         db = self.session_factory()
-        raw = None
+        held: dict[str, object] = {}
+
+        async def statements() -> None:
+            connection = await db.connection()
+            held["raw"] = await connection.get_raw_connection()
+            await set_statement_timeout(db, LEASE_DB_TIMEOUT)
+            await set_lock_timeout(db, LEASE_DB_TIMEOUT)
+            await set_idle_in_transaction_timeout(db, LEASE_IDLE_TIMEOUT)
+            await work(db)
+
+        task = asyncio.create_task(statements())
+        # Its outcome is read below, unless the caller is cancelled first.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        overran = False
         try:
-            async with asyncio.timeout_at(end - reserve):
-                connection = await db.connection()
-                raw = await connection.get_raw_connection()
-                await set_statement_timeout(db, LEASE_DB_TIMEOUT)
-                await set_lock_timeout(db, LEASE_DB_TIMEOUT)
-                await set_idle_in_transaction_timeout(db, LEASE_IDLE_TIMEOUT)
-                await work(db)
+            done, _ = await asyncio.wait(
+                {task}, timeout=max(0.0, end - reserve - loop.time())
+            )
+            overran = not done
         finally:
-            await self._close_within(db, raw, end - reserve / 2, end)
+            # Reached on an overrun and also when the caller is cancelled.
+            if not task.done():
+                _terminate(held.get("raw"))
+                task.cancel()
+                await asyncio.wait(
+                    {task}, timeout=max(0.0, end - reserve / 2 - loop.time())
+                )
+            if task.done():
+                await self._close_within(db, held.get("raw"), end - reserve / 4, end)
+            else:
+                # Still running after its connection was cut: the session is
+                # left to it, and closed once it ends.
+                self._track(asyncio.create_task(self._close_after(task, db)))
+                logger.warning(
+                    f"Worker lease: a lease transaction of {self.holder} did not "
+                    f"end after its connection was terminated; left to finish "
+                    f"on its own"
+                )
+        if overran or task.cancelled():
+            raise TimeoutError("lease statements ran out of their budget")
+        error = task.exception()
+        if error is not None:
+            raise error
+
+    @staticmethod
+    async def _close_after(task: asyncio.Task, db: AsyncSession) -> None:
+        await asyncio.gather(task, return_exceptions=True)
+        await db.close()
+
+    def _track(self, task: asyncio.Task) -> None:
+        self._closing.add(task)
+        task.add_done_callback(self._closed)
 
     async def _close_within(
         self, db: AsyncSession, raw, terminate_at: float, end: float
@@ -413,8 +461,7 @@ class LeaderLease:
         terminate its connection and wait until ``end``; see ``_bounded``."""
         loop = asyncio.get_running_loop()
         closing = asyncio.create_task(db.close())
-        self._closing.add(closing)
-        closing.add_done_callback(self._closed)
+        self._track(closing)
         done, _ = await asyncio.wait(
             {closing}, timeout=max(0.0, terminate_at - loop.time())
         )

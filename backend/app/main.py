@@ -83,28 +83,30 @@ async def lifespan(app: FastAPI):
         # instance leads from the start.
         await lease.start()
 
-        # Each worker idles while this process does not lead.
-        workers.extend(
-            [
-                asyncio.create_task(
-                    ttl_enforcer_loop(
-                        machine_svc, session_svc, proxy_svc, leadership=lease
-                    ),
-                    name="ttl_enforcer",
-                ),
-                asyncio.create_task(
-                    replenisher_loop(machine_svc, leadership=lease),
-                    name="replenisher",
-                ),
-                asyncio.create_task(
-                    destroy_processor_loop(machine_svc, leadership=lease),
-                    name="destroy_processor",
-                ),
-                asyncio.create_task(
-                    dead_watcher_loop(machine_svc, leadership=lease),
-                    name="dead_watcher",
-                ),
-            ]
+        # Each worker idles while this process does not lead. Each task is
+        # added to the list as soon as it exists, so shutdown cancels it
+        # whatever happens next.
+        workers.append(
+            asyncio.create_task(
+                ttl_enforcer_loop(machine_svc, session_svc, proxy_svc, leadership=lease),
+                name="ttl_enforcer",
+            )
+        )
+        workers.append(
+            asyncio.create_task(
+                replenisher_loop(machine_svc, leadership=lease), name="replenisher"
+            )
+        )
+        workers.append(
+            asyncio.create_task(
+                destroy_processor_loop(machine_svc, leadership=lease),
+                name="destroy_processor",
+            )
+        )
+        workers.append(
+            asyncio.create_task(
+                dead_watcher_loop(machine_svc, leadership=lease), name="dead_watcher"
+            )
         )
         logger.info(
             f"Background workers started (worker lease holder ID {lease.holder})"
