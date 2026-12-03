@@ -31,6 +31,7 @@ What ``fly_phase`` guarantees, and what it cannot:
 """
 
 import asyncio
+from contextvars import ContextVar
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -72,20 +73,50 @@ CONFIRM_CONCURRENCY = 4
 assert FLY_PHASE_SECONDS + DEADLINE_MARGIN_SECONDS < DEADLINE_SECONDS
 
 
+# The claims a re-check in this task has read and found gone or changed, as
+# (machine ID, state, generation). ``claim_time_left`` answers None both for a
+# claim that was taken over and for one that has merely run out of time; a
+# caller that must tell the two apart asks ``seen_lost`` afterwards.
+#
+# A claim never comes back: every transition increments the generation, so a
+# row once read with another state or generation can never again match this
+# claim. An entry therefore stays true for as long as it is kept, and a
+# positive reading is never undone by a later read that fails. Only the most
+# recent few are kept: callers ask straight after the re-check, and a worker
+# loop that runs for months must not accumulate them.
+_SEEN_LOST_KEPT = 16
+_seen_lost: ContextVar[tuple[tuple[str, str, int], ...]] = ContextVar(
+    "claims_seen_lost", default=()
+)
+
+
+def seen_lost(claim: "Claim") -> bool:
+    """Whether a re-check in this task read the row and found ``claim`` taken
+    over: another state or generation, or no row at all. False says only
+    that no such read was made here, not that the claim holds."""
+    return (claim.machine_id, claim.state, claim.generation) in _seen_lost.get()
+
+
 async def claim_time_left(
     session_factory: SessionFactory, machine_id: str, state: str, generation: int
 ) -> float | None:
     """Seconds until the claim reaches ``DEADLINE_SECONDS``, by the database
     clock, or None if the committed row no longer has ``state`` and
     ``generation`` or the claim is at or past its deadline. Read in its own
-    short transaction, without locking."""
+    short transaction, without locking.
+
+    A read that shows the claim taken over is also recorded for
+    ``seen_lost``."""
     async with session_factory() as db:
         found = await read_claim(db, machine_id)
         await db.rollback()
-    if found is None:
+    if found is None or (found[0], found[1]) != (state, generation):
+        lost = (machine_id, state, generation)
+        kept = tuple(c for c in _seen_lost.get() if c != lost)
+        _seen_lost.set((*kept, lost)[-_SEEN_LOST_KEPT:])
         return None
     pool, found_generation, changed_at, now = found
-    if (pool, found_generation) != (state, generation) or changed_at is None:
+    if changed_at is None:
         return None
     left = DEADLINE_SECONDS - (now - changed_at).total_seconds()
     return left if left > 0 else None

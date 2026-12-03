@@ -411,7 +411,7 @@ async def register_traffic(
     # handed out. Only a read that shows it lost fails the allocation: the
     # uncordon succeeded, so an assignment that cannot be read is
     # unconfirmed, not lost, and the session is handed out with a warning.
-    status = await claim_status(session_factory, claim)
+    status = LOST if phases.seen_lost(claim) else await claim_status(session_factory, claim)
     if status == LOST:
         logger.warning(f"Machine {claim.machine_id} was taken over during registration")
         return TAKEN_OVER
@@ -425,12 +425,16 @@ async def register_traffic(
 
 async def _refused(session_factory, claim, name, if_not_lost: str) -> str:
     """A re-check before ``name`` refused, so nothing was sent. ``TAKEN_OVER``
-    only if a read shows the claim lost. Otherwise (its time budget ran out,
+    if a read shows the claim lost: the refusing re-check's own read
+    (``phases.seen_lost``), or else a fresh one. Otherwise (its time budget ran out,
     or the claim could not be read) the outcome is ``if_not_lost``: before
     the uncordon that is ``NOT_ROUTABLE``, since the machine was not made
     routable; before a metadata write, after the uncordon succeeded, it is
     ``READY``."""
-    status = await claim_status(session_factory, claim)
+    # The re-check that refused may itself have read the row and found the
+    # claim gone. That evidence stands whatever the read below manages: a
+    # failed diagnostic read must not turn a proven takeover into "unknown".
+    status = LOST if phases.seen_lost(claim) else await claim_status(session_factory, claim)
     if status == LOST:
         logger.warning(
             f"Machine {claim.machine_id} was taken over before {name}; "

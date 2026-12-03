@@ -938,6 +938,108 @@ async def test_a_refused_uncordon_recheck_with_an_unreadable_claim_fails_the_all
 
 
 # ---------------------------------------------------------------------------
+# A takeover the re-check itself read is never downgraded to "unknown"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "stored, lost",
+    [
+        (("assigned", 3), False),  # the claim holds
+        (("assigned", 4), True),  # another generation
+        (("stopping", 3), True),  # another state
+        (None, True),  # no row
+    ],
+    ids=["holds", "other-generation", "other-state", "no-row"],
+)
+async def test_a_recheck_that_reads_a_claim_lost_remembers_it(factory, stored, lost):
+    claim = Claim("m1", states.ASSIGNED, 3)
+    if stored is not None:
+        pool, generation = stored
+        await commit(
+            factory, machine("m1", pool, generation=generation, state_changed_at=ago(0))
+        )
+    assert phases.seen_lost(claim) is False
+
+    left = await phases.claim_time_left(factory, "m1", states.ASSIGNED, 3)
+
+    assert (left is None) is lost
+    assert phases.seen_lost(claim) is lost
+    # Evidence about one claim says nothing about another.
+    assert phases.seen_lost(Claim("m2", states.ASSIGNED, 3)) is False
+
+
+async def test_a_claim_out_of_time_is_not_remembered_as_lost(factory):
+    await commit(
+        factory,
+        machine("m1", "assigned", generation=3, state_changed_at=ago(phases.DEADLINE_SECONDS + 5)),
+    )
+
+    assert await phases.claim_time_left(factory, "m1", states.ASSIGNED, 3) is None
+    assert phases.seen_lost(Claim("m1", states.ASSIGNED, 3)) is False
+
+
+async def test_remembered_takeovers_are_bounded(factory):
+    for generation in range(phases._SEEN_LOST_KEPT + 5):
+        await phases.claim_time_left(factory, "gone", states.ASSIGNED, generation)
+
+    assert len(phases._seen_lost.get()) == phases._SEEN_LOST_KEPT
+    newest = phases._SEEN_LOST_KEPT + 4
+    assert phases.seen_lost(Claim("gone", states.ASSIGNED, newest)) is True
+
+
+@pytest.mark.parametrize("taken_over_before", ["first-metadata-write", "uncordon"])
+async def test_a_takeover_the_recheck_saw_fails_the_allocation_even_if_no_later_read_works(
+    factory, monkeypatch, taken_over_before
+):
+    """The re-check before a Fly call reads the row and finds another
+    generation: the machine was released and given to someone else. Every
+    diagnostic read after that fails. The allocation must still fail as taken
+    over; "could not read" must not hide what the re-check already read."""
+    from app.services.pool_manager import AllocationFailed
+
+    await commit(factory, machine("m1", "hot"))
+    svc = flow_service()
+
+    async def take_over():
+        async with factory() as db:
+            await db.execute(
+                update(Machine)
+                .where(Machine.id == "m1")
+                .values(generation=Machine.generation + 2, session_id="s_other")
+            )
+            await db.commit()
+
+    if taken_over_before == "first-metadata-write":
+
+        async def uncordon_then_taken_over(machine_id):
+            await take_over()
+
+        svc.uncordon = AsyncMock(side_effect=uncordon_then_taken_over)
+    else:
+        real_window = phases.claim_window
+
+        async def taken_over_then_checked(session_factory, claim, limit):
+            await take_over()
+            return await real_window(session_factory, claim, limit)
+
+        monkeypatch.setattr(phases, "claim_window", taken_over_then_checked)
+
+    async def unreadable(db, machine_id):
+        raise RuntimeError("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(phases, "read_machine_state", unreadable)
+
+    with pytest.raises(AllocationFailed, match="taken over"):
+        await make_pm(svc, factory).create_session(ttl=300, api_key="k")
+
+    svc.set_metadata.assert_not_called()
+    svc.stop_machine.assert_not_called()
+    after = await row(factory, "m1")
+    assert (after.pool, after.session_id) == (states.ASSIGNED, "s_other")
+
+
+# ---------------------------------------------------------------------------
 # A phase 3 whose outcome is not known
 # ---------------------------------------------------------------------------
 
