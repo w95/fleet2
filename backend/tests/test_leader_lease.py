@@ -393,6 +393,47 @@ async def test_the_renewal_task_keeps_attempting_and_stop_ends_it(factory, monke
     assert await stored(factory) is None
 
 
+async def test_attempts_are_spaced_one_interval_from_the_start_of_the_last(
+    factory, clock, monkeypatch
+):
+    """Every process attempts once per ``RENEW_INTERVAL_SECONDS``, counted
+    from the start of the previous attempt, so a slow attempt does not
+    stretch the interval (and a non-leader takes over within one)."""
+    began: list[float] = []
+    slept: list[float] = []
+    real = ops.acquire_lease
+
+    async def slow(*args):
+        began.append(clock())
+        clock.advance(3)  # each statement takes three seconds to answer
+        return await real(*args)
+
+    third_sleep = asyncio.Event()
+
+    async def sleep(seconds, *args):
+        slept.append(seconds)
+        if len(slept) == 3:
+            # Three attempts have ended: hold here until stopped.
+            third_sleep.set()
+            await asyncio.Event().wait()
+        clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(leader, "acquire_lease", slow)
+    monkeypatch.setattr(
+        leader, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    )
+    lease = lease_of(factory, clock=clock)
+
+    await lease.start()
+    await asyncio.wait_for(third_sleep.wait(), 2)
+    assert await lease.stop() == RELEASED
+
+    interval = leader.RENEW_INTERVAL_SECONDS
+    assert [b - began[0] for b in began] == [0, interval, 2 * interval]
+    assert slept == [interval - 3] * 3
+
+
 async def test_stop_admitting_ends_leadership_and_every_later_attempt(factory, clock):
     lease = lease_of(factory, clock=clock)
     await lease.attempt()
