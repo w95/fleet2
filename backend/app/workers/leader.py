@@ -22,32 +22,53 @@ The lease is one row of ``worker_leases``, named ``workers``:
   ``SAFETY_MARGIN_SECONDS``. A slow answer therefore shortens leadership; it
   never extends it. The row itself expires ``LEASE_SECONDS`` after the
   database ran the statement, which is later, so the local deadline always
-  falls at least the margin before anyone else can take the row.
+  falls at least the margin before anyone else can take the row. An
+  unexpired row does not by itself make a process leader: only a confirmed
+  attempt does.
 * **Three outcomes per attempt.** Held (statement and commit succeeded): the
   deadline moves. Not held (the statement returned no row: another process
-  holds an unexpired lease): leadership ends at once, whatever happens while
-  the transaction is ended. Unknown (an error, a timeout, a lock wait that
-  ran out, or a commit that did not confirm): the deadline is left exactly
-  as it was, so the process leads until it passes and then stops, unless a
-  later attempt succeeds first.
-* **Bounded.** Each attempt runs in its own short transaction with a
-  statement and lock timeout (``LEASE_DB_TIMEOUT``) and an application
-  deadline around it (``LEASE_CALL_SECONDS``). The lease row is never read
-  or written in a transaction that touches ``pool_config``, a session or a
-  machine.
+  holds an unexpired lease): leadership ends at once, before the transaction
+  is ended, so nothing that happens while it is ended can keep it. Unknown
+  (an error, a timeout, a lock wait that ran out, or a commit that did not
+  confirm): the deadline is left exactly as it was, so the process leads
+  until it passes and then stops, unless a later attempt succeeds first.
+* **Epochs.** Each time the process goes from not leading to leading, its
+  epoch is incremented. A worker cycle takes a check bound to the epoch it
+  began in (``begin_cycle``), so a cycle that outlives a lapse, however
+  short, stops at its next gate even after leadership has been regained:
+  what it counted before the lapse may no longer be true. The epoch is local
+  to the process; it is not a fencing token.
+* **Back-off after an unconfirmed write.** An attempt whose statement may
+  have written the row without the process learning so (a commit that did
+  not confirm, a statement cut off in flight) can leave the row extended
+  while the local deadline runs out, and no one else could take it. So once
+  the process does not lead, it writes nothing to the row until
+  ``HOLD_OFF_SECONDS`` after the end of such an attempt: whatever it wrote
+  has expired by then, with a full interval left for a healthy process to
+  take the row. A process still within its deadline renews as usual. A
+  statement the server refused, or a failure before the statement was sent,
+  wrote nothing and needs no back-off.
+* **Bounded, clean-up included.** Each attempt and the release run in a
+  transaction of their own, with a statement and lock timeout
+  (``LEASE_DB_TIMEOUT``) and ``idle_in_transaction_session_timeout``
+  (``LEASE_IDLE_TIMEOUT``, so the server ends a transaction whose client has
+  gone between the statement and the commit), and an application budget
+  (``LEASE_CALL_SECONDS``) that covers closing the session too: the last
+  ``CLEANUP_RESERVE_SECONDS`` of it are kept for the close, and a close that
+  overruns has its connection terminated and is not waited for beyond the
+  budget. The lease row is never read or written in a
+  transaction that touches ``pool_config``, a session or a machine.
 * **Renewal** is attempted every ``RENEW_INTERVAL_SECONDS``, by leaders and
   non-leaders alike, so a non-leader takes over after a clean release or
-  after expiry.
-* **Shutdown** (``stop``): ``is_leader`` answers False from the first step,
-  the renewal task is stopped, then the row is deleted only if this process
-  still holds it, so a process that has lost the lease cannot release
-  another's. Best effort and bounded; if it fails, the lease expires within
-  ``LEASE_SECONDS``.
+  after expiry, normally within one interval of it.
+* **Shutdown** (``stop``): no worker cycle is admitted from the first step,
+  the renewal task is cancelled and joined, then the row is deleted only if
+  this process still holds it, so a process that has lost the lease cannot
+  release another's. Attempts and the release are serialised, so no attempt
+  can write the row after the release. Best effort and bounded; if it fails,
+  the lease expires within ``LEASE_SECONDS``.
 
-``is_leader()`` reads only the local deadline: no I/O, cannot fail. Workers
-call it at the top of every cycle and pass it to every helper that makes a
-Fly call (``phases.require_leader``), which asks it immediately before each
-call.
+``is_leader()`` reads only the local state: no I/O, cannot fail.
 """
 
 import asyncio
@@ -56,16 +77,20 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import engine as db_engine
 from app.db.operations import (
     acquire_lease,
     release_lease,
+    set_idle_in_transaction_timeout,
     set_lock_timeout,
     set_statement_timeout,
 )
-from app.workers.phases import SessionFactory
+from app.workers.phases import LeaderCheck, SessionFactory
 
 logger = logging.getLogger(__name__)
 
@@ -82,13 +107,30 @@ RENEW_INTERVAL_SECONDS = 10
 # can expire for anyone else.
 SAFETY_MARGIN_SECONDS = 5
 
-# Bounds on one lease statement: in the database (statement and lock waits)
-# and, around the whole attempt, in the application.
+# Bounds on one lease transaction: in the database (statement and lock
+# waits; a transaction left idle by its client) and, around the whole
+# attempt including the session's close, in the application.
 LEASE_DB_TIMEOUT = "2s"
+LEASE_IDLE_TIMEOUT = "5s"
 LEASE_CALL_SECONDS = 3.0
 
-# The same bounds for the release at shutdown.
+# The same bound for the release at shutdown.
 RELEASE_CALL_SECONDS = 3.0
+
+# The end of a budget kept for closing the session (never more than half
+# of it): the first half for a normal close, the second for a close whose
+# connection had to be terminated.
+CLEANUP_RESERVE_SECONDS = 0.8
+
+# How long shutdown still gives closes left running after an overrun.
+SHUTDOWN_CLOSE_WAIT_SECONDS = 0.5
+
+# After an attempt that may have written the row unconfirmed, a process that
+# does not lead writes nothing to it for this long. What it may have written
+# expires LEASE_SECONDS after its statement ran, which is at most the
+# statement timeout (2s, under LEASE_CALL_SECONDS) after the attempt ended;
+# a healthy process then has a full interval to take the row.
+HOLD_OFF_SECONDS = LEASE_SECONDS + LEASE_CALL_SECONDS + RENEW_INTERVAL_SECONDS
 
 assert LEASE_CALL_SECONDS < RENEW_INTERVAL_SECONDS
 # One failed renewal does not end leadership: the next attempt is sent, and
@@ -102,6 +144,7 @@ HOLDER_MAX_LENGTH = 100
 HELD = "held"
 NOT_HELD = "not_held"
 UNKNOWN = "unknown"
+BACKING_OFF = "backing_off"  # no statement sent: see "Back-off" above
 
 # Outcomes of a release.
 RELEASED = "released"  # the delete committed with this process's row
@@ -123,6 +166,36 @@ def make_holder_id(host: str | None = None) -> str:
     suffix = secrets.token_hex(8)
     host = (host or "unknown")[: HOLDER_MAX_LENGTH - len(suffix) - 1]
     return f"{host}-{suffix}"
+
+
+def _refused_by_server(error: BaseException) -> bool:
+    """Whether a statement failed with an error the database itself
+    reported (a lock or statement timeout, a constraint...): the statement
+    then did nothing. A lost connection, a timeout in the application or a
+    cancellation say nothing about whether it ran."""
+    if not isinstance(error, DBAPIError) or error.connection_invalidated:
+        return False
+    orig = error.orig
+    return (
+        getattr(orig, "sqlstate", None) is not None
+        or getattr(orig, "sqlite_errorcode", None) is not None
+    )
+
+
+def _terminate(raw) -> bool:
+    """Close a driver connection at once, without waiting for anything
+    pending on it (asyncpg's ``terminate``), so a stalled clean-up on it
+    fails instead of hanging and the server ends its transaction. Returns
+    whether it could. Never raises."""
+    terminate = getattr(getattr(raw, "driver_connection", None), "terminate", None)
+    if not callable(terminate):
+        return False
+    try:
+        terminate()
+    except Exception as e:  # pragma: no cover - defensive
+        logger.warning(f"Worker lease: terminating a connection failed: {e!r}")
+        return False
+    return True
 
 
 class LeaderLease:
@@ -150,10 +223,20 @@ class LeaderLease:
         # confirmed the lease is held (forward, from that attempt's start)
         # or confirmed it is not (to minus infinity).
         self._deadline = float("-inf")
+        # Incremented at each change from not leading to leading.
+        self._epoch = 0
         self._admitting = True
         self._logged_leading = False
         self._last_attempt: float | None = None
+        # The end of the last attempt that may have written the row without
+        # confirming it; cleared by a confirmed answer.
+        self._maybe_wrote_at: float | None = None
+        self._backoff_logged_for: float | None = None
+        # Attempts and the release, one at a time.
+        self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
+        # Session closes left running after an overrun.
+        self._closing: set[asyncio.Task] = set()
 
     @property
     def session_factory(self) -> SessionFactory:
@@ -164,74 +247,207 @@ class LeaderLease:
         """The local deadline, on ``clock``; minus infinity when not held."""
         return self._deadline
 
+    @property
+    def epoch(self) -> int:
+        """How many times this process has started leading."""
+        return self._epoch
+
     def is_leader(self) -> bool:
-        """Whether this process may run worker steps now: it is not shutting
-        down and the local deadline has not passed. No I/O; never raises."""
+        """Whether this process leads now: it is not shutting down and the
+        local deadline has not passed. No I/O; never raises."""
         return self._admitting and self._clock() < self._deadline
+
+    def begin_cycle(self) -> LeaderCheck | None:
+        """None when this process does not lead now. Otherwise the check one
+        worker cycle passes to its gates: True only while the process leads
+        in the epoch the cycle began in. A lapse, however short, ends the
+        cycle, even once leadership is regained."""
+        if not self.is_leader():
+            return None
+        epoch = self._epoch
+
+        def check() -> bool:
+            return self._epoch == epoch and self.is_leader()
+
+        return check
 
     # --- Acquire and renew ---
 
+    def _now_held(self, began: float) -> None:
+        """A confirmed "held". A new epoch begins if the process was not
+        leading at this instant (never led, lost the lease, or its deadline
+        passed before this answer)."""
+        if not self._clock() < self._deadline:
+            self._epoch += 1
+        self._deadline = began + LEASE_SECONDS - SAFETY_MARGIN_SECONDS
+        self._maybe_wrote_at = None
+
+    def _now_not_held(self) -> None:
+        self._deadline = float("-inf")
+        self._maybe_wrote_at = None
+
+    def _backing_off(self, now: float) -> bool:
+        """Whether an attempt now must not write: the process does not lead
+        and an earlier attempt may have written the row unconfirmed less
+        than ``HOLD_OFF_SECONDS`` ago."""
+        if self._maybe_wrote_at is None or now < self._deadline:
+            return False
+        resume = self._maybe_wrote_at + HOLD_OFF_SECONDS
+        if now >= resume:
+            return False
+        if self._backoff_logged_for != self._maybe_wrote_at:
+            self._backoff_logged_for = self._maybe_wrote_at
+            logger.warning(
+                f"Worker lease: {self.holder} writes nothing to the lease for "
+                f"{resume - now:.0f}s: an earlier attempt may have extended it "
+                f"unconfirmed, and it must expire so another process can take it"
+            )
+        return True
+
     async def attempt(self) -> str:
-        """One acquire-or-renew attempt. Returns ``HELD``, ``NOT_HELD`` or
-        ``UNKNOWN`` (see the module docstring) and moves the local deadline
-        accordingly. Never raises an ``Exception``.
+        """One acquire-or-renew attempt. Returns ``HELD``, ``NOT_HELD``,
+        ``UNKNOWN`` or ``BACKING_OFF`` (no statement sent; see the module
+        docstring) and moves the local deadline accordingly. Never raises an
+        ``Exception``; returns within ``LEASE_CALL_SECONDS`` of taking its
+        turn (attempts and the release run one at a time), clean-up
+        included.
 
         Makes no attempt, and answers ``UNKNOWN``, once shutdown has begun:
         nothing may take the lease again after ``stop`` has started."""
-        if not self._admitting:
-            return UNKNOWN
-        began = self._clock()
-        self._last_attempt = began
-        outcome = UNKNOWN
-        try:
-            async with asyncio.timeout(LEASE_CALL_SECONDS):
-                async with self.session_factory() as db:
-                    await set_statement_timeout(db, LEASE_DB_TIMEOUT)
-                    await set_lock_timeout(db, LEASE_DB_TIMEOUT)
-                    held = await acquire_lease(db, LEASE_NAME, self.holder, LEASE_SECONDS)
-                    if held:
-                        # A renewal counts only once committed: until then
-                        # the row is unchanged for everyone else.
-                        await db.commit()
-                        outcome = HELD
-                    else:
-                        # The statement's answer. Ending the transaction can
-                        # still fail, and that must not turn "another
-                        # process holds it" into "unknown".
-                        outcome = NOT_HELD
-                        await db.rollback()
-        except Exception as e:
-            if outcome == UNKNOWN:
-                logger.warning(
-                    f"Worker lease: attempt by {self.holder} failed ({e!r}); "
-                    f"local deadline left unchanged"
-                )
-            else:
-                logger.warning(
-                    f"Worker lease: attempt by {self.holder} answered {outcome}, "
-                    f"but ending its transaction failed ({e!r}); the answer stands"
-                )
+        async with self._lock:
+            if not self._admitting:
+                return UNKNOWN
+            began = self._clock()
+            self._last_attempt = began
+            if self._backing_off(began):
+                self._note_change("no renewal succeeded before the local deadline")
+                return BACKING_OFF
+            outcome = UNKNOWN
+            maybe_written = False
 
-        if outcome == HELD:
-            self._deadline = began + LEASE_SECONDS - SAFETY_MARGIN_SECONDS
-            self._note_change("the renewal returned after its own deadline")
-        elif outcome == NOT_HELD:
-            self._deadline = float("-inf")
-            self._note_change("another process holds the lease")
-        else:
-            self._note_change("no renewal succeeded before the local deadline")
-        return outcome
+            async def work(db: AsyncSession) -> None:
+                nonlocal outcome, maybe_written
+                maybe_written = True  # from here the statement may run
+                try:
+                    held = await acquire_lease(db, LEASE_NAME, self.holder, LEASE_SECONDS)
+                except Exception as e:
+                    if _refused_by_server(e):
+                        maybe_written = False
+                    raise
+                if held:
+                    # A renewal counts only once committed: until then the
+                    # row is unchanged for everyone else.
+                    await db.commit()
+                    outcome = HELD
+                    self._now_held(began)
+                else:
+                    # The statement's answer, applied before the transaction
+                    # is ended: nothing that happens while it is ended (a
+                    # failure, a stall, a cancellation) can keep leadership.
+                    outcome = NOT_HELD
+                    self._now_not_held()
+                    await db.rollback()
+
+            try:
+                await self._bounded(LEASE_CALL_SECONDS, work)
+            except Exception as e:
+                if outcome == UNKNOWN:
+                    logger.warning(
+                        f"Worker lease: attempt by {self.holder} failed ({e!r}); "
+                        f"local deadline left unchanged"
+                    )
+                else:
+                    logger.warning(
+                        f"Worker lease: attempt by {self.holder} answered "
+                        f"{outcome}, but ending its transaction failed ({e!r}); "
+                        f"the answer stands"
+                    )
+            finally:
+                # Also when cancelled: the statement may have run all the same.
+                if outcome == UNKNOWN and maybe_written:
+                    self._maybe_wrote_at = self._clock()
+
+            if outcome == HELD:
+                self._note_change("the renewal returned after its own deadline")
+            elif outcome == NOT_HELD:
+                self._note_change("another process holds the lease")
+            else:
+                self._note_change("no renewal succeeded before the local deadline")
+            return outcome
+
+    async def _bounded(
+        self, budget: float, work: Callable[[AsyncSession], Awaitable[None]]
+    ) -> None:
+        """Run ``work(db)`` in a session and transaction of their own, within
+        ``budget`` seconds in all, clean-up included.
+
+        The statements (the timeouts first, then ``work``) must end
+        ``CLEANUP_RESERVE_SECONDS`` (at most half the budget) before the
+        budget runs out, or ``TimeoutError`` is raised. Closing the session
+        then has half the reserve. A close still running after that has its
+        connection terminated, is awaited until the budget runs out, and is
+        otherwise left to finish on its own: SQLAlchemy shields a session's
+        close from cancellation, so an outer timeout alone would wait for it.
+        An exception from ``work`` propagates once the close is done or
+        abandoned."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + budget
+        reserve = min(CLEANUP_RESERVE_SECONDS, budget / 2)
+        db = self.session_factory()
+        raw = None
+        try:
+            async with asyncio.timeout_at(end - reserve):
+                connection = await db.connection()
+                raw = await connection.get_raw_connection()
+                await set_statement_timeout(db, LEASE_DB_TIMEOUT)
+                await set_lock_timeout(db, LEASE_DB_TIMEOUT)
+                await set_idle_in_transaction_timeout(db, LEASE_IDLE_TIMEOUT)
+                await work(db)
+        finally:
+            await self._close_within(db, raw, end - reserve / 2, end)
+
+    async def _close_within(
+        self, db: AsyncSession, raw, terminate_at: float, end: float
+    ) -> None:
+        """Close ``db``: wait until ``terminate_at`` (loop clock), then
+        terminate its connection and wait until ``end``; see ``_bounded``."""
+        loop = asyncio.get_running_loop()
+        closing = asyncio.create_task(db.close())
+        self._closing.add(closing)
+        closing.add_done_callback(self._closed)
+        done, _ = await asyncio.wait(
+            {closing}, timeout=max(0.0, terminate_at - loop.time())
+        )
+        if done:
+            return
+        terminated = _terminate(raw)
+        logger.warning(
+            f"Worker lease: closing a lease session of {self.holder} overran its "
+            f"budget; "
+            + ("its connection was terminated" if terminated else "its connection could not be terminated")
+        )
+        done, _ = await asyncio.wait({closing}, timeout=max(0.0, end - loop.time()))
+        if not done:
+            logger.warning(
+                f"Worker lease: a lease session of {self.holder} is still closing; "
+                f"left to finish on its own"
+            )
+
+    def _closed(self, task: asyncio.Task) -> None:
+        self._closing.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.info(f"Worker lease: closing a lease session failed: {task.exception()!r}")
 
     def _note_change(self, why_lost: str) -> None:
         """Log leadership gained or lost, once per change, with the holder
-        ID. Only what the local state shows: leadership is checked locally,
-        so a loss is logged when it is noticed (at the next attempt at the
-        latest)."""
+        ID and the epoch. Only what the local state shows: leadership is
+        checked locally, so a loss is logged when it is noticed (at the next
+        attempt at the latest)."""
         leading = self.is_leader()
         if leading and not self._logged_leading:
             logger.info(
-                f"Worker leadership gained by {self.holder}; valid locally for "
-                f"{self._deadline - self._clock():.1f}s unless renewed"
+                f"Worker leadership gained by {self.holder} (epoch {self._epoch}); "
+                f"valid locally for {self._deadline - self._clock():.1f}s unless renewed"
             )
         elif not leading and self._logged_leading:
             logger.warning(f"Worker leadership lost by {self.holder}: {why_lost}")
@@ -240,7 +456,7 @@ class LeaderLease:
     async def start(self) -> None:
         """Make the first attempt now, so a lone instance leads from the
         start, then keep attempting every ``RENEW_INTERVAL_SECONDS`` in a
-        background task. Bounded by ``LEASE_CALL_SECONDS``; never raises an
+        background task. Bounded (``attempt``); never raises an
         ``Exception``."""
         await self.attempt()
         self._task = asyncio.create_task(self._renew_forever(), name="worker_lease")
@@ -259,59 +475,66 @@ class LeaderLease:
     # --- Shutdown ---
 
     def stop_admitting(self) -> None:
-        """From now on ``is_leader()`` answers False and no attempt is made:
-        no new worker cycle, and no Fly call from a worker, starts after
-        this. Idempotent."""
+        """From now on ``is_leader()`` answers False, so does every cycle's
+        check, and no attempt is made: no new worker cycle, and no Fly call
+        from a worker, starts after this. Idempotent."""
         if self._admitting:
             self._admitting = False
             logger.info(f"Worker lease: {self.holder} stops admitting worker cycles")
 
     async def stop(self) -> str:
-        """Stop admitting, stop the renewal task, then release. Call it after
-        the worker tasks have been cancelled and awaited. Returns the
-        release's outcome; never raises an ``Exception``."""
+        """Stop admitting, cancel and join the renewal task, then release.
+        Call it after the worker tasks have been cancelled and awaited.
+        Returns the release's outcome; never raises an ``Exception``."""
         self.stop_admitting()
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        return await self.release()
+        outcome = await self._release()
+        if self._closing:
+            await asyncio.wait(set(self._closing), timeout=SHUTDOWN_CLOSE_WAIT_SECONDS)
+        return outcome
 
-    async def release(self) -> str:
+    async def _release(self) -> str:
         """Delete the lease row only if this process holds it, in its own
-        bounded transaction. Best effort: never raises an ``Exception``.
+        bounded transaction (``_bounded``). Reached only through ``stop``,
+        once the renewal task is joined; it also waits for any attempt in
+        progress, and stops admitting first, so no attempt can write the
+        row after it. Best effort: never raises an ``Exception``.
 
         Returns ``RELEASED`` only once the delete has committed,
         ``NOT_RELEASED`` when the statement found that this process no longer
         holds the lease (nothing deleted), and ``RELEASE_FAILED`` when it is
         not known: the lease then expires by itself within
-        ``LEASE_SECONDS``. Stops admitting first, so nothing renews after
-        it."""
+        ``LEASE_SECONDS``."""
         self.stop_admitting()
-        self._deadline = float("-inf")
-        outcome = RELEASE_FAILED
-        try:
-            async with asyncio.timeout(RELEASE_CALL_SECONDS):
-                async with self.session_factory() as db:
-                    await set_statement_timeout(db, LEASE_DB_TIMEOUT)
-                    await set_lock_timeout(db, LEASE_DB_TIMEOUT)
-                    if await release_lease(db, LEASE_NAME, self.holder):
-                        await db.commit()
-                        outcome = RELEASED
-                    else:
-                        outcome = NOT_RELEASED
-                        await db.rollback()
-        except Exception as e:
-            if outcome == RELEASE_FAILED:
-                logger.warning(
-                    f"Worker lease: release by {self.holder} not confirmed ({e!r}); "
-                    f"if it is still held it expires within {LEASE_SECONDS}s"
-                )
-            else:
-                logger.warning(
-                    f"Worker lease: release by {self.holder} answered {outcome}, "
-                    f"but ending its transaction failed ({e!r}); the answer stands"
-                )
+        async with self._lock:
+            self._deadline = float("-inf")
+            outcome = RELEASE_FAILED
+
+            async def work(db: AsyncSession) -> None:
+                nonlocal outcome
+                if await release_lease(db, LEASE_NAME, self.holder):
+                    await db.commit()
+                    outcome = RELEASED
+                else:
+                    outcome = NOT_RELEASED
+                    await db.rollback()
+
+            try:
+                await self._bounded(RELEASE_CALL_SECONDS, work)
+            except Exception as e:
+                if outcome == RELEASE_FAILED:
+                    logger.warning(
+                        f"Worker lease: release by {self.holder} not confirmed ({e!r}); "
+                        f"if it is still held it expires within {LEASE_SECONDS}s"
+                    )
+                else:
+                    logger.warning(
+                        f"Worker lease: release by {self.holder} answered {outcome}, "
+                        f"but ending its transaction failed ({e!r}); the answer stands"
+                    )
         if outcome == RELEASED:
             logger.info(f"Worker lease released by {self.holder}")
         elif outcome == NOT_RELEASED:

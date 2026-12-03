@@ -346,11 +346,11 @@ async def test_a_renewal_that_runs_out_of_application_time_changes_nothing(
     await assert_failed_renewal_changes_nothing(a, clock, a.attempt)
 
 
-@pytest.mark.parametrize("operation", ["attempt", "release"])
+@pytest.mark.parametrize("operation", ["attempt", "_release"])
 async def test_lease_statements_are_bounded_in_the_database(
     pg_sessions, monkeypatch, operation
 ):
-    name = {"attempt": "acquire_lease", "release": "release_lease"}[operation]
+    name = {"attempt": "acquire_lease", "_release": "release_lease"}[operation]
     real = getattr(ops, name)
     seen = []
 
@@ -460,24 +460,24 @@ async def setup_watch_orphan(pg_sessions, pg_seed, rec):
     rec.entries["m_orphan"] = rec.listed[0]
 
 
-async def run_loop(monkeypatch, worker: str, pg_sessions, rec, is_leader) -> None:
+async def run_loop(monkeypatch, worker: str, pg_sessions, rec, leadership) -> None:
     """One cycle of the worker's own loop, as the application runs it."""
     if worker == "replenisher":
         module = replenisher
-        loop = replenisher.replenisher_loop(rec.svc, pg_sessions, is_leader=is_leader)
+        loop = replenisher.replenisher_loop(rec.svc, pg_sessions, leadership=leadership)
     elif worker == "ttl_enforcer":
         module = ttl_enforcer
         loop = ttl_enforcer.ttl_enforcer_loop(
-            rec.svc, MagicMock(), ProxyService(rec.svc), pg_sessions, is_leader=is_leader
+            rec.svc, MagicMock(), ProxyService(rec.svc), pg_sessions, leadership=leadership
         )
     elif worker == "destroy_processor":
         module = destroy_processor
         loop = destroy_processor.destroy_processor_loop(
-            rec.svc, pg_sessions, is_leader=is_leader
+            rec.svc, pg_sessions, leadership=leadership
         )
     else:
         module = dead_watcher
-        loop = dead_watcher.dead_watcher_loop(rec.svc, pg_sessions, is_leader=is_leader)
+        loop = dead_watcher.dead_watcher_loop(rec.svc, pg_sessions, leadership=leadership)
     await run_cycles(monkeypatch, module, loop)
 
 
@@ -600,7 +600,7 @@ async def test_a_stalled_holder_makes_no_further_fly_call(
     else:
         fired = after_nth(monkeypatch, instant[1], instant[2], instant[3], clock.stall)
 
-    await run_loop(monkeypatch, worker, pg_sessions, rec, holder.is_leader)
+    await run_loop(monkeypatch, worker, pg_sessions, rec, holder)
 
     assert not holder.is_leader(), "the stall never happened"
     assert fired is None or fired
@@ -636,7 +636,7 @@ async def test_a_holder_that_keeps_leading_makes_every_call(
     rec = LeadingFly(holder.is_leader)
     await setup(pg_sessions, pg_seed, rec)
 
-    await run_loop(monkeypatch, worker, pg_sessions, rec, holder.is_leader)
+    await run_loop(monkeypatch, worker, pg_sessions, rec, holder)
 
     assert rec.calls == [(name, True) for name in calls]
     assert await states_of(pg_sessions) == machines
@@ -654,7 +654,7 @@ async def test_the_ttl_enforcer_begins_no_further_release_once_stalled(
     rec = LeadingFly(holder.is_leader)
     after_nth(monkeypatch, PoolManager, "begin_release", 1, clock.stall)
 
-    await run_loop(monkeypatch, "ttl_enforcer", pg_sessions, rec, holder.is_leader)
+    await run_loop(monkeypatch, "ttl_enforcer", pg_sessions, rec, holder)
 
     assert sorted((await session_statuses(pg_sessions)).values()) == ["live", "released"]
     assert sorted((await states_of(pg_sessions)).values()) == ["assigned", "stopping"]
@@ -676,7 +676,7 @@ async def test_a_holder_whose_deadline_has_passed_does_nothing_at_all(
     before = await states_of(pg_sessions)
 
     for worker in ("replenisher", "ttl_enforcer", "destroy_processor", "dead_watcher"):
-        await run_loop(monkeypatch, worker, pg_sessions, rec, holder.is_leader)
+        await run_loop(monkeypatch, worker, pg_sessions, rec, holder)
 
     assert rec.calls == []
     assert await states_of(pg_sessions) == before
@@ -943,19 +943,19 @@ class Process:
 
     async def start(self) -> None:
         await self.lease.start()
-        check = self.lease.is_leader
+        check = self.lease
         proxy = ProxyService(self.svc)
         self.tasks = [
             asyncio.create_task(loop)
             for loop in (
                 ttl_enforcer.ttl_enforcer_loop(
-                    self.svc, MagicMock(), proxy, self.sessions, is_leader=check
+                    self.svc, MagicMock(), proxy, self.sessions, leadership=check
                 ),
-                replenisher.replenisher_loop(self.svc, self.sessions, is_leader=check),
+                replenisher.replenisher_loop(self.svc, self.sessions, leadership=check),
                 destroy_processor.destroy_processor_loop(
-                    self.svc, self.sessions, is_leader=check
+                    self.svc, self.sessions, leadership=check
                 ),
-                dead_watcher.dead_watcher_loop(self.svc, self.sessions, is_leader=check),
+                dead_watcher.dead_watcher_loop(self.svc, self.sessions, leadership=check),
             )
         ]
 

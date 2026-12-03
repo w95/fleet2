@@ -41,7 +41,10 @@ committed; then ``machine_flows.start_claimed`` with ``hot`` as the target,
 the helper session cold starts use too.
 
 Leadership (``app.workers.leader``): the loop runs a cycle only while this
-process leads. Within a cycle, ``is_leader`` is asked before each machine is
+process leads, with a check bound to the epoch the cycle began in, so a cycle
+that outlives a lapse stops even if leadership is regained: the pool it
+counted may since have been filled by another process. Within a cycle,
+``is_leader`` is asked before each machine is
 created or claimed for warm-up, and immediately before every Fly call: the
 create, the boot wait, the stop, each poll read, the ``DOMAIN`` update, the
 start and the wait after it. When it answers False the cycle stops with
@@ -78,6 +81,7 @@ from app.workers.phases import (
     Claim,
     FlyCallFailed,
     LeaderCheck,
+    Leadership,
     NotLeader,
     SessionFactory,
     bounded_fly,
@@ -473,17 +477,19 @@ async def replenisher_loop(
     machine_svc: MachineService,
     session_factory: SessionFactory | None = None,
     *,
-    is_leader: LeaderCheck,
+    leadership: Leadership,
 ) -> None:
-    """Background loop: one cycle every ``INTERVAL_SECONDS``, run only while
-    ``is_leader()`` (``LeaderLease.is_leader``) answers True at its top; the
-    cycle asks it again before every Fly call.
+    """Background loop: one cycle every ``INTERVAL_SECONDS``, run only when
+    ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
+    The cycle asks that check before every Fly call; it fails from the first
+    lapse in leadership on, so a cycle never resumes after one.
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each cycle.
     """
     while True:
-        if is_leader():
+        is_leader = leadership.begin_cycle()
+        if is_leader is not None:
             try:
                 await run_once(machine_svc, session_factory, is_leader=is_leader)
             except NotLeader:

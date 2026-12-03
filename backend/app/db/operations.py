@@ -154,6 +154,17 @@ async def set_lock_timeout(db: AsyncSession, timeout: str = LOCK_TIMEOUT) -> Non
         await db.execute(text(f"SET LOCAL lock_timeout = '{timeout}'"))
 
 
+async def set_idle_in_transaction_timeout(db: AsyncSession, timeout: str) -> None:
+    """End the session on the server if the current transaction sits idle
+    for ``timeout`` (``SET LOCAL``), on Postgres; nothing on SQLite. A client
+    that disappears between a statement and its commit then cannot keep the
+    rows it locked: the server rolls the transaction back."""
+    if _dialect(db) == "postgresql":
+        await db.execute(
+            text(f"SET LOCAL idle_in_transaction_session_timeout = '{timeout}'")
+        )
+
+
 def is_lock_timeout(exc: BaseException) -> bool:
     """Whether ``exc`` (or what it wraps) is a lock wait that ran out."""
     seen: set[int] = set()

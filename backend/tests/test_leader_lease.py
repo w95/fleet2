@@ -9,7 +9,6 @@ is in tests/pg/test_leadership.py.
 import asyncio
 import logging
 import socket
-from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -207,6 +206,7 @@ async def test_a_success_after_failures_restores_leadership(factory, clock, monk
         clock.advance(VALID_FOR + 1)
         await lease.attempt()
     assert not lease.is_leader()
+    clock.advance(leader.HOLD_OFF_SECONDS)
 
     assert await lease.attempt() == HELD
 
@@ -219,11 +219,10 @@ async def test_a_commit_that_does_not_confirm_is_unknown(factory, clock):
     deadline = lease.deadline
     clock.advance(10)
 
-    @asynccontextmanager
-    async def no_commit():
-        async with factory() as db:
-            db.commit = AsyncMock(side_effect=RuntimeError("connection reset"))
-            yield db
+    def no_commit():
+        db = factory()
+        db.commit = AsyncMock(side_effect=RuntimeError("connection reset"))
+        return db
 
     lease._session_factory = no_commit
 
@@ -250,17 +249,16 @@ async def test_not_held_stands_when_ending_its_transaction_fails(factory, clock)
     await expire(factory)
     await take(factory, "b")
 
-    @asynccontextmanager
-    async def no_rollback():
-        async with factory() as db:
-            real = db.rollback
+    def no_rollback():
+        db = factory()
+        real = db.rollback
 
-            async def rollback():
-                await real()
-                raise RuntimeError("connection dropped")
+        async def rollback():
+            await real()
+            raise RuntimeError("connection dropped")
 
-            db.rollback = rollback
-            yield db
+        db.rollback = rollback
+        return db
 
     lease._session_factory = no_rollback
 
@@ -269,11 +267,16 @@ async def test_not_held_stands_when_ending_its_transaction_fails(factory, clock)
 
 
 async def test_held_stands_when_closing_the_session_fails(factory, clock):
-    @asynccontextmanager
-    async def close_fails():
-        async with factory() as db:
-            yield db
-        raise RuntimeError("connection dropped")
+    def close_fails():
+        db = factory()
+        real = db.close
+
+        async def close():
+            await real()
+            raise RuntimeError("connection dropped")
+
+        db.close = close
+        return db
 
     lease = LeaderLease(close_fails, holder="a", clock=clock)
 
@@ -450,7 +453,7 @@ async def test_an_attempt_after_release_does_not_take_the_lease_again(factory, c
     lease = lease_of(factory, clock=clock)
     await lease.attempt()
 
-    assert await lease.release() == RELEASED
+    assert await lease.stop() == RELEASED
     assert await lease.attempt() == UNKNOWN
 
     assert await stored(factory) is None
@@ -474,15 +477,14 @@ async def test_a_release_is_only_claimed_once_confirmed(factory, clock, caplog):
     lease = lease_of(factory, holder="a", clock=clock)
     await lease.attempt()
 
-    @asynccontextmanager
-    async def no_commit():
-        async with factory() as db:
-            db.commit = AsyncMock(side_effect=RuntimeError("connection reset"))
-            yield db
+    def no_commit():
+        db = factory()
+        db.commit = AsyncMock(side_effect=RuntimeError("connection reset"))
+        return db
 
     lease._session_factory = no_commit
 
-    assert await lease.release() == RELEASE_FAILED
+    assert await lease._release() == RELEASE_FAILED
 
     assert "Worker lease released by" not in caplog.text
     assert "not confirmed" in caplog.text
@@ -499,7 +501,7 @@ async def test_a_release_that_hangs_is_abandoned(factory, monkeypatch):
     monkeypatch.setattr(leader, "release_lease", hang)
     lease = lease_of(factory)
 
-    assert await asyncio.wait_for(lease.release(), 2) == RELEASE_FAILED
+    assert await asyncio.wait_for(lease._release(), 2) == RELEASE_FAILED
 
 
 # --- Holder IDs ---
@@ -630,6 +632,9 @@ async def test_the_lifespan_starts_the_lease_first_and_releases_after_the_worker
         def is_leader(self):
             return False
 
+        def begin_cycle(self):
+            return None
+
         def stop_admitting(self):
             order.append("stop admitting")
 
@@ -637,8 +642,8 @@ async def test_the_lifespan_starts_the_lease_first_and_releases_after_the_worker
             order.append("lease released")
 
     def worker(name):
-        async def loop(*args, is_leader, **kwargs):
-            checks[name] = is_leader
+        async def loop(*args, leadership, **kwargs):
+            checks[name] = leadership
             order.append("worker started")
             try:
                 await asyncio.Event().wait()
@@ -674,4 +679,4 @@ async def test_the_lifespan_starts_the_lease_first_and_releases_after_the_worker
         + ["lease released"]
     )
     assert sorted(checks) == sorted(names)
-    assert all(check == lease.is_leader for check in checks.values())
+    assert all(check is lease for check in checks.values())

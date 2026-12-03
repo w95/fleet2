@@ -18,7 +18,8 @@ wait for this worker: the resolve endpoint refuses a session past
 ``expires_at`` and extend refuses it too.
 
 Leadership (``app.workers.leader``): the loop runs a cycle only while this
-process leads, and no new release is begun once ``is_leader`` answers False.
+process leads, with a check bound to the epoch the cycle began in, and no new
+release is begun once ``is_leader`` answers False.
 The stops are ``PoolManager.finish_release`` with ``is_leader`` passed, so
 each cordon, stop and poll read is sent only while this process leads; a
 request's release (``release_session``) passes nothing and is never gated.
@@ -35,7 +36,7 @@ from app.services.machine_service import MachineService
 from app.services.pool_manager import RELEASED, PoolManager
 from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
-from app.workers.phases import Claim, LeaderCheck, NotLeader, SessionFactory
+from app.workers.phases import Claim, LeaderCheck, Leadership, NotLeader, SessionFactory
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +102,19 @@ async def ttl_enforcer_loop(
     proxy_svc: ProxyService,
     session_factory: SessionFactory | None = None,
     *,
-    is_leader: LeaderCheck,
+    leadership: Leadership,
 ) -> None:
-    """Background loop: one cycle every ``INTERVAL_SECONDS``, run only while
-    ``is_leader()`` (``LeaderLease.is_leader``) answers True at its top; the
-    cycle asks it again before every release and every Fly call.
+    """Background loop: one cycle every ``INTERVAL_SECONDS``, run only when
+    ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
+    The cycle asks that check before every release and every Fly call; it
+    fails from the first lapse in leadership on.
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each cycle.
     """
     while True:
-        if is_leader():
+        is_leader = leadership.begin_cycle()
+        if is_leader is not None:
             factory = session_factory or async_session_factory
             pool_mgr = PoolManager(machine_svc, session_svc, proxy_svc, factory)
             try:

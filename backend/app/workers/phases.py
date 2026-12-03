@@ -45,7 +45,7 @@ from contextvars import ContextVar
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import NamedTuple, TypeVar
+from typing import NamedTuple, Protocol, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -85,9 +85,18 @@ assert FLY_PHASE_SECONDS + DEADLINE_MARGIN_SECONDS < DEADLINE_SECONDS
 
 # --- Worker leadership ---
 
-# A local check of whether this process may run worker steps
-# (``LeaderLease.is_leader``): no I/O, never raises.
+# A local check of whether a worker cycle may go on (``LeaderLease.begin_cycle``
+# returns one): no I/O, never raises.
 LeaderCheck = Callable[[], bool]
+
+
+class Leadership(Protocol):
+    """What a worker loop asks at the top of each cycle (``LeaderLease``)."""
+
+    def begin_cycle(self) -> LeaderCheck | None:
+        """None when this process does not lead now. Otherwise the check
+        for one cycle: True only while this process has led without a
+        break since the cycle began."""
 
 
 class NotLeader(Exception):
@@ -509,16 +518,19 @@ async def run_bounded(
     ``NotLeader`` stopped before a Fly call; the jobs after it stop the same
     way, at their first one."""
     semaphore = asyncio.Semaphore(limit or CONFIRM_CONCURRENCY)
+    stopped: list[str] = []
 
     async def one(machine_id: str, job: Callable[[], Awaitable[object]]) -> None:
         async with semaphore:
             try:
                 await job()
             except NotLeader:
-                logger.info(
-                    f"Dead watcher stopped on machine {machine_id} before a "
-                    f"Fly call: not the worker leader"
-                )
+                if not stopped:
+                    logger.info(
+                        f"Dead watcher stopped at machine {machine_id}: not the "
+                        f"worker leader; the jobs after it stop the same way"
+                    )
+                stopped.append(machine_id)
             except Exception as e:
                 logger.error(f"Dead watcher failed on machine {machine_id}: {e!r}")
 

@@ -30,7 +30,9 @@ class FakeClock:
 
 
 class Switch:
-    """An ``is_leader`` check the test flips, counting the times it is asked."""
+    """An ``is_leader`` check the test flips, counting the times it is asked.
+    Also a ``Leadership`` for the loops: a cycle begins when it answers True,
+    and the cycle's check is the switch itself."""
 
     def __init__(self, leading: bool = True) -> None:
         self.leading = leading
@@ -42,6 +44,16 @@ class Switch:
 
     def lose(self, *args, **kwargs) -> None:
         self.leading = False
+
+    def begin_cycle(self):
+        return self if self() else None
+
+
+class AlwaysLeads:
+    """A ``Leadership`` that admits every cycle, whose check always passes."""
+
+    def begin_cycle(self):
+        return lambda: True
 
 
 def answers(*values: bool):

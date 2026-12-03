@@ -22,7 +22,7 @@ holds up the rest. Every lock wait is bounded; a step that runs out is
 skipped for this pass.
 
 Leadership (``app.workers.leader``): the loop runs a step only while this
-process leads; the step asks ``is_leader`` again before the pop and
+process leads, with a check bound to the epoch the step began in; the step asks ``is_leader`` again before the pop and
 immediately before the delete. A delete not sent for that reason leaves the
 row ``destroying`` for the leader's dead watcher.
 """
@@ -47,6 +47,7 @@ from app.db.operations import (
 from app.services.machine_service import MachineService
 from app.workers.phases import (
     LeaderCheck,
+    Leadership,
     NotLeader,
     SessionFactory,
     fly_phase,
@@ -190,17 +191,19 @@ async def destroy_processor_loop(
     machine_svc: MachineService,
     session_factory: SessionFactory | None = None,
     *,
-    is_leader: LeaderCheck,
+    leadership: Leadership,
 ) -> None:
-    """Background loop: one machine every ``INTERVAL_SECONDS``, only while
-    ``is_leader()`` (``LeaderLease.is_leader``) answers True at the top of
-    the step; the step asks it again before the delete.
+    """Background loop: one machine every ``INTERVAL_SECONDS``, only when
+    ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at the top
+    of the step; the step asks that check again before the pop and the
+    delete.
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each step.
     """
     while True:
-        if is_leader():
+        is_leader = leadership.begin_cycle()
+        if is_leader is not None:
             try:
                 await process_one(machine_svc, session_factory, is_leader=is_leader)
             except NotLeader:

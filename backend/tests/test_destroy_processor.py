@@ -26,6 +26,7 @@ from tests.worker_support import (
     sessions_for,
     transitions,
 )
+from tests.leader_support import AlwaysLeads
 
 
 @pytest_asyncio.fixture
@@ -193,7 +194,7 @@ async def test_the_loop_processes_one_machine_per_step(factory, monkeypatch):
     svc = fly_service()
 
     with pytest.raises(_BreakLoop):
-        await destroy_processor.destroy_processor_loop(svc, factory, is_leader=lambda: True)
+        await destroy_processor.destroy_processor_loop(svc, factory, leadership=AlwaysLeads())
 
     svc.destroy_machine.assert_awaited_once()
     assert sleeps == [destroy_processor.INTERVAL_SECONDS]

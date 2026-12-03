@@ -476,7 +476,10 @@ async def test_reconcile_raises_not_leader_instead_of_reading(factory, caplog):
     assert "Could not read" not in caplog.text
 
 
-@pytest.mark.parametrize("given", [(False,), (True, False)], ids=["before-read", "before-write"])
+@pytest.mark.parametrize(
+    "given", [(False,), (True, False), (True, True, False)],
+    ids=["before-pre-read", "before-read", "before-write"],
+)
 async def test_an_orphan_is_not_adopted_when_not_leader(factory, given, caplog):
     orphan = fly("m_orphan", "started", name="browser-orphan")
     svc = fly_service([orphan])
@@ -487,7 +490,7 @@ async def test_an_orphan_is_not_adopted_when_not_leader(factory, given, caplog):
             is_leader=answers(*given),
         )
 
-    assert svc.find_machine.await_count == (1 if given[0] else 0)
+    assert svc.find_machine.await_count == (1 if len(given) == 3 else 0)
     assert await events(factory) == []
     assert "Could not read" not in caplog.text
 
@@ -502,16 +505,16 @@ LOOPS = {
 }
 
 
-def loop_of(name: str, svc, factory, is_leader):
+def loop_of(name: str, svc, factory, leadership):
     if name == "ttl_enforcer":
         return ttl_enforcer.ttl_enforcer_loop(
-            svc, MagicMock(), ProxyService(svc), factory, is_leader=is_leader
+            svc, MagicMock(), ProxyService(svc), factory, leadership=leadership
         )
     if name == "replenisher":
-        return replenisher.replenisher_loop(svc, factory, is_leader=is_leader)
+        return replenisher.replenisher_loop(svc, factory, leadership=leadership)
     if name == "destroy_processor":
-        return destroy_processor.destroy_processor_loop(svc, factory, is_leader=is_leader)
-    return dead_watcher.dead_watcher_loop(svc, factory, is_leader=is_leader)
+        return destroy_processor.destroy_processor_loop(svc, factory, leadership=leadership)
+    return dead_watcher.dead_watcher_loop(svc, factory, leadership=leadership)
 
 
 async def work_for_every_worker(factory) -> None:
@@ -603,5 +606,5 @@ def test_a_loop_cannot_be_started_without_a_leadership_check(name):
     loop = getattr(module, f"{name}_loop")
     args = (None, None, None) if name == "ttl_enforcer" else (None,)
 
-    with pytest.raises(TypeError, match="is_leader"):
+    with pytest.raises(TypeError, match="leadership"):
         loop(*args)
