@@ -5,13 +5,16 @@ import os
 
 # DATABASE_URL is required (app/config.py) and the app's engine is built
 # from it at import, so it is set here, before any test imports the app.
-# Unit tests need no database and must never reach one by accident: a name
-# in the reserved .invalid domain never resolves, so a test that wrongly
-# uses the app's engine fails instead of finding whatever database runs
-# locally. It replaces any DATABASE_URL in the environment or backend/.env
-# (the environment wins over .env). The Postgres tier uses
-# TEST_DATABASE_URL and engines of its own.
-os.environ["DATABASE_URL"] = "postgresql+asyncpg://fleet-unit-tests.invalid/no_database"
+# Unit tests need no database and must never reach one by accident, so
+# this is a literal loopback address on port 1, where nothing listens: no
+# name to resolve (a DNS search domain cannot turn it into a real host) and
+# no default port. A test that wrongly uses the app's engine is refused at
+# once instead of finding whatever database runs locally. It replaces any
+# DATABASE_URL in the environment or backend/.env (the environment wins
+# over .env). The Postgres tier uses TEST_DATABASE_URL and engines of its
+# own.
+UNIT_TEST_DATABASE_URL = "postgresql+asyncpg://unit:tests@127.0.0.1:1/no_database"
+os.environ["DATABASE_URL"] = UNIT_TEST_DATABASE_URL
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
