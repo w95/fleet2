@@ -1,0 +1,162 @@
+# End-to-end harness: the real control-plane and proxy images, built from
+# backend/Dockerfile and proxy/Dockerfile, with Postgres, a fake Fly Machines
+# API and a fake Steel browser, on one machine. Nothing is published on the
+# host: the tests run in the `runner` container on the project's network.
+#
+#   make e2e                      # build, run everything, tear down
+#
+# See e2e/README.md. Every secret here is a fixed test value.
+
+name: fleet-e2e
+
+x-control-env: &control-env
+  DATABASE_URL: postgresql+asyncpg://fleet:fleet@postgres:5432/fleet_e2e_test
+  # The fake Fly (test-only override; see backend/app/config.py).
+  FLY_API_BASE_URL: http://fakefly:4280/v1
+  FLY_API_TOKEN: e2e-fly-token
+  FLY_BROWSER_APP: fleet-browsers
+  BROWSER_IMAGE: registry.fly.io/fleet/steel-browser@sha256:e2e0000000000000000000000000000000000000000000000000000000000000
+  # A small pool. These seed the pool_config row when the migrations run.
+  DESIRED_POOL_SIZE: "3"
+  WARM_POOL_MIN: "1"
+  MAX_BURST_SIZE: "3"
+  MAX_SESSION_TTL: "3600"
+  API_KEYS: e2e-key-alpha,e2e-key-beta
+  ADMIN_TOKEN: e2e-admin-token
+  INTERNAL_API_TOKEN: e2e-internal-token
+  BROWSER_PROXY_DOMAIN: e2e.test
+
+x-control-healthcheck: &control-healthcheck
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+  interval: 2s
+  timeout: 5s
+  retries: 30
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: fleet
+      POSTGRES_PASSWORD: fleet
+      POSTGRES_DB: fleet_e2e_test
+    # No ports: reachable from the project's network only.
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      # Over TCP, so the answer comes from the final server, not the one the
+      # entrypoint runs while it initialises.
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U fleet -d fleet_e2e_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # Fly's release command, once, on the empty database.
+  migrate:
+    image: fleet-e2e-control
+    command: ["python", "-m", "app.db.migrate"]
+    environment: *control-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  control:
+    image: fleet-e2e-control
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    # The worker lease's holder ID starts with the hostname.
+    hostname: control
+    environment: *control-env
+    healthcheck: *control-healthcheck
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      fakefly:
+        condition: service_healthy
+
+  # A second instance against the same database, for the worker lease tests.
+  control2:
+    image: fleet-e2e-control
+    profiles: ["lease"]
+    hostname: control2
+    environment: *control-env
+    healthcheck: *control-healthcheck
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      fakefly:
+        condition: service_healthy
+
+  proxy:
+    image: fleet-e2e-proxy
+    build:
+      context: ../proxy
+    environment:
+      PROXY_DOMAIN: e2e.test
+      FLY_BROWSER_APP: fleet-browsers
+      FLYCAST_ADDR: fakebrowser:3000
+      BACKEND_URL: http://control:8080
+      INTERNAL_API_TOKEN: e2e-internal-token
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      control:
+        condition: service_healthy
+      fakebrowser:
+        condition: service_healthy
+
+  fakefly:
+    image: fleet-e2e-support
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile
+    command: ["python", "fakefly/app.py"]
+    environment:
+      FAKEFLY_APP: fleet-browsers
+      FAKEFLY_TOKEN: e2e-fly-token
+      FAKEFLY_BROWSER_HOST: fakebrowser
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4280/_fake/health', timeout=3)"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      fakebrowser:
+        condition: service_healthy
+
+  fakebrowser:
+    image: fleet-e2e-support
+    command: ["python", "fakebrowser/app.py"]
+    environment:
+      FAKEFLY_URL: http://fakefly:4280
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/_fake/health', timeout=3)"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # The tests, on the project's network. Root, for the Docker socket: the
+  # disruptive tests stop, kill and restart this project's containers (and
+  # only those: tests/docker.py refuses any other).
+  runner:
+    image: fleet-e2e-support
+    profiles: ["runner"]
+    user: "0:0"
+    command: ["python", "-m", "pytest"]
+    environment:
+      E2E_PROJECT: fleet-e2e
+      E2E_DATABASE_URL: postgresql://fleet:fleet@postgres:5432/fleet_e2e_test
+      E2E_FLY_TOKEN: e2e-fly-token
+      E2E_API_KEYS: e2e-key-alpha,e2e-key-beta
+      E2E_ADMIN_TOKEN: e2e-admin-token
+      E2E_INTERNAL_TOKEN: e2e-internal-token
+      E2E_DOMAIN: e2e.test
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      proxy:
+        condition: service_healthy

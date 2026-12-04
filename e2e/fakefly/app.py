@@ -1,0 +1,636 @@
+"""Fake Fly Machines API for the end-to-end harness.
+
+Implements the endpoints, and only the endpoints, that the control plane's
+``app/services/machine_service.py`` calls, with the response shapes it reads,
+under ``/v1/apps/{app}/machines``. Machines change state asynchronously, as on
+Fly: a start goes through ``starting``, a stop through ``stopping``, and the
+caller learns the outcome by reading the machine or waiting for a state.
+
+It also stands in for Fly's proxy (Flycast) as far as routing goes: the fake
+browser asks ``/_fake/flycast/{id}`` whether a request pinned to a machine
+with ``fly-force-instance-id`` would be delivered (the machine is started and
+not cordoned).
+
+``/_fake/*`` is the harness's control API: machines and calls as recorded,
+fault injection, changes behind the control plane's back, reset. It needs no
+token.
+
+Behaviour that the real API documents is followed; where the control plane
+relies on something undocumented, the fake does what the code assumes and the
+assumption is listed in ``ASSUMPTIONS`` (served at ``/_fake/assumptions``).
+"""
+
+import asyncio
+import itertools
+import json
+import logging
+import os
+import random
+import re
+import secrets
+import socket
+import time
+from datetime import datetime, timezone
+
+from aiohttp import web
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s fakefly %(message)s")
+log = logging.getLogger("fakefly")
+
+APP_NAME = os.environ.get("FAKEFLY_APP", "fleet-browsers")
+TOKEN = os.environ.get("FAKEFLY_TOKEN", "")
+BROWSER_HOST = os.environ.get("FAKEFLY_BROWSER_HOST", "fakebrowser")
+
+
+def _span(name: str, default: str) -> tuple[float, float]:
+    low, high = (float(x) for x in os.environ.get(name, default).split(","))
+    return low, high
+
+
+# Seconds a transition takes, drawn uniformly from the span each time.
+BOOT_SECONDS = _span("FAKEFLY_BOOT_SECONDS", "0.5,2")  # created/stopped -> started
+STOP_SECONDS = _span("FAKEFLY_STOP_SECONDS", "1,3")  # started -> stopped
+DESTROY_SECONDS = _span("FAKEFLY_DESTROY_SECONDS", "0.2,0.5")
+# Longest wait Fly accepts (its documented maximum is 60 seconds).
+MAX_WAIT_SECONDS = 60
+
+ASSUMPTIONS = [
+    "A read by ID of a machine that never existed answers 404 {'error': ...}; a destroyed machine reads as state 'destroyed' and is left out of the list (Fly documents neither precisely).",
+    "Delete with force=true of a started machine succeeds (200) and the machine goes destroying -> destroyed; delete of a destroyed machine answers 200 and does nothing (README: documented); without force a machine that is not stopped answers 412.",
+    "Start of a started or starting machine answers 200 and changes nothing; start of a stopping machine answers 412; start of a destroyed machine answers 404 (not verified against Fly).",
+    "Stop of a stopped machine answers 200 and changes nothing (not verified against Fly). The stop body's 'timeout' is a Go duration string; it is recorded, not acted on (the fake stops in FAKEFLY_STOP_SECONDS).",
+    "Wait answers 200 {'ok': true} once the machine is in the state asked for, 408 when the timeout passes first; state=stopped without instance_id answers 400 (README: seen against real Fly).",
+    "Update (POST /machines/{id}) with skip_launch leaves the machine stopped (stopping it first if needed) and answers the machine; without skip_launch it restarts the machine. instance_id changes on every update.",
+    "Metadata writes answer 204 with no body; cordon and uncordon answer 200 {'ok': true}.",
+    "A cordoned machine is not routable through the proxy even when pinned by fly-force-instance-id (README: a Fly reply, not verified). Cordon persists across stop and start until uncordon (not verified).",
+    "Create answers the machine with state 'created'; without skip_launch it then boots (starting -> started). private_ip is the fake browser's IPv4 address, where Fly gives a 6PN IPv6 one.",
+    "Checks are reported only for started machines, as [{'name', 'status', 'output', 'updated_at'}], status 'passing' unless set otherwise through the control API.",
+    "Every call needs 'Authorization: Bearer <token>' (401 otherwise) and the browser app's name in the path (404 otherwise).",
+]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def new_machine_id() -> str:
+    # Fly machine IDs are 14 lowercase hex characters.
+    return secrets.token_hex(7)
+
+
+def new_instance_id() -> str:
+    return "01" + secrets.token_hex(12).upper()
+
+
+def browser_ip() -> str:
+    try:
+        return socket.gethostbyname(BROWSER_HOST)
+    except OSError:
+        return ""
+
+
+class Store:
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        for task in getattr(self, "tasks", {}).values():
+            task.cancel()
+        self.machines: dict[str, dict] = {}
+        self.tasks: dict[str, asyncio.Task] = {}
+        self.calls: list[dict] = []
+        self.seq = itertools.count(1)
+        self.faults: list[dict] = []
+        self.fault_ids = itertools.count(1)
+        self.changed = asyncio.Event()
+
+    def notify(self) -> None:
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    # --- state ---
+
+    def set_state(self, machine: dict, state: str) -> None:
+        if machine["state"] == state:
+            return
+        machine["state"] = state
+        machine["updated_at"] = now_iso()
+        machine["_history"].append([time.time(), state])
+        log.info(f"machine {machine['id']} -> {state}")
+        self.notify()
+
+    def transition(self, machine: dict, via: str | None, to: str, seconds: tuple[float, float]) -> None:
+        """Cancel the machine's pending transition, move it to ``via`` now
+        and to ``to`` after a random delay in ``seconds``."""
+        old = self.tasks.pop(machine["id"], None)
+        if old is not None:
+            old.cancel()
+        if via:
+            self.set_state(machine, via)
+
+        async def later():
+            await asyncio.sleep(random.uniform(*seconds))
+            self.tasks.pop(machine["id"], None)
+            self.set_state(machine, to)
+            if to == "started":
+                machine["_booted"] += 1
+
+        self.tasks[machine["id"]] = asyncio.get_running_loop().create_task(later())
+
+    # --- faults ---
+
+    def take_fault(self, endpoint: str, machine_id: str | None) -> dict | None:
+        for fault in self.faults:
+            if fault["endpoint"] not in (endpoint, "*"):
+                continue
+            if fault.get("machine_id") and fault["machine_id"] != machine_id:
+                continue
+            if fault["remaining"] <= 0:
+                continue
+            fault["remaining"] -= 1
+            fault["fired"] += 1
+            return fault
+        return None
+
+
+store = Store()
+
+
+def public(machine: dict) -> dict:
+    """The machine as Fly's API shows it."""
+    out = {k: v for k, v in machine.items() if not k.startswith("_")}
+    out["config"] = json.loads(json.dumps(machine["config"]))
+    if machine["state"] == "started":
+        out["checks"] = [
+            {
+                "name": "steel_health",
+                "status": machine["_health"],
+                "output": "",
+                "updated_at": machine["updated_at"],
+            }
+        ]
+    else:
+        out["checks"] = []
+    return out
+
+
+def fake_view(machine: dict) -> dict:
+    """The machine with the fake's own bookkeeping, for the control API."""
+    out = public(machine)
+    out["cordoned"] = machine["_cordoned"]
+    out["history"] = machine["_history"]
+    out["boots"] = machine["_booted"]
+    out["vanished"] = machine["_vanished"]
+    return out
+
+
+def span(machine: dict, kind: str) -> tuple[float, float]:
+    """How long a ``boot`` or ``stop`` of this machine takes: its own
+    override (``/_fake/machines/{id}/timing``) or the default."""
+    override = machine["_timing"].get(kind)
+    if override:
+        return tuple(override)
+    return BOOT_SECONDS if kind == "boot" else STOP_SECONDS
+
+
+def err(status: int, message: str) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
+# --- Request plumbing: auth, recording, faults ---
+
+ENDPOINTS = [
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines$"), "create"),
+    ("GET", re.compile(r"^/v1/apps/([^/]+)/machines$"), "list"),
+    ("GET", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)$"), "get"),
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)$"), "update"),
+    ("DELETE", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)$"), "delete"),
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/start$"), "start"),
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/stop$"), "stop"),
+    ("GET", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/wait$"), "wait"),
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/cordon$"), "cordon"),
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/uncordon$"), "uncordon"),
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/metadata/([^/]+)$"), "metadata"),
+]
+
+
+def classify(method: str, path: str):
+    for m, pattern, name in ENDPOINTS:
+        match = pattern.match(path)
+        if m == method and match:
+            return name, match.groups()
+    return None, ()
+
+
+@web.middleware
+async def fly_api(request: web.Request, handler):
+    if not request.path.startswith("/v1/"):
+        return await handler(request)
+    endpoint, groups = classify(request.method, request.path)
+    machine_id = groups[1] if len(groups) > 1 else None
+    call = {
+        "seq": next(store.seq),
+        "t": time.time(),
+        "method": request.method,
+        "path": request.path,
+        "query": dict(request.query),
+        "endpoint": endpoint,
+        "machine_id": machine_id,
+        "client": request.remote,
+        "status": None,
+        "fault": None,
+    }
+    try:
+        call["body"] = await request.json() if request.can_read_body else None
+    except (ValueError, UnicodeDecodeError):
+        call["body"] = "<not json>"
+    store.calls.append(call)
+
+    response = await _answer(request, handler, endpoint, groups, machine_id, call)
+    call["status"] = response.status
+    call["t_end"] = time.time()
+    return response
+
+
+async def _answer(request, handler, endpoint, groups, machine_id, call):
+    if request.headers.get("Authorization") != f"Bearer {TOKEN}":
+        return err(401, "unauthorized")
+    if endpoint is None:
+        return err(404, "not found")
+    if groups[0] != APP_NAME:
+        return err(404, f"app {groups[0]} not found")
+    fault = store.take_fault(endpoint, machine_id)
+    if fault is not None:
+        call["fault"] = fault["mode"]
+        log.info(f"fault {fault['id']} ({fault['mode']}) on {endpoint} {machine_id or ''}")
+        if fault["mode"] == "hang":
+            # Holds the call, then fails it: a hung call never takes effect.
+            await asyncio.sleep(fault.get("seconds", 60))
+            return err(504, "fake fly: hung call released")
+        return err(fault.get("status", 500), f"fake fly: injected {fault.get('status', 500)}")
+    return await handler(request)
+
+
+# --- The Machines API ---
+
+routes = web.RouteTableDef()
+
+
+def find(machine_id: str) -> dict | None:
+    machine = store.machines.get(machine_id)
+    if machine is None or machine["_vanished"]:
+        return None
+    return machine
+
+
+@routes.post("/v1/apps/{app}/machines")
+async def create(request: web.Request) -> web.Response:
+    body = await request.json()
+    config = body.get("config") or {}
+    machine_id = new_machine_id()
+    created = now_iso()
+    machine = {
+        "id": machine_id,
+        "name": body.get("name") or f"machine-{machine_id}",
+        "state": "created",
+        "region": body.get("region") or "iad",
+        "instance_id": new_instance_id(),
+        "private_ip": browser_ip(),
+        "config": config,
+        "image_ref": {"registry": "registry.fly.io", "repository": str(config.get("image", "")), "tag": "", "digest": ""},
+        "created_at": created,
+        "updated_at": created,
+        "_history": [[time.time(), "created"]],
+        "_cordoned": False,
+        "_health": "passing",
+        "_booted": 0,
+        "_vanished": False,
+        "_timing": {},
+    }
+    config.setdefault("metadata", {})
+    store.machines[machine_id] = machine
+    store.notify()
+    answer = public(machine)
+    if not body.get("skip_launch"):
+        # The create answers "created"; the machine then boots.
+        store.transition(machine, "starting", "started", span(machine, "boot"))
+    return web.json_response(answer)
+
+
+@routes.get("/v1/apps/{app}/machines")
+async def list_machines(request: web.Request) -> web.Response:
+    return web.json_response(
+        [public(m) for m in store.machines.values() if not m["_vanished"] and m["state"] != "destroyed"]
+    )
+
+
+@routes.get("/v1/apps/{app}/machines/{id}")
+async def get_machine(request: web.Request) -> web.Response:
+    machine = find(request.match_info["id"])
+    if machine is None:
+        return err(404, "machine not found")
+    return web.json_response(public(machine))
+
+
+@routes.post("/v1/apps/{app}/machines/{id}")
+async def update(request: web.Request) -> web.Response:
+    machine = find(request.match_info["id"])
+    if machine is None or machine["state"] == "destroyed":
+        return err(404, "machine not found")
+    body = await request.json()
+    config = body.get("config")
+    if not isinstance(config, dict):
+        return err(400, "config is required")
+    config.setdefault("metadata", machine["config"].get("metadata", {}))
+    machine["config"] = config
+    machine["instance_id"] = new_instance_id()
+    machine["updated_at"] = now_iso()
+    if body.get("skip_launch"):
+        if machine["state"] not in ("stopped", "created"):
+            store.transition(machine, "stopping", "stopped", span(machine, "stop"))
+        else:
+            store.set_state(machine, "stopped")
+    else:
+        store.transition(machine, "replacing", "started", span(machine, "boot"))
+    return web.json_response(public(machine))
+
+
+@routes.post("/v1/apps/{app}/machines/{id}/start")
+async def start(request: web.Request) -> web.Response:
+    machine = find(request.match_info["id"])
+    if machine is None or machine["state"] in ("destroying", "destroyed"):
+        return err(404, "machine not found")
+    previous = machine["state"]
+    if previous == "stopping":
+        return err(412, "failed_precondition: machine is stopping")
+    if previous in ("stopped", "created", "suspended"):
+        store.transition(machine, "starting", "started", span(machine, "boot"))
+    return web.json_response({"previous_state": previous, "migrated": False, "new_host": ""})
+
+
+@routes.post("/v1/apps/{app}/machines/{id}/stop")
+async def stop(request: web.Request) -> web.Response:
+    machine = find(request.match_info["id"])
+    if machine is None or machine["state"] in ("destroying", "destroyed"):
+        return err(404, "machine not found")
+    if machine["state"] in ("started", "starting", "replacing", "created"):
+        store.transition(machine, "stopping", "stopped", span(machine, "stop"))
+    return web.json_response({"ok": True})
+
+
+@routes.get("/v1/apps/{app}/machines/{id}/wait")
+async def wait(request: web.Request) -> web.Response:
+    machine_id = request.match_info["id"]
+    want = request.query.get("state", "started")
+    if want == "stopped" and not request.query.get("instance_id"):
+        return err(400, "instance_id is required when waiting for state stopped")
+    try:
+        timeout = min(int(request.query.get("timeout", "60")), MAX_WAIT_SECONDS)
+    except ValueError:
+        return err(400, "invalid timeout")
+    deadline = time.monotonic() + timeout
+    while True:
+        machine = find(machine_id)
+        if machine is None:
+            return err(404, "machine not found")
+        if machine["state"] == want:
+            return web.json_response({"ok": True})
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return err(408, f"deadline_exceeded: machine is {machine['state']}, not {want}")
+        changed = store.changed
+        try:
+            await asyncio.wait_for(changed.wait(), timeout=min(left, 1.0))
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _set_cordon(request: web.Request, cordoned: bool) -> web.Response:
+    machine = find(request.match_info["id"])
+    if machine is None or machine["state"] == "destroyed":
+        return err(404, "machine not found")
+    machine["_cordoned"] = cordoned
+    return web.json_response({"ok": True})
+
+
+@routes.post("/v1/apps/{app}/machines/{id}/cordon")
+async def cordon(request: web.Request) -> web.Response:
+    return await _set_cordon(request, True)
+
+
+@routes.post("/v1/apps/{app}/machines/{id}/uncordon")
+async def uncordon(request: web.Request) -> web.Response:
+    return await _set_cordon(request, False)
+
+
+@routes.post("/v1/apps/{app}/machines/{id}/metadata/{key}")
+async def metadata(request: web.Request) -> web.Response:
+    machine = find(request.match_info["id"])
+    if machine is None or machine["state"] == "destroyed":
+        return err(404, "machine not found")
+    body = await request.json()
+    machine["config"].setdefault("metadata", {})[request.match_info["key"]] = str(body.get("value", ""))
+    return web.Response(status=204)
+
+
+@routes.delete("/v1/apps/{app}/machines/{id}")
+async def delete(request: web.Request) -> web.Response:
+    machine = find(request.match_info["id"])
+    if machine is None:
+        return err(404, "machine not found")
+    if machine["state"] in ("destroying", "destroyed"):
+        return web.json_response({"ok": True})
+    if machine["state"] != "stopped" and request.query.get("force") != "true":
+        return err(412, "failed_precondition: machine is not stopped; use force")
+    store.transition(machine, "destroying", "destroyed", DESTROY_SECONDS)
+    return web.json_response({"ok": True})
+
+
+# --- Control API ---
+
+
+@routes.get("/_fake/health")
+async def health(request: web.Request) -> web.Response:
+    return web.json_response({"ok": True})
+
+
+@routes.get("/_fake/assumptions")
+async def assumptions(request: web.Request) -> web.Response:
+    return web.json_response(ASSUMPTIONS)
+
+
+@routes.get("/_fake/machines")
+async def fake_machines(request: web.Request) -> web.Response:
+    return web.json_response([fake_view(m) for m in store.machines.values()])
+
+
+@routes.get("/_fake/machines/{id}")
+async def fake_machine(request: web.Request) -> web.Response:
+    machine = store.machines.get(request.match_info["id"])
+    if machine is None:
+        return err(404, "no such machine")
+    return web.json_response(fake_view(machine))
+
+
+@routes.post("/_fake/machines/{id}/vanish")
+async def vanish(request: web.Request) -> web.Response:
+    """Delete a machine behind the control plane's back. ``?as=destroyed``
+    leaves it readable as ``destroyed``; by default it answers 404."""
+    machine = store.machines.get(request.match_info["id"])
+    if machine is None:
+        return err(404, "no such machine")
+    task = store.tasks.pop(machine["id"], None)
+    if task is not None:
+        task.cancel()
+    store.set_state(machine, "destroyed")
+    if request.query.get("as") != "destroyed":
+        machine["_vanished"] = True
+    store.notify()
+    return web.json_response(fake_view(machine))
+
+
+@routes.post("/_fake/machines/{id}/state")
+async def force_state(request: web.Request) -> web.Response:
+    """Set a machine's state at once, behind the control plane's back."""
+    machine = store.machines.get(request.match_info["id"])
+    if machine is None:
+        return err(404, "no such machine")
+    body = await request.json()
+    task = store.tasks.pop(machine["id"], None)
+    if task is not None:
+        task.cancel()
+    store.set_state(machine, body["state"])
+    return web.json_response(fake_view(machine))
+
+
+@routes.post("/_fake/machines/{id}/health")
+async def set_health(request: web.Request) -> web.Response:
+    machine = store.machines.get(request.match_info["id"])
+    if machine is None:
+        return err(404, "no such machine")
+    machine["_health"] = (await request.json())["status"]
+    return web.json_response(fake_view(machine))
+
+
+@routes.post("/_fake/machines/{id}/timing")
+async def set_timing(request: web.Request) -> web.Response:
+    """Override how long this machine's boots and stops take:
+    ``{"boot": [low, high], "stop": [low, high]}``; an empty list restores
+    the default."""
+    machine = store.machines.get(request.match_info["id"])
+    if machine is None:
+        return err(404, "no such machine")
+    for kind, value in (await request.json()).items():
+        if kind not in ("boot", "stop"):
+            return err(400, "timing kinds are boot and stop")
+        machine["_timing"][kind] = [float(x) for x in value] if value else None
+    return web.json_response(fake_view(machine))
+
+
+@routes.post("/_fake/plant")
+async def plant(request: web.Request) -> web.Response:
+    """Create a machine the control plane did not ask for (an orphan):
+    ``{"name", "state", "age_seconds"}``; its created_at is backdated by
+    ``age_seconds``."""
+    body = await request.json()
+    machine_id = new_machine_id()
+    created = datetime.fromtimestamp(time.time() - float(body.get("age_seconds", 0)), timezone.utc)
+    created_iso = created.strftime("%Y-%m-%dT%H:%M:%SZ")
+    state = body.get("state", "started")
+    store.machines[machine_id] = {
+        "id": machine_id,
+        "name": body.get("name") or f"browser-{secrets.token_hex(4)}",
+        "state": state,
+        "region": "iad",
+        "instance_id": new_instance_id(),
+        "private_ip": browser_ip(),
+        "config": {"image": "registry.fly.io/fleet/steel-browser:planted", "metadata": {},
+                   "guest": {"cpu_kind": "shared", "cpus": 2, "memory_mb": 2048}},
+        "image_ref": {"registry": "registry.fly.io", "repository": "planted", "tag": "", "digest": ""},
+        "created_at": created_iso,
+        "updated_at": created_iso,
+        "_history": [[time.time(), state]],
+        "_cordoned": False,
+        "_health": "passing",
+        "_booted": 1 if state == "started" else 0,
+        "_vanished": False,
+        "_timing": {},
+    }
+    store.notify()
+    return web.json_response(fake_view(store.machines[machine_id]))
+
+
+@routes.get("/_fake/calls")
+async def calls(request: web.Request) -> web.Response:
+    since = int(request.query.get("since", "0"))
+    return web.json_response([c for c in store.calls if c["seq"] > since])
+
+
+@routes.get("/_fake/seq")
+async def seq(request: web.Request) -> web.Response:
+    return web.json_response({"seq": store.calls[-1]["seq"] if store.calls else 0})
+
+
+@routes.post("/_fake/faults")
+async def add_fault(request: web.Request) -> web.Response:
+    """Fail the next ``count`` calls to ``endpoint`` (or ``*``), optionally
+    only for ``machine_id``. ``mode``: ``status`` (answer ``status``, 500 by
+    default) or ``hang`` (hold the call ``seconds``, 60 by default, then
+    answer 504 without taking effect)."""
+    body = await request.json()
+    if body.get("mode", "status") not in ("status", "hang"):
+        return err(400, "mode is status or hang")
+    fault = {
+        "id": next(store.fault_ids),
+        "endpoint": body["endpoint"],
+        "mode": body.get("mode", "status"),
+        "status": int(body.get("status", 500)),
+        "seconds": float(body.get("seconds", 60)),
+        "machine_id": body.get("machine_id"),
+        "remaining": int(body.get("count", 1)),
+        "fired": 0,
+    }
+    store.faults.append(fault)
+    return web.json_response(fault)
+
+
+@routes.get("/_fake/faults")
+async def list_faults(request: web.Request) -> web.Response:
+    return web.json_response(store.faults)
+
+
+@routes.delete("/_fake/faults")
+async def clear_faults(request: web.Request) -> web.Response:
+    store.faults.clear()
+    return web.json_response({"ok": True})
+
+
+@routes.post("/_fake/reset")
+async def reset(request: web.Request) -> web.Response:
+    store.reset()
+    return web.json_response({"ok": True})
+
+
+@routes.get("/_fake/flycast/{id}")
+async def flycast(request: web.Request) -> web.Response:
+    """Whether Fly's proxy would deliver a request pinned to this machine."""
+    machine = find(request.match_info["id"])
+    if machine is None:
+        return web.json_response({"routable": False, "reason": "no such machine"})
+    if machine["state"] != "started":
+        return web.json_response({"routable": False, "reason": f"machine is {machine['state']}"})
+    if machine["_cordoned"]:
+        return web.json_response({"routable": False, "reason": "machine is cordoned"})
+    return web.json_response({"routable": True, "reason": ""})
+
+
+def make_app() -> web.Application:
+    app = web.Application(middlewares=[fly_api])
+    app.add_routes(routes)
+    return app
+
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("FAKEFLY_TOKEN is required")
+    web.run_app(make_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "4280")), access_log=None)

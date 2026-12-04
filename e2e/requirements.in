@@ -1,0 +1,7 @@
+# The end-to-end harness's own image (e2e/Dockerfile): the fake Fly, the fake
+# browser and the test runner. Lock with `make e2e-lock`.
+aiohttp>=3.11,<4
+httpx==0.28.1
+psycopg[binary]>=3.2,<4
+pytest>=8,<10
+websockets>=14,<17

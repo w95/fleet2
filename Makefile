@@ -28,7 +28,7 @@ PYTHON_311 ?= python3.11
 UV ?= uv
 LOCK_FLAGS := --universal --python-version 3.11 --generate-hashes --custom-compile-command "make lock" --quiet
 
-.PHONY: test test-pg test-integration pg-test-db migrate lint dev dev-frontend build-frontend db-up db-down db-logs install install-frontend lock
+.PHONY: test test-pg test-integration pg-test-db migrate lint dev dev-frontend build-frontend db-up db-down db-logs install install-frontend lock e2e e2e-lock
 
 # Runtime and test locks, with hash checking. An existing venv on another
 # Python version is refused rather than half-upgraded.
@@ -46,6 +46,18 @@ install:
 lock:
 	cd backend && $(UV) pip compile $(LOCK_FLAGS) $(LOCK_ARGS) requirements-test.in -o requirements-test.txt
 	cd backend && $(UV) pip compile $(LOCK_FLAGS) requirements.in -c requirements-test.txt -o requirements.txt
+
+# End-to-end: the real control-plane and proxy images with Postgres, a fake
+# Fly Machines API and a fake browser, in Docker Compose (project fleet-e2e).
+# Builds, runs the tests in a container on the compose network, keeps the
+# logs in e2e/.logs on failure, and always tears the stack down. Takes about
+# 15 minutes. Pass pytest arguments with E2E_ARGS, e.g. E2E_ARGS="-k lease".
+e2e:
+	e2e/run.sh $(E2E_ARGS)
+
+# Lock the harness image's requirements after editing e2e/requirements.in.
+e2e-lock:
+	cd e2e && $(UV) pip compile --universal --python-version 3.11 --generate-hashes --custom-compile-command "make e2e-lock" --quiet requirements.in -o requirements.txt
 
 install-frontend:
 	$(NPM) install --prefix frontend
