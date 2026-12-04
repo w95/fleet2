@@ -75,6 +75,7 @@ from app.db.operations import (
 )
 from app.services.machine_flows import PoolPaused, start_claimed
 from app.services.machine_service import MachineService
+from app.workers.cycles import REPLENISHER, worker_cycles
 from app.workers.phases import (
     STOP_POLL_SECONDS,
     STOPPED,
@@ -483,6 +484,7 @@ async def replenisher_loop(
     ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
     The cycle asks that check before every Fly call; it fails from the first
     lapse in leadership on, so a cycle never resumes after one.
+    A cycle that returns is recorded in ``worker_cycles`` (``/ready``).
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each cycle.
@@ -492,6 +494,7 @@ async def replenisher_loop(
         if is_leader is not None:
             try:
                 await run_once(machine_svc, session_factory, is_leader=is_leader)
+                worker_cycles.completed(REPLENISHER)
             except NotLeader:
                 logger.info("Replenisher cycle stopped: not the worker leader")
             except Exception as e:

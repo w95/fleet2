@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,7 +36,13 @@ from app.models.api import (
     PoolStatusResponse,
     SessionResponse,
 )
-from app.routers.sessions import release_response
+from app.errors import ApiError
+from app.routers.sessions import (
+    create_session_error,
+    lock_timeout,
+    release_response,
+    session_not_found,
+)
 from app.services.machine_flows import COLD as STOPPED_COLD
 from app.services.machine_flows import STOPPING, TAKEN_OVER, UNCONFIRMED, PoolPaused
 from app.services.machine_service import MachineService
@@ -65,13 +71,12 @@ ADMIN_ACCEPTS = {
 }
 
 
-def _not_in_state(machine_id: str, found: str | None, accepted) -> HTTPException:
-    return HTTPException(
-        status_code=409,
-        detail=(
-            f"Machine {machine_id} is {found}; this action needs one of "
-            f"{', '.join(sorted(accepted))}"
-        ),
+def _not_in_state(machine_id: str, found: str | None, accepted) -> ApiError:
+    return ApiError(
+        409,
+        "wrong_state",
+        f"Machine {machine_id} is {found}; this action needs one of "
+        f"{', '.join(sorted(accepted))}",
     )
 
 _machine_svc: MachineService | None = None
@@ -155,20 +160,28 @@ async def get_machine_detail(
 ):
     machine = await get_machine(db, machine_id)
     if not machine:
-        raise HTTPException(status_code=404, detail="Machine not found")
+        raise _machine_not_found()
     return machine
 
 
-def _admin_errors(e: Exception) -> HTTPException:
-    """The HTTP answer for an admin machine action's refusal."""
+def _machine_not_found() -> ApiError:
+    return ApiError(404, "machine_not_found", "Machine not found")
+
+
+def _admin_errors(e: Exception) -> ApiError:
+    """The HTTP answer for an admin machine action's refusal. Every message
+    used is a fixed text written for the client; StartFailed's Fly error is
+    its cause, logged by the handler, not sent."""
     if isinstance(e, MachineNotFound):
-        return HTTPException(status_code=404, detail="Machine not found")
+        return _machine_not_found()
     if isinstance(e, WrongState):
         return _not_in_state(e.machine_id, e.found, e.accepted)
     if isinstance(e, StartFailed):
-        return HTTPException(status_code=502, detail=str(e))
-    # LockBusy, PoolPaused
-    return HTTPException(status_code=503, detail=str(e))
+        return ApiError(502, "machine_start_failed", str(e))
+    if isinstance(e, LockBusy):
+        return lock_timeout(e)
+    # PoolPaused
+    return ApiError(503, "pool_paused", str(e))
 
 
 _ADMIN_REFUSALS = (MachineNotFound, WrongState, StartFailed, LockBusy, PoolPaused)
@@ -187,7 +200,7 @@ _STOP_STATUS = {
 
 def _require_pool_manager() -> PoolManager:
     if not _pool_manager:
-        raise HTTPException(status_code=500, detail="Service not available")
+        raise ApiError(500, "service_not_ready", "Service not available")
     return _pool_manager
 
 
@@ -205,7 +218,7 @@ async def force_stop_machine(
     try:
         outcome = await pm.admin_stop_machine(machine_id)
     except _ADMIN_REFUSALS as e:
-        raise _admin_errors(e)
+        raise _admin_errors(e) from e
     return {"status": _STOP_STATUS[outcome]}
 
 
@@ -221,7 +234,7 @@ async def force_start_machine(
     try:
         await pm.admin_start_machine(machine_id)
     except _ADMIN_REFUSALS as e:
-        raise _admin_errors(e)
+        raise _admin_errors(e) from e
     return {"status": "started"}
 
 
@@ -236,7 +249,7 @@ async def destroy_machine(
     try:
         await pm.admin_destroy_machine(machine_id)
     except _ADMIN_REFUSALS as e:
-        raise _admin_errors(e)
+        raise _admin_errors(e) from e
     return {"status": "queued_for_destroy"}
 
 
@@ -257,19 +270,11 @@ async def get_sessions(
 async def admin_create_session(
     admin: str = Depends(verify_admin_token),
 ):
-    if not _pool_manager:
-        raise HTTPException(status_code=500, detail="Service not available")
+    pm = _require_pool_manager()
     try:
-        result = await _pool_manager.create_session(api_key="admin")
-        return result
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        return await pm.create_session(api_key="admin")
     except Exception as e:
-        logger.exception("Failed to create session")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to create session: [{type(e).__name__}] {e}",
-        )
+        raise create_session_error(e) from e
 
 
 @router.delete("/sessions/{session_id}")
@@ -282,9 +287,9 @@ async def admin_delete_session(
     try:
         result = await pm.release_session(session_id, reason="admin_release")
     except LockBusy as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise lock_timeout(e) from e
     if result.outcome == NOT_FOUND:
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise session_not_found()
     return release_response(result)
 
 
@@ -344,10 +349,11 @@ async def pause_pool(
             raise
         await db.rollback()
         logger.warning(f"Pool stop gave up waiting for a lock: {e}")
-        raise HTTPException(
-            status_code=503,
-            detail="Pool stop timed out waiting for a lock; nothing was changed. Retry.",
-        )
+        raise ApiError(
+            503,
+            "lock_timeout",
+            "Pool stop timed out waiting for a lock; nothing was changed. Retry.",
+        ) from e
 
 
 async def _stop_pool(db: AsyncSession) -> dict:
@@ -417,8 +423,9 @@ async def resume_pool(
             raise
         await db.rollback()
         logger.warning(f"Pool resume gave up waiting for a lock: {e}")
-        raise HTTPException(
-            status_code=503,
-            detail="Pool resume timed out waiting for a lock; nothing was changed. Retry.",
-        )
+        raise ApiError(
+            503,
+            "lock_timeout",
+            "Pool resume timed out waiting for a lock; nothing was changed. Retry.",
+        ) from e
     return {"status": "resumed"}

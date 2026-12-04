@@ -14,8 +14,15 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.db.engine import async_session_factory, dispose_within, engine
+from app.errors import (
+    REQUEST_ID_HEADER,
+    RequestIdMiddleware,
+    UnhandledErrorMiddleware,
+    install_error_handlers,
+    install_log_record_request_id,
+)
 from app.models.api import HealthResponse
-from app.routers import analytics, internal, pool, sessions, ui
+from app.routers import analytics, internal, pool, ready, sessions, ui
 from app.services.browser_image import warn_if_browser_image_unpinned
 from app.services.machine_service import MachineService
 from app.services.pool_manager import PoolManager
@@ -27,9 +34,13 @@ from app.workers.leader import LeaderLease
 from app.workers.replenisher import replenisher_loop
 from app.workers.ttl_enforcer import ttl_enforcer_loop
 
+# Every record carries the ID of the request it was written for ("-" outside
+# one), so a client's request ID finds the error and everything logged on
+# the way to it.
+install_log_record_request_id()
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    format="%(asctime)s %(levelname)s %(name)s [%(request_id)s]: %(message)s",
 )
 logger = logging.getLogger(__name__)
 
@@ -154,21 +165,50 @@ app = FastAPI(
 HSTS_HEADER = "max-age=31536000"
 
 
-@app.middleware("http")
 async def strict_transport_security(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault("Strict-Transport-Security", HSTS_HEADER)
     return response
 
 
-# CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# What a cross-origin page needs to call the API: its methods, the bearer
+# token and a JSON body, and the request ID both ways.
+CORS_METHODS = ["GET", "POST", "PATCH", "DELETE"]
+CORS_HEADERS = ["Authorization", "Content-Type", REQUEST_ID_HEADER]
+
+
+def install_cors(app: FastAPI, origins: list[str]) -> bool:
+    """Allow cross-origin browser calls from ``origins`` only; with none,
+    install nothing, so browsers enforce the same-origin policy.
+
+    None is the default: the dashboard is served from this origin, the Vite
+    dev server proxies the API to it, and the public API is called from
+    servers. Credentials (cookies, HTTP auth) are never allowed: the API
+    authenticates with a bearer token the calling page sends itself.
+    Returns whether the middleware was installed.
+    """
+    if not origins:
+        return False
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=False,
+        allow_methods=CORS_METHODS,
+        allow_headers=CORS_HEADERS,
+        expose_headers=[REQUEST_ID_HEADER],
+    )
+    return True
+
+
+# Middleware, innermost first: each one added wraps everything added before.
+# Unhandled exceptions become a 500 innermost, so that response still gets
+# CORS, HSTS and the request ID on the way out; the request ID is outermost,
+# so every response carries it, a CORS preflight's included.
+install_error_handlers(app)
+app.add_middleware(UnhandledErrorMiddleware)
+install_cors(app, settings.cors_origin_list)
+app.middleware("http")(strict_transport_security)
+app.add_middleware(RequestIdMiddleware)
 
 # Routes
 app.include_router(sessions.router)
@@ -178,10 +218,17 @@ app.include_router(analytics.router)
 app.include_router(internal.router)
 
 
+# Liveness, and Fly's routing check (fly.toml): never touches the database,
+# so a database outage does not take every instance out of routing.
 @app.get("/health", response_model=HealthResponse)
 async def health():
     """Health check endpoint."""
     return HealthResponse(status="ok", version="1.0.0")
+
+
+# Readiness: whether this instance can use the database now (bounded), and
+# for the admin, the worker lease and the workers' last cycles.
+app.include_router(ready.router)
 
 
 # The dashboard bundle. The image builds it into /app/static. A checkout has

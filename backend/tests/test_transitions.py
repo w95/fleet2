@@ -859,7 +859,8 @@ class _MetricFailed(Exception):
 
 
 async def test_failure_after_a_cold_start_aborts_the_request_and_leaves_the_machine_starting(
-    client, factory, mock_machine_svc, mock_session_svc, mock_proxy_svc, monkeypatch
+    client, factory, mock_machine_svc, mock_session_svc, mock_proxy_svc, monkeypatch,
+    caplog,
 ):
     """The retry covers only the Fly start and wait. A database error after
     the start aborts the request: no other machine is tried, no session is
@@ -879,7 +880,11 @@ async def test_failure_after_a_cold_start_aborts_the_request_and_leaves_the_mach
     )
 
     assert response.status_code == 502, response.text
-    assert "metrics down" in response.json()["detail"]
+    assert response.json()["code"] == "session_create_failed"
+    # The error is logged, with the request's ID, not sent to the client.
+    assert "metrics down" not in response.text
+    logged = [r for r in caplog.records if "metrics down" in r.getMessage()]
+    assert logged and logged[0].request_id == response.headers["x-request-id"]
     mock_machine_svc.start_machine.assert_awaited_once()
     async with factory() as db:
         rows = {m: await _row(db, m) for m in ("m_cold1", "m_cold2")}
