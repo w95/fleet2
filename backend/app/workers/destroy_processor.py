@@ -45,6 +45,7 @@ from app.db.operations import (
     update_session_status,
 )
 from app.services.machine_service import MachineService
+from app.workers.cycles import DESTROY_PROCESSOR, worker_cycles
 from app.workers.phases import (
     LeaderCheck,
     Leadership,
@@ -196,7 +197,8 @@ async def destroy_processor_loop(
     """Background loop: one machine every ``INTERVAL_SECONDS``, only when
     ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at the top
     of the step; the step asks that check again before the pop and the
-    delete.
+    delete. A step that returns is recorded in ``worker_cycles``
+    (``/ready``).
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each step.
@@ -206,6 +208,7 @@ async def destroy_processor_loop(
         if is_leader is not None:
             try:
                 await process_one(machine_svc, session_factory, is_leader=is_leader)
+                worker_cycles.completed(DESTROY_PROCESSOR)
             except NotLeader:
                 logger.info("Destroy processor step skipped: not the worker leader")
             except Exception as e:

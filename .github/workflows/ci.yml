@@ -130,9 +130,13 @@ jobs:
       # Serves the dashboard at / from the image, as the image's own user,
       # which must not be root. TestClient without a context manager skips
       # the lifespan, so no database, no workers and no network are needed.
+      # DATABASE_URL is required to start; this one (loopback, port 1,
+      # where nothing listens) is never connected to.
       - name: Check the image serves the dashboard as a non-root user
         run: |
-          docker run --rm --network none fleet-control:ci python -c '
+          docker run --rm --network none \
+            -e DATABASE_URL=postgresql+asyncpg://unused:unused@127.0.0.1:1/fleet \
+            fleet-control:ci python -c '
           import os
           from fastapi.testclient import TestClient
           from app.main import app
@@ -142,6 +146,24 @@ jobs:
           assert "<div id=\"root\">" in r.text, r.text[:500]
           print(f"dashboard served at / as uid {os.getuid()}")
           '
+
+      # The release command and the server, as the image starts them, with
+      # no DATABASE_URL: each must exit non-zero with one line naming it,
+      # never fall back to some database.
+      - name: Check the image refuses to start without DATABASE_URL
+        run: |
+          for module in app.db.migrate app.serve; do
+            # timeout: a server that wrongly starts would otherwise run for ever.
+            if out="$(timeout 60 docker run --rm --network none fleet-control:ci python -m "$module" 2>&1)"; then
+              echo "python -m $module started without DATABASE_URL" >&2
+              exit 1
+            fi
+            echo "python -m $module: $out"
+            if [ "$(printf '%s\n' "$out" | wc -l)" -ne 1 ] || ! grep -q '^DATABASE_URL is not set' <<<"$out"; then
+              echo "expected exactly one line naming DATABASE_URL" >&2
+              exit 1
+            fi
+          done
 
       # Exactly the runtime lock, at the locked versions; no test package.
       - name: Check the image installs exactly the runtime lock
