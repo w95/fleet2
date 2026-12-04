@@ -588,6 +588,19 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. **Required on Fly:** without it there is no per-session URL, so session creation returns 503. Leaving it empty is allowed for local development only, where every session shares the browser app's public URL. |
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
 
+### Proxy timeouts and limits (`fleet-proxy`)
+The Go proxy bounds how long a client or a browser machine can hold a connection without making progress. Every limit has a default and can be overridden with an environment variable on `fleet-proxy` (`fly secrets set` or `[env]` in `proxy/fly.toml`). Durations use Go's syntax with a unit (`10s`, `2m`, `1m30s`); a bare number is refused. A value that does not parse or is out of range stops the proxy at startup with a message naming the variable, and the limits in effect are logged at startup.
+
+| Variable | Default | Range | What it bounds |
+|----------|---------|-------|----------------|
+| `PROXY_READ_HEADER_TIMEOUT` | `10s` | 1s to 2m | Time for a client to send the request line and all headers, from the start of the request. A slow-header (slowloris) client, stalled or trickling, is disconnected. |
+| `PROXY_IDLE_TIMEOUT` | `120s` | 1s to 1h | How long an idle keep-alive connection stays open between requests. |
+| `PROXY_MAX_HEADER_BYTES` | `65536` | 4096 to 1048576 | Size of the request line plus headers. Larger requests get `431 Request Header Fields Too Large`. Go allows about 4 KiB over the limit before refusing. |
+| `PROXY_UPSTREAM_HEADER_TIMEOUT` | `60s` | 1s to 10m | Wait for a browser machine's response headers, from when the request (body included) has been sent. A machine that accepts the connection and never answers gives the client `504` and a log line (`Proxy error for machine <id> (504): net/http: timeout awaiting response headers`). Generous because Steel's own endpoints can be slow on first use. |
+| `PROXY_SHUTDOWN_TIMEOUT` | `4s` | 0s to 5m | Drain on `SIGINT`/`SIGTERM` (Fly sends one on deploy and stop): the proxy stops accepting connections, lets requests in flight finish for up to this long, then closes the rest. Kept under Fly's default `kill_timeout` of 5 seconds; raise `kill_timeout` in `proxy/fly.toml` first if you raise this. |
+
+There is deliberately **no read timeout and no write timeout** on the whole request: they would cut response streams and uploads that run longer, and connections here last as long as the session (up to an hour), ending when the machine stops or the client leaves. WebSockets (CDP, the browser viewer) are not limited by any of these once the upgrade has succeeded: the response header timeout ends with the `101`, and the connection then has no deadline. WebSockets are not drained on shutdown; they close when the process exits. The proxy's other fixed limits are unchanged: 5 seconds for a resolve call to the control plane, 10 seconds to connect to a browser machine (a connect timeout is also answered `504`), and 90 seconds for an idle pooled upstream connection.
+
 ### Pool sizing and the `pool_config` row
 `DESIRED_POOL_SIZE`, `WARM_POOL_MIN`, `MAX_BURST_SIZE`, `DEFAULT_REGION`, `MACHINE_SIZE` and `MACHINE_MEMORY_MB` seed the `pool_config` row once: migration 0002 inserts the row with their values at the time it runs, if the row does not exist yet (`browser_image` is left empty, `paused` false). From then on **the row wins**: the replenisher reads desired size, warm minimum, burst size and region from the row, and changing these variables has no effect until the row is changed or deleted. Before this migration the row existed only if someone had paused or resumed the pool, and those endpoints created it with the model defaults (20, 5, 5, `iad`), not with the environment's values; such a row is kept as it is. After the migration the row always exists. `BROWSER_IMAGE` keeps applying for as long as the row's `browser_image` is empty, and `MACHINE_SIZE` is still read from the environment when machines are created.
 
@@ -845,6 +858,7 @@ Python dependencies are locked with hashes. The ranges live in `backend/requirem
 - [x] **Session-based routing** — URLs use `{session_id}.{proxy_domain}` subdomains. The proxy validates sessions against the control plane's `/internal/resolve` endpoint before forwarding to the target machine via Flycast.
 - [x] **Negative caching only** — Ended sessions are cached for 30s (bounded, in-memory). Live session → machine mappings are never cached: machines are reused, so a cached mapping could route a released session's URL to the next session on that machine. No external dependencies (stdlib only).
 - [x] **Stale URL protection** — Requests for released/expired sessions return HTTP 410 Gone, preventing Fly.io from auto-starting stopped machines.
+- [x] **Timeouts and graceful shutdown** — Header read, idle keep-alive, header size and upstream response-header limits, and a bounded drain on SIGINT/SIGTERM; no whole-request read or write timeout, so WebSockets and streams last the session. See [Proxy timeouts and limits](#proxy-timeouts-and-limits-fleet-proxy).
 
 ### Infrastructure — Complete
 - [x] **Dockerfile** — Multi-stage: a Node stage builds the dashboard, the Python stage serves it as static files. Builds from a clean checkout

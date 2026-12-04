@@ -1,7 +1,16 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -367,4 +376,693 @@ func TestOtherHostsGetHealthResponse(t *testing.T) {
 	if rec.Code != 200 || machines.count() != 0 {
 		t.Errorf("health: status = %d, upstream requests = %d", rec.Code, machines.count())
 	}
+}
+
+// --- Server and upstream limits ---
+//
+// These tests run the real server (newServer) on a real listener and talk to
+// it over TCP, with short limits so they finish quickly.
+
+// shortLimits are the limits the end-to-end tests start from: every timeout
+// is short, so a test that outlives them proves they did not fire.
+func shortLimits() limits {
+	return limits{
+		ReadHeaderTimeout:     200 * time.Millisecond,
+		IdleTimeout:           200 * time.Millisecond,
+		MaxHeaderBytes:        8 << 10,
+		UpstreamHeaderTimeout: 200 * time.Millisecond,
+		ShutdownTimeout:       time.Second,
+	}
+}
+
+// useTransport swaps in a proxy transport built from l for the test.
+func useTransport(t *testing.T, l limits) {
+	t.Helper()
+	prev := proxyTransport
+	proxyTransport = newProxyTransport(l.UpstreamHeaderTimeout)
+	t.Cleanup(func() {
+		proxyTransport.CloseIdleConnections()
+		proxyTransport = prev
+	})
+}
+
+// startProxy runs the proxy's server with limits l on a loopback listener
+// and returns its address.
+func startProxy(t *testing.T, l limits) string {
+	t.Helper()
+	useTransport(t, l)
+	srv := newServer("127.0.0.1:0", http.HandlerFunc(handler), l)
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return ln.Addr().String()
+}
+
+func dial(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	// A safety net so a broken test fails instead of hanging.
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	return conn
+}
+
+// waitForClose reads until the server closes the connection and returns how
+// long that took. Data before the close fails the test.
+func waitForClose(t *testing.T, conn net.Conn) time.Duration {
+	t.Helper()
+	start := time.Now()
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	elapsed := time.Since(start)
+	if n > 0 {
+		t.Fatalf("expected the server to close the connection, got %q", buf[:n])
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("the server did not close the connection")
+	}
+	return elapsed
+}
+
+// syncBuffer is a log destination that tests can read while the proxy writes.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	prev := log.Writer()
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return buf
+}
+
+const healthRequest = "GET /health HTTP/1.1\r\nHost: fleet-proxy.internal\r\n\r\n"
+
+func TestDefaultLimits(t *testing.T) {
+	l, err := loadLimits(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l != defaultLimits() {
+		t.Errorf("limits with no overrides = %+v, want the defaults", l)
+	}
+	// The values the README documents and the reasons in main.go rely on.
+	if l.ReadHeaderTimeout != 10*time.Second || l.IdleTimeout != 120*time.Second ||
+		l.MaxHeaderBytes != 64<<10 || l.UpstreamHeaderTimeout != 60*time.Second ||
+		l.ShutdownTimeout != 4*time.Second {
+		t.Errorf("defaults changed: %+v", l)
+	}
+	// Fly's default kill_timeout is 5s; the drain must end before SIGKILL.
+	if l.ShutdownTimeout >= 5*time.Second {
+		t.Errorf("default drain %s is not under Fly's default kill_timeout", l.ShutdownTimeout)
+	}
+
+	srv := newServer(":0", http.HandlerFunc(handler), l)
+	if srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+		t.Errorf("ReadTimeout/WriteTimeout are set; they would cut WebSockets")
+	}
+	if proxyTransport.ResponseHeaderTimeout != defaultUpstreamHeaderTimeout {
+		t.Errorf("default transport ResponseHeaderTimeout = %s", proxyTransport.ResponseHeaderTimeout)
+	}
+}
+
+func TestLimitsFromEnvironment(t *testing.T) {
+	env := map[string]string{
+		"PROXY_READ_HEADER_TIMEOUT":     "5s",
+		"PROXY_IDLE_TIMEOUT":            "2m30s",
+		"PROXY_MAX_HEADER_BYTES":        "32768",
+		"PROXY_UPSTREAM_HEADER_TIMEOUT": " 90s ",
+		"PROXY_SHUTDOWN_TIMEOUT":        "0s",
+	}
+	l, err := loadLimits(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := limits{5 * time.Second, 150 * time.Second, 32768, 90 * time.Second, 0}
+	if l != want {
+		t.Errorf("limits = %+v, want %+v", l, want)
+	}
+}
+
+func TestInvalidLimitsAreRejected(t *testing.T) {
+	cases := map[string]struct{ name, value, want string }{
+		"no unit":          {"PROXY_READ_HEADER_TIMEOUT", "10", "is not a duration"},
+		"garbage":          {"PROXY_IDLE_TIMEOUT", "soon", "is not a duration"},
+		"negative":         {"PROXY_SHUTDOWN_TIMEOUT", "-1s", "out of range"},
+		"too short":        {"PROXY_READ_HEADER_TIMEOUT", "500ms", "out of range"},
+		"too long":         {"PROXY_UPSTREAM_HEADER_TIMEOUT", "1h", "out of range"},
+		"idle too long":    {"PROXY_IDLE_TIMEOUT", "2h", "out of range"},
+		"bytes not number": {"PROXY_MAX_HEADER_BYTES", "64KiB", "not a whole number"},
+		"bytes too small":  {"PROXY_MAX_HEADER_BYTES", "100", "out of range"},
+		"bytes too large":  {"PROXY_MAX_HEADER_BYTES", "10485760", "out of range"},
+	}
+	for label, tc := range cases {
+		t.Run(label, func(t *testing.T) {
+			_, err := loadLimits(func(k string) string {
+				if k == tc.name {
+					return tc.value
+				}
+				return ""
+			})
+			if err == nil {
+				t.Fatalf("%s=%s was accepted", tc.name, tc.value)
+			}
+			if !strings.Contains(err.Error(), tc.name) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q should name %s and say %q", err, tc.name, tc.want)
+			}
+		})
+	}
+
+	// Every bad variable is reported at once, not one per restart.
+	_, err := loadLimits(func(k string) string { return "nope" })
+	for _, name := range []string{"PROXY_READ_HEADER_TIMEOUT", "PROXY_IDLE_TIMEOUT", "PROXY_MAX_HEADER_BYTES",
+		"PROXY_UPSTREAM_HEADER_TIMEOUT", "PROXY_SHUTDOWN_TIMEOUT"} {
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("error %v does not report %s", err, name)
+		}
+	}
+}
+
+// A client that starts a request and never finishes its headers is
+// disconnected after the header timeout, whether it stalls or trickles.
+func TestSlowHeadersAreDisconnected(t *testing.T) {
+	setup(t)
+	l := shortLimits()
+	l.IdleTimeout = 10 * time.Second // only the header timeout may fire
+	addr := startProxy(t, l)
+
+	t.Run("stalled", func(t *testing.T) {
+		conn := dial(t, addr)
+		io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: fleet-proxy.internal\r\nX-Slow: ")
+
+		elapsed := waitForClose(t, conn)
+		if elapsed < l.ReadHeaderTimeout/2 || elapsed > l.ReadHeaderTimeout+2*time.Second {
+			t.Errorf("closed after %s, want about %s", elapsed, l.ReadHeaderTimeout)
+		}
+	})
+
+	t.Run("trickling", func(t *testing.T) {
+		conn := dial(t, addr)
+		io.WriteString(conn, "GET /health HTTP/1.1\r\nHost: fleet-proxy.internal\r\nX-Slow: ")
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			// One byte of a header value every 20ms: each read succeeds,
+			// but the deadline covers all the headers, so it still runs
+			// out.
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+				if _, err := io.WriteString(conn, "a"); err != nil {
+					return
+				}
+			}
+		}()
+
+		elapsed := waitForClose(t, conn)
+		if elapsed < l.ReadHeaderTimeout/2 || elapsed > l.ReadHeaderTimeout+2*time.Second {
+			t.Errorf("closed after %s, want about %s", elapsed, l.ReadHeaderTimeout)
+		}
+	})
+}
+
+func TestIdleKeepAliveConnectionIsClosed(t *testing.T) {
+	setup(t)
+	l := shortLimits()
+	l.ReadHeaderTimeout = 10 * time.Second // only the idle timeout may fire
+	addr := startProxy(t, l)
+
+	conn := dial(t, addr)
+	br := bufio.NewReader(conn)
+	// Two requests on one connection: keep-alive works while it is in use.
+	for i := 0; i < 2; i++ {
+		io.WriteString(conn, healthRequest)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || resp.Close {
+			t.Fatalf("request %d: status %d, close %v", i, resp.StatusCode, resp.Close)
+		}
+	}
+
+	start := time.Now()
+	_, err := br.ReadByte()
+	elapsed := time.Since(start)
+	if err != io.EOF {
+		t.Fatalf("idle connection: read error %v, want EOF", err)
+	}
+	if elapsed < l.IdleTimeout/2 || elapsed > l.IdleTimeout+2*time.Second {
+		t.Errorf("idle connection closed after %s, want about %s", elapsed, l.IdleTimeout)
+	}
+}
+
+func TestOversizedHeaderGets431(t *testing.T) {
+	_, machines := setup(t)
+	l := shortLimits()
+	l.ReadHeaderTimeout = 10 * time.Second
+	l.MaxHeaderBytes = 8 << 10
+	addr := startProxy(t, l)
+
+	send := func(headerSize int) *http.Response {
+		t.Helper()
+		conn := dial(t, addr)
+		req := "GET /health HTTP/1.1\r\nHost: fleet-proxy.internal\r\nCookie: " +
+			strings.Repeat("a", headerSize) + "\r\n\r\n"
+		// Write in the background: the server may answer and stop reading
+		// before the whole request is sent.
+		go io.WriteString(conn, req)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+
+	if resp := send(4 << 10); resp.StatusCode != 200 {
+		t.Errorf("4 KiB header: status %d, want 200", resp.StatusCode)
+	}
+	if resp := send(64 << 10); resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+		t.Errorf("64 KiB header: status %d, want 431", resp.StatusCode)
+	}
+	if machines.count() != 0 {
+		t.Errorf("a health request reached a machine")
+	}
+}
+
+// A browser machine that accepts the request and never answers: the client
+// gets 504 after the upstream header timeout, and the proxy logs it.
+func TestSlowUpstreamTimesOut(t *testing.T) {
+	backend, _ := setup(t)
+	backend.set("s1", live("m1"))
+
+	release := make(chan struct{})
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select { // never send headers
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(silent.Close)
+	t.Cleanup(func() { close(release) }) // runs first: unblocks the handler
+	flycastAddr = strings.TrimPrefix(silent.URL, "http://")
+
+	logs := captureLog(t)
+	l := shortLimits()
+	l.ReadHeaderTimeout = 10 * time.Second
+	l.IdleTimeout = 10 * time.Second
+	addr := startProxy(t, l)
+
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/json/version", nil)
+	req.Host = "s1." + testDomain
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Errorf("status = %d, want 504", resp.StatusCode)
+	}
+	if elapsed < l.UpstreamHeaderTimeout/2 || elapsed > l.UpstreamHeaderTimeout+2*time.Second {
+		t.Errorf("answered after %s, want about %s", elapsed, l.UpstreamHeaderTimeout)
+	}
+	if got := logs.String(); !strings.Contains(got, "machine m1") || !strings.Contains(got, "timeout awaiting response headers") {
+		t.Errorf("log does not record the upstream timeout: %q", got)
+	}
+}
+
+// Minimal WebSocket framing (RFC 6455), enough for short text messages.
+
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+func wsAccept(key string) string {
+	sum := sha1.Sum([]byte(key + wsGUID))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func wsWriteFrame(w io.Writer, opcode byte, payload []byte, mask bool) error {
+	if len(payload) > 125 {
+		return errors.New("payload too long for this test helper")
+	}
+	frame := []byte{0x80 | opcode, byte(len(payload))}
+	if mask { // client-to-server frames must be masked
+		key := [4]byte{0x12, 0x34, 0x56, 0x78}
+		frame[1] |= 0x80
+		frame = append(frame, key[:]...)
+		for i, c := range payload {
+			frame = append(frame, c^key[i%4])
+		}
+	} else {
+		frame = append(frame, payload...)
+	}
+	_, err := w.Write(frame)
+	return err
+}
+
+func wsReadFrame(r io.Reader) (byte, []byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	n := int(hdr[1] & 0x7f)
+	if n > 125 {
+		return 0, nil, errors.New("long frames not supported by this test helper")
+	}
+	var key [4]byte
+	masked := hdr[1]&0x80 != 0
+	if masked {
+		if _, err := io.ReadFull(r, key[:]); err != nil {
+			return 0, nil, err
+		}
+	}
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= key[i%4]
+		}
+	}
+	return hdr[0] & 0x0f, payload, nil
+}
+
+// wsEchoServer is a browser machine that accepts a WebSocket upgrade and
+// echoes every message until the client closes.
+func wsEchoServer(t *testing.T) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "websocket only", http.StatusBadRequest)
+			return
+		}
+		conn, brw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+			wsAccept(r.Header.Get("Sec-WebSocket-Key")))
+		brw.Flush()
+		for {
+			op, payload, err := wsReadFrame(brw)
+			if err != nil {
+				return
+			}
+			wsWriteFrame(conn, op, payload, false)
+			if op == 0x8 { // close
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A WebSocket through the proxy outlives every timeout: it stays open and
+// passes messages, with silences longer than each timeout between them.
+func TestWebSocketOutlivesEveryTimeout(t *testing.T) {
+	backend, _ := setup(t)
+	backend.set("s1", live("m1"))
+	flycastAddr = strings.TrimPrefix(wsEchoServer(t).URL, "http://")
+
+	l := shortLimits() // every timeout is 200ms
+	addr := startProxy(t, l)
+	longest := l.ReadHeaderTimeout
+	for _, d := range []time.Duration{l.IdleTimeout, l.UpstreamHeaderTimeout} {
+		if d > longest {
+			longest = d
+		}
+	}
+	gap := 2 * longest
+
+	conn := dial(t, addr)
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
+	key := "dGhlIHNhbXBsZSBub25jZQ=="
+	fmt.Fprintf(conn, "GET /devtools/browser/abc HTTP/1.1\r\nHost: s1.%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", testDomain, key)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols || resp.Header.Get("Sec-WebSocket-Accept") != wsAccept(key) {
+		t.Fatalf("upgrade: status %d, accept %q", resp.StatusCode, resp.Header.Get("Sec-WebSocket-Accept"))
+	}
+
+	start := time.Now()
+	const messages = 5
+	for i := 0; i < messages; i++ {
+		time.Sleep(gap) // silence in both directions, longer than every timeout
+		msg := fmt.Sprintf("Runtime.evaluate %d", i)
+		if err := wsWriteFrame(conn, 0x1, []byte(msg), true); err != nil {
+			t.Fatalf("message %d after %s: write: %v", i, time.Since(start), err)
+		}
+		op, got, err := wsReadFrame(br)
+		if err != nil {
+			t.Fatalf("message %d after %s: read: %v", i, time.Since(start), err)
+		}
+		if op != 0x1 || string(got) != msg {
+			t.Fatalf("message %d: got opcode %d %q", i, op, got)
+		}
+	}
+	if open := time.Since(start); open < 4*longest {
+		t.Fatalf("connection was open for %s only, not well past every timeout (%s)", open, longest)
+	}
+
+	// The close handshake still goes through.
+	wsWriteFrame(conn, 0x8, nil, true)
+	if op, _, err := wsReadFrame(br); err != nil || op != 0x8 {
+		t.Errorf("close: opcode %d, err %v", op, err)
+	}
+}
+
+// On shutdown a request in flight finishes, and new connections are refused.
+func TestShutdownDrainsRequestsInFlight(t *testing.T) {
+	backend, _ := setup(t)
+	backend.set("s1", live("m1"))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		io.WriteString(w, "done")
+	}))
+	t.Cleanup(upstream.Close)
+	flycastAddr = strings.TrimPrefix(upstream.URL, "http://")
+	captureLog(t)
+
+	l := shortLimits()
+	l.UpstreamHeaderTimeout = 5 * time.Second
+	useTransport(t, l)
+	srv := newServer("127.0.0.1:0", http.HandlerFunc(handler), l)
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, srv, ln, 2*time.Second) }()
+
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	got := make(chan result, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
+		req.Host = "s1." + testDomain
+		resp, err := (&http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}).Do(req)
+		if err != nil {
+			got <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		got <- result{status: resp.StatusCode, body: string(body)}
+	}()
+
+	time.Sleep(100 * time.Millisecond) // the request is now waiting on the upstream
+	cancel()
+
+	r := <-got
+	if r.err != nil || r.status != 200 || r.body != "done" {
+		t.Errorf("request in flight during shutdown: %+v", r)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Errorf("serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return after the drain")
+	}
+	if c, err := net.Dial("tcp", ln.Addr().String()); err == nil {
+		c.Close()
+		t.Errorf("the listener still accepts connections after shutdown")
+	}
+}
+
+// A request that does not finish within the drain is cut off, and serve
+// returns shortly after the drain.
+func TestShutdownDrainIsBounded(t *testing.T) {
+	backend, _ := setup(t)
+	backend.set("s1", live("m1"))
+	release := make(chan struct{})
+	stuck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(stuck.Close)
+	t.Cleanup(func() { close(release) })
+	flycastAddr = strings.TrimPrefix(stuck.URL, "http://")
+	captureLog(t)
+
+	l := shortLimits()
+	l.UpstreamHeaderTimeout = 30 * time.Second
+	useTransport(t, l)
+	srv := newServer("127.0.0.1:0", http.HandlerFunc(handler), l)
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan error, 1)
+	drain := 300 * time.Millisecond
+	go func() { served <- serve(ctx, srv, ln, drain) }()
+
+	conn := dial(t, ln.Addr().String())
+	fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: s1.%s\r\n\r\n", testDomain)
+	time.Sleep(100 * time.Millisecond)
+
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Errorf("serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return: the drain is not bounded")
+	}
+	if elapsed := time.Since(start); elapsed < drain/2 || elapsed > drain+2*time.Second {
+		t.Errorf("serve returned after %s, want about %s", elapsed, drain)
+	}
+	waitForClose(t, conn)
+}
+
+// Long HTTP streams outlive every timeout too: a response that keeps
+// streaming and an upload that keeps arriving, each with pauses longer than
+// every timeout. A ReadTimeout or WriteTimeout on the server would cut them
+// (unlike a WebSocket, whose deadlines net/http clears on hijack).
+func TestLongStreamsOutliveEveryTimeout(t *testing.T) {
+	const chunks = 5
+	l := shortLimits() // every timeout is 200ms
+	gap := 2 * l.ReadHeaderTimeout
+
+	t.Run("response", func(t *testing.T) {
+		backend, _ := setup(t)
+		backend.set("s1", live("m1"))
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for i := 0; i < chunks; i++ {
+				fmt.Fprintf(w, "frame %d\n", i)
+				w.(http.Flusher).Flush()
+				time.Sleep(gap)
+			}
+		}))
+		t.Cleanup(upstream.Close)
+		flycastAddr = strings.TrimPrefix(upstream.URL, "http://")
+		addr := startProxy(t, l)
+
+		conn := dial(t, addr)
+		conn.SetDeadline(time.Now().Add(30 * time.Second))
+		fmt.Fprintf(conn, "GET /stream HTTP/1.1\r\nHost: s1.%s\r\n\r\n", testDomain)
+		start := time.Now()
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("stream cut after %s: %v (got %q)", time.Since(start), err, body)
+		}
+		if n := strings.Count(string(body), "frame"); resp.StatusCode != 200 || n != chunks {
+			t.Fatalf("status %d, %d of %d frames", resp.StatusCode, n, chunks)
+		}
+	})
+
+	t.Run("upload", func(t *testing.T) {
+		backend, _ := setup(t)
+		backend.set("s1", live("m1"))
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			fmt.Fprintf(w, "received %d bytes", len(body))
+		}))
+		t.Cleanup(upstream.Close)
+		flycastAddr = strings.TrimPrefix(upstream.URL, "http://")
+		addr := startProxy(t, l)
+
+		pr, pw := io.Pipe()
+		go func() {
+			for i := 0; i < chunks; i++ {
+				time.Sleep(gap)
+				if _, err := pw.Write([]byte("0123456789")); err != nil {
+					return
+				}
+			}
+			pw.Close()
+		}()
+		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/upload", pr)
+		req.Host = "s1." + testDomain
+		client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{}}
+		t.Cleanup(client.CloseIdleConnections)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if want := fmt.Sprintf("received %d bytes", 10*chunks); resp.StatusCode != 200 || string(body) != want {
+			t.Fatalf("status %d %q, want 200 %q", resp.StatusCode, body, want)
+		}
+	})
 }

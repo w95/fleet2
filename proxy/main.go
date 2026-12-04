@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,9 +13,12 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -119,14 +124,169 @@ var resolveClient = &http.Client{Timeout: 5 * time.Second}
 
 // Shared transport for proxied connections — reused across requests for
 // connection pooling and to avoid per-request TCP/TLS handshake overhead.
-var proxyTransport = &http.Transport{
-	DialContext: (&net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}).DialContext,
-	MaxIdleConns:        100,
-	MaxIdleConnsPerHost: 20,
-	IdleConnTimeout:     90 * time.Second,
+// main replaces it with one built from the configured limits.
+var proxyTransport = newProxyTransport(defaultUpstreamHeaderTimeout)
+
+// newProxyTransport builds the upstream transport. responseHeaderTimeout
+// bounds the wait for the browser machine's response headers, counted from
+// the end of the request write, so a machine that accepts the connection
+// and never answers no longer holds the client for ever. It covers only the
+// headers: a response body is not limited by it, and neither is a WebSocket
+// once its 101 has arrived (the 101 is the final response; from then on the
+// connection belongs to the upgrade copy loop, which has no deadline).
+func newProxyTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+	}
+}
+
+// --- Server limits ---
+//
+// Defaults for the listening server and the upstream transport. Each can be
+// overridden by the environment variable named in loadLimits, within the
+// bounds given there.
+const (
+	// A client gets this long, from the start of a request, to send its
+	// request line and all of its headers. Stops slow-header (slowloris)
+	// clients from holding a connection and a goroutine indefinitely.
+	defaultReadHeaderTimeout = 10 * time.Second
+	// An idle keep-alive connection is closed after this long. Meant to be
+	// longer than the idle timeout of the proxy in front (Fly's), so that
+	// side normally closes first.
+	defaultIdleTimeout = 120 * time.Second
+	// Request line plus headers. Far above any real request (CDP and the
+	// viewer send a few hundred bytes; cookies stay within a few KiB).
+	// Larger requests get 431.
+	defaultMaxHeaderBytes = 64 << 10
+	// Wait for a browser machine's response headers. Generous because
+	// Steel's own endpoints can be slow on first use.
+	defaultUpstreamHeaderTimeout = 60 * time.Second
+	// Drain on SIGINT/SIGTERM. Under Fly's default kill_timeout of 5s, so
+	// the drain ends before Fly sends SIGKILL.
+	defaultShutdownTimeout = 4 * time.Second
+)
+
+// limits holds the server and transport limits in effect.
+type limits struct {
+	ReadHeaderTimeout     time.Duration
+	IdleTimeout           time.Duration
+	MaxHeaderBytes        int
+	UpstreamHeaderTimeout time.Duration
+	ShutdownTimeout       time.Duration
+}
+
+func defaultLimits() limits {
+	return limits{
+		ReadHeaderTimeout:     defaultReadHeaderTimeout,
+		IdleTimeout:           defaultIdleTimeout,
+		MaxHeaderBytes:        defaultMaxHeaderBytes,
+		UpstreamHeaderTimeout: defaultUpstreamHeaderTimeout,
+		ShutdownTimeout:       defaultShutdownTimeout,
+	}
+}
+
+// loadLimits reads the overrides from the environment. An unset or empty
+// variable keeps its default; a value that does not parse or is out of
+// bounds is an error naming the variable, and the proxy refuses to start.
+func loadLimits(getenv func(string) string) (limits, error) {
+	l := defaultLimits()
+	var errs []error
+	duration := func(name string, dst *time.Duration, min, max time.Duration) {
+		raw := strings.TrimSpace(getenv(name))
+		if raw == "" {
+			return
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s=%q is not a duration (give a unit, e.g. 30s or 2m)", name, raw))
+			return
+		}
+		if d < min || d > max {
+			errs = append(errs, fmt.Errorf("%s=%s is out of range (must be between %s and %s)", name, raw, min, max))
+			return
+		}
+		*dst = d
+	}
+	byteCount := func(name string, dst *int, min, max int) {
+		raw := strings.TrimSpace(getenv(name))
+		if raw == "" {
+			return
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s=%q is not a whole number of bytes", name, raw))
+			return
+		}
+		if n < min || n > max {
+			errs = append(errs, fmt.Errorf("%s=%d is out of range (must be between %d and %d bytes)", name, n, min, max))
+			return
+		}
+		*dst = n
+	}
+
+	duration("PROXY_READ_HEADER_TIMEOUT", &l.ReadHeaderTimeout, time.Second, 2*time.Minute)
+	duration("PROXY_IDLE_TIMEOUT", &l.IdleTimeout, time.Second, time.Hour)
+	byteCount("PROXY_MAX_HEADER_BYTES", &l.MaxHeaderBytes, 4<<10, 1<<20)
+	duration("PROXY_UPSTREAM_HEADER_TIMEOUT", &l.UpstreamHeaderTimeout, time.Second, 10*time.Minute)
+	duration("PROXY_SHUTDOWN_TIMEOUT", &l.ShutdownTimeout, 0, 5*time.Minute)
+
+	return l, errors.Join(errs...)
+}
+
+// newServer builds the listening server.
+//
+// There is deliberately no ReadTimeout and no WriteTimeout. They are
+// deadlines on a whole request, not on inactivity: a ReadTimeout cuts any
+// request body still arriving after that long, and a WriteTimeout any
+// response still streaming after that long. Traffic here lasts as long as
+// the session (up to an hour) and ends when the machine stops or the client
+// leaves. WebSockets (CDP, the browser viewer) escape both today only
+// because net/http clears a connection's deadlines when the reverse proxy
+// hijacks it for the upgrade; nothing here should depend on that. Slow
+// clients are bounded by ReadHeaderTimeout instead, and idle keep-alive
+// connections by IdleTimeout.
+func newServer(addr string, h http.Handler, l limits) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: l.ReadHeaderTimeout,
+		IdleTimeout:       l.IdleTimeout,
+		MaxHeaderBytes:    l.MaxHeaderBytes,
+	}
+}
+
+// serve runs srv on ln until ctx is done, then drains: the listener closes,
+// idle connections close, and requests in flight get up to drain to finish
+// before every remaining connection is closed. Hijacked connections
+// (WebSockets) are not drained; they end when the process exits.
+func serve(ctx context.Context, srv *http.Server, ln net.Listener, drain time.Duration) error {
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Printf("Shutting down: draining requests in flight for up to %s", drain)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), drain)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Drain did not finish within %s (%v); closing the remaining connections", drain, err)
+		srv.Close()
+	}
+	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // resolveResult is the outcome of one backend lookup.
@@ -274,8 +434,16 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		log.Printf("Proxy error for machine %s: %v", machineID, err)
-		http.Error(w, "proxy error: "+err.Error(), http.StatusBadGateway)
+		// A timeout (no response headers within the upstream header
+		// timeout, or no connection within the dial timeout) is 504;
+		// anything else stays 502.
+		status := http.StatusBadGateway
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			status = http.StatusGatewayTimeout
+		}
+		log.Printf("Proxy error for machine %s (%d): %v", machineID, status, err)
+		http.Error(w, "proxy error: "+err.Error(), status)
 	}
 
 	// TODO: re-enable URL rewriting once verified
@@ -342,9 +510,33 @@ func main() {
 		log.Fatal("INTERNAL_API_TOKEN is required (must match the control plane's INTERNAL_API_TOKEN)")
 	}
 
+	lim, err := loadLimits(os.Getenv)
+	if err != nil {
+		log.Fatalf("Invalid proxy limits: %v", err)
+	}
+	proxyTransport = newProxyTransport(lim.UpstreamHeaderTimeout)
+
 	go sweepCacheLoop()
+
+	// Fly sends SIGINT (its default kill_signal) or SIGTERM on deploy and
+	// stop. After the first one the default behaviour is restored, so a
+	// second signal kills the process at once.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+
+	srv := newServer(":"+port, http.HandlerFunc(handler), lim)
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	log.Printf("Fleet proxy starting on :%s — routing *.%s via Flycast (%s), backend=%s",
 		port, proxyDomain, flycastAddr, backendURL)
-	log.Fatal(http.ListenAndServe(":"+port, http.HandlerFunc(handler)))
+	log.Printf("Limits: read header %s, idle %s, max header %d bytes, upstream response header %s, shutdown drain %s",
+		lim.ReadHeaderTimeout, lim.IdleTimeout, lim.MaxHeaderBytes, lim.UpstreamHeaderTimeout, lim.ShutdownTimeout)
+	if err := serve(ctx, srv, ln, lim.ShutdownTimeout); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Fleet proxy stopped")
 }
