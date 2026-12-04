@@ -371,22 +371,27 @@ async def test_start_returns_when_the_first_attempt_fails(factory, monkeypatch):
 async def test_the_renewal_task_keeps_attempting_and_stop_ends_it(factory, monkeypatch):
     monkeypatch.setattr(leader, "RENEW_INTERVAL_SECONDS", 0.01)
     attempts = []
+    third_done = asyncio.Event()
     real = ops.acquire_lease
 
     async def counted(*args):
         attempts.append(1)
-        return await real(*args)
+        result = await real(*args)
+        if len(attempts) == 3:
+            # Stop between attempts, not during one: a stop that cancels an
+            # attempt in flight is a separate case (the release may then run
+            # out of its budget on SQLite, whose cancelled transaction cannot
+            # be cut off the way asyncpg's can, and the lease just expires).
+            monkeypatch.setattr(leader, "RENEW_INTERVAL_SECONDS", 60)
+            third_done.set()
+        return result
 
     monkeypatch.setattr(leader, "acquire_lease", counted)
     lease = LeaderLease(factory, holder="a")
 
     await lease.start()
-
-    async def three():
-        while len(attempts) < 3:
-            await asyncio.sleep(0.005)
-
-    await asyncio.wait_for(three(), 2)
+    await asyncio.wait_for(third_done.wait(), 2)
+    await asyncio.sleep(0.02)  # the task is now waiting out the long interval
     task = lease._task
     await lease.stop()
     assert task.done()
