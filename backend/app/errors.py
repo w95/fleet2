@@ -90,6 +90,18 @@ class ApiError(StarletteHTTPException):
         self.code = code
 
 
+def reject_control_characters(request: Request) -> None:
+    """Answer a path ID with a control character as an unknown ID.
+
+    No session or machine ID contains one, and Postgres cannot store a NUL
+    byte in a text value at all: asyncpg refuses it, which used to reach the
+    client as a 500. Installed as an app-wide dependency, so it runs for
+    every route once its path parameters are known."""
+    for value in request.path_params.values():
+        if isinstance(value, str) and any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+            raise ApiError(404, "not_found", "Not Found")
+
+
 def new_request_id() -> str:
     return str(uuid.uuid4())
 
