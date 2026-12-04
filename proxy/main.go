@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -165,12 +166,18 @@ const (
 	// viewer send a few hundred bytes; cookies stay within a few KiB).
 	// Larger requests get 431.
 	defaultMaxHeaderBytes = 64 << 10
+	// Longest silence in a request body being proxied: each read that
+	// brings data pushes the deadline forward, so a slow but steady upload
+	// is never cut, while one that stops sending is.
+	defaultBodyIdleTimeout = 30 * time.Second
 	// Wait for a browser machine's response headers. Generous because
 	// Steel's own endpoints can be slow on first use.
 	defaultUpstreamHeaderTimeout = 60 * time.Second
-	// Drain on SIGINT/SIGTERM. Under Fly's default kill_timeout of 5s, so
-	// the drain ends before Fly sends SIGKILL.
+	// Drain on SIGINT/SIGTERM. Must stay under the kill timeout.
 	defaultShutdownTimeout = 4 * time.Second
+	// Fly's kill_timeout: how long after the signal Fly sends SIGKILL.
+	// proxy/fly.toml does not set it, so this is Fly's default.
+	defaultKillTimeout = 5 * time.Second
 )
 
 // limits holds the server and transport limits in effect.
@@ -178,8 +185,10 @@ type limits struct {
 	ReadHeaderTimeout     time.Duration
 	IdleTimeout           time.Duration
 	MaxHeaderBytes        int
+	BodyIdleTimeout       time.Duration
 	UpstreamHeaderTimeout time.Duration
 	ShutdownTimeout       time.Duration
+	KillTimeout           time.Duration
 }
 
 func defaultLimits() limits {
@@ -187,8 +196,10 @@ func defaultLimits() limits {
 		ReadHeaderTimeout:     defaultReadHeaderTimeout,
 		IdleTimeout:           defaultIdleTimeout,
 		MaxHeaderBytes:        defaultMaxHeaderBytes,
+		BodyIdleTimeout:       defaultBodyIdleTimeout,
 		UpstreamHeaderTimeout: defaultUpstreamHeaderTimeout,
 		ShutdownTimeout:       defaultShutdownTimeout,
+		KillTimeout:           defaultKillTimeout,
 	}
 }
 
@@ -198,21 +209,23 @@ func defaultLimits() limits {
 func loadLimits(getenv func(string) string) (limits, error) {
 	l := defaultLimits()
 	var errs []error
-	duration := func(name string, dst *time.Duration, min, max time.Duration) {
+	// duration reports whether the variable is usable (unset counts).
+	duration := func(name string, dst *time.Duration, min, max time.Duration) bool {
 		raw := strings.TrimSpace(getenv(name))
 		if raw == "" {
-			return
+			return true
 		}
 		d, err := time.ParseDuration(raw)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s=%q is not a duration (give a unit, e.g. 30s or 2m)", name, raw))
-			return
+			return false
 		}
 		if d < min || d > max {
 			errs = append(errs, fmt.Errorf("%s=%s is out of range (must be between %s and %s)", name, raw, min, max))
-			return
+			return false
 		}
 		*dst = d
+		return true
 	}
 	byteCount := func(name string, dst *int, min, max int) {
 		raw := strings.TrimSpace(getenv(name))
@@ -234,8 +247,15 @@ func loadLimits(getenv func(string) string) (limits, error) {
 	duration("PROXY_READ_HEADER_TIMEOUT", &l.ReadHeaderTimeout, time.Second, 2*time.Minute)
 	duration("PROXY_IDLE_TIMEOUT", &l.IdleTimeout, time.Second, time.Hour)
 	byteCount("PROXY_MAX_HEADER_BYTES", &l.MaxHeaderBytes, 4<<10, 1<<20)
+	duration("PROXY_BODY_IDLE_TIMEOUT", &l.BodyIdleTimeout, time.Second, 10*time.Minute)
 	duration("PROXY_UPSTREAM_HEADER_TIMEOUT", &l.UpstreamHeaderTimeout, time.Second, 10*time.Minute)
-	duration("PROXY_SHUTDOWN_TIMEOUT", &l.ShutdownTimeout, 0, 5*time.Minute)
+	drainOK := duration("PROXY_SHUTDOWN_TIMEOUT", &l.ShutdownTimeout, 0, 5*time.Minute)
+	killOK := duration("PROXY_KILL_TIMEOUT", &l.KillTimeout, time.Second, 5*time.Minute)
+	if drainOK && killOK && l.ShutdownTimeout >= l.KillTimeout {
+		errs = append(errs, fmt.Errorf("PROXY_SHUTDOWN_TIMEOUT=%s must be shorter than PROXY_KILL_TIMEOUT=%s, "+
+			"since Fly sends SIGKILL when kill_timeout runs out. To drain for longer, raise kill_timeout in "+
+			"proxy/fly.toml and set PROXY_KILL_TIMEOUT to the same value", l.ShutdownTimeout, l.KillTimeout))
+	}
 
 	return l, errors.Join(errs...)
 }
@@ -249,9 +269,14 @@ func loadLimits(getenv func(string) string) (limits, error) {
 // the session (up to an hour) and ends when the machine stops or the client
 // leaves. WebSockets (CDP, the browser viewer) escape both today only
 // because net/http clears a connection's deadlines when the reverse proxy
-// hijacks it for the upgrade; nothing here should depend on that. Slow
-// clients are bounded by ReadHeaderTimeout instead, and idle keep-alive
-// connections by IdleTimeout.
+// hijacks it for the upgrade; nothing here should depend on that.
+//
+// Slow clients are bounded instead by ReadHeaderTimeout (request line and
+// headers), by the body idle timeout the handler arms on a proxied request
+// body (net/http clears the read deadline once the headers are read, so
+// nothing else bounds a body), and by IdleTimeout between requests. Answers
+// the proxy gives itself to a request with a body close the connection
+// rather than wait for the body. A response being written has no deadline.
 func newServer(addr string, h http.Handler, l limits) *http.Server {
 	return &http.Server{
 		Addr:              addr,
@@ -261,6 +286,11 @@ func newServer(addr string, h http.Handler, l limits) *http.Server {
 		MaxHeaderBytes:    l.MaxHeaderBytes,
 	}
 }
+
+// shuttingDown is set when the drain has run out and the remaining
+// connections are being closed, so that requests cut off that way are not
+// logged as clients hanging up.
+var shuttingDown atomic.Bool
 
 // serve runs srv on ln until ctx is done, then drains: the listener closes,
 // idle connections close, and requests in flight get up to drain to finish
@@ -281,12 +311,101 @@ func serve(ctx context.Context, srv *http.Server, ln net.Listener, drain time.Du
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Drain did not finish within %s (%v); closing the remaining connections", drain, err)
+		shuttingDown.Store(true)
 		srv.Close()
 	}
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// untilSignal returns a context canceled when the first signal arrives on
+// sigs. onFirst runs once, before the cancel; main passes signal.Stop, which
+// restores the default behaviour so that a second signal kills the process
+// at once.
+func untilSignal(sigs <-chan os.Signal, onFirst func()) context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		sig := <-sigs
+		log.Printf("Received %s", sig)
+		onFirst()
+		cancel()
+	}()
+	return ctx
+}
+
+// --- Request body idle timeout ---
+
+// bodyIdleTimeout bounds silence in a proxied request body. main sets it
+// from the limits.
+var bodyIdleTimeout = defaultBodyIdleTimeout
+
+// idleBody wraps a request body being proxied. It arms a read deadline on
+// the client connection and pushes it forward after every read that brings
+// data, so the body may be slow but may not stop. At EOF the deadline is
+// dropped: net/http then starts its own background read on the connection,
+// and a deadline left on that read would cancel the request mid-response.
+type idleBody struct {
+	io.ReadCloser
+	rc   *http.ResponseController
+	idle time.Duration
+
+	mu       sync.Mutex
+	deadline time.Time // zero when no deadline is armed
+	released bool      // the handler has returned; the connection is not ours
+}
+
+// newIdleBody arms the deadline and returns the wrapper, or nil when the
+// connection does not support read deadlines.
+func newIdleBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration) *idleBody {
+	b := &idleBody{ReadCloser: body, rc: http.NewResponseController(w), idle: idle}
+	if err := b.setDeadline(time.Now().Add(idle)); err != nil {
+		return nil
+	}
+	return b
+}
+
+func (b *idleBody) setDeadline(d time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.released {
+		return nil
+	}
+	if err := b.rc.SetReadDeadline(d); err != nil {
+		return err
+	}
+	b.deadline = d
+	return nil
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	switch {
+	case err == nil && n > 0:
+		b.setDeadline(time.Now().Add(b.idle))
+	case err == io.EOF:
+		b.setDeadline(time.Time{})
+	}
+	return n, err
+}
+
+// timedOut reports whether the body stalled: its deadline has passed. A
+// stalled read also cancels the request's context inside net/http, so
+// this, not the error seen, tells a stalled body from a client that left.
+func (b *idleBody) timedOut() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.deadline.IsZero() && !time.Now().Before(b.deadline)
+}
+
+// release stops the wrapper from touching the connection. The transport
+// may still read the body from its own goroutine after the handler has
+// returned, when the connection may already serve the next request.
+func (b *idleBody) release() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.released = true
 }
 
 // resolveResult is the outcome of one backend lookup.
@@ -369,6 +488,15 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		host = host[:idx]
 	}
 
+	// The answers the proxy gives itself below are written while a request
+	// body may still be arriving. Before answering, net/http would read and
+	// discard up to 256 KiB of unread body, with no deadline, unless the
+	// connection is to close; so close it. Removed again before proxying.
+	hasBody := r.Body != nil && r.Body != http.NoBody
+	if hasBody {
+		w.Header().Set("Connection", "close")
+	}
+
 	// Health check: requests not matching *.{proxyDomain}
 	if !strings.HasSuffix(host, "."+proxyDomain) {
 		w.Header().Set("Content-Type", "application/json")
@@ -418,6 +546,15 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		route = "session " + subdomain + ", machine " + machineID
 	}
 
+	var body *idleBody
+	if hasBody {
+		w.Header().Del("Connection")
+		if body = newIdleBody(w, r.Body, bodyIdleTimeout); body != nil {
+			defer body.release()
+			r.Body = body
+		}
+	}
+
 	// Route via Flycast
 	target, _ := url.Parse("http://" + flycastAddr)
 	proxy := httputil.NewSingleHostReverseProxy(target)
@@ -437,11 +574,25 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		// The client went away (or the request was otherwise canceled)
-		// before the machine answered. Not an upstream failure: no 502,
-		// one short line. 499 (nginx's "client closed request") is for
-		// anything that records the status; the client never sees it.
+		// The client stopped sending its request body. Checked first: the
+		// stalled read also cancels the request's context.
+		if body != nil && body.timedOut() {
+			log.Printf("Request body stalled for %s: nothing for %s (%v)", route, bodyIdleTimeout, err)
+			w.Header().Set("Connection", "close")
+			writeErrorCodeJSON(w, "request_timeout", "request body timed out", http.StatusRequestTimeout)
+			return
+		}
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			// The drain ran out and the server closed the connection.
+			if shuttingDown.Load() {
+				log.Printf("Request cut off by shutdown before the machine answered (%s)", route)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			// The client went away before the machine answered. Not an
+			// upstream failure: no 502, one short line. 499 (nginx's
+			// "client closed request") is for anything that records the
+			// status; the client never sees it.
 			log.Printf("Client closed the request before the machine answered (%s)", route)
 			w.WriteHeader(statusClientClosedRequest)
 			return
@@ -539,15 +690,16 @@ func main() {
 		log.Fatalf("Invalid proxy limits: %v", err)
 	}
 	proxyTransport = newProxyTransport(lim.UpstreamHeaderTimeout)
+	bodyIdleTimeout = lim.BodyIdleTimeout
 
 	go sweepCacheLoop()
 
 	// Fly sends SIGINT (its default kill_signal) or SIGTERM on deploy and
 	// stop. After the first one the default behaviour is restored, so a
 	// second signal kills the process at once.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	context.AfterFunc(ctx, stop)
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	ctx := untilSignal(sigs, func() { signal.Stop(sigs) })
 
 	srv := newServer(":"+port, http.HandlerFunc(handler), lim)
 	ln, err := net.Listen("tcp", srv.Addr)
@@ -557,8 +709,10 @@ func main() {
 
 	log.Printf("Fleet proxy starting on :%s — routing *.%s via Flycast (%s), backend=%s",
 		port, proxyDomain, flycastAddr, backendURL)
-	log.Printf("Limits: read header %s, idle %s, max header %d bytes, upstream response header %s, shutdown drain %s",
-		lim.ReadHeaderTimeout, lim.IdleTimeout, lim.MaxHeaderBytes, lim.UpstreamHeaderTimeout, lim.ShutdownTimeout)
+	log.Printf("Limits: read header %s, idle %s, max header %d bytes, body idle %s, upstream response header %s, "+
+		"shutdown drain %s (kill timeout %s)",
+		lim.ReadHeaderTimeout, lim.IdleTimeout, lim.MaxHeaderBytes, lim.BodyIdleTimeout, lim.UpstreamHeaderTimeout,
+		lim.ShutdownTimeout, lim.KillTimeout)
 	if err := serve(ctx, srv, ln, lim.ShutdownTimeout); err != nil {
 		log.Fatal(err)
 	}

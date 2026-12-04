@@ -6,8 +6,10 @@ primary_region = "iad"
 
 # No kill_signal or kill_timeout: Fly's defaults (SIGINT, then SIGKILL after
 # 5 seconds) apply. On the signal the proxy drains requests in flight for up
-# to PROXY_SHUTDOWN_TIMEOUT (4s by default), under that 5 seconds. Raise
-# kill_timeout here before raising PROXY_SHUTDOWN_TIMEOUT.
+# to PROXY_SHUTDOWN_TIMEOUT (4s by default), which must be shorter than
+# PROXY_KILL_TIMEOUT (5s by default, mirroring kill_timeout). To drain for
+# longer, set kill_timeout here and PROXY_KILL_TIMEOUT in [env] to the same
+# value; the proxy refuses to start if the drain is not shorter.
 
 [env]
   # The control plane over Fly's private network (6PN, WireGuard), straight
