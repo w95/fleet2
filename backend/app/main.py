@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +20,7 @@ from app.errors import (
     UnhandledErrorMiddleware,
     install_error_handlers,
     install_log_record_request_id,
+    reject_control_characters,
 )
 from app.models.api import HealthResponse
 from app.routers import analytics, internal, pool, ready, sessions, ui
@@ -177,6 +178,7 @@ app = FastAPI(
     description="Managed pool of Steel Browser instances on Fly.io",
     version="1.0.0",
     lifespan=lifespan,
+    dependencies=[Depends(reject_control_characters)],
 )
 
 # Tell browsers to use HTTPS for this host from now on. Browsers ignore this
