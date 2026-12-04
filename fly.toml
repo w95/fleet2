@@ -2,11 +2,11 @@ app = "fleet-control"
 primary_region = "iad"
 
 # Time between Fly's stop signal and the kill. The default 5 seconds cuts off
-# a DELETE /sessions/{id} still waiting for its machine to stop (up to 45
-# seconds) and the worker lease release, so the next leader waits out the
-# lease. Covers app/serve.py's GRACEFUL_SHUTDOWN_SECONDS plus the bounded
+# a DELETE /sessions/{id} still waiting for its machine to stop (about 50
+# seconds at most) and the worker lease release, so the next leader waits out
+# the lease. Covers app/serve.py's GRACEFUL_SHUTDOWN_SECONDS plus the bounded
 # lifespan shutdown; tests/test_shutdown.py checks the arithmetic.
-kill_timeout = 75
+kill_timeout = 90
 
 [build]
   dockerfile = "backend/Dockerfile"

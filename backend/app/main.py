@@ -44,6 +44,28 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# How long shutdown waits for cancelled workers to finish. Counted in
+# fly.toml's kill_timeout (tests/test_shutdown.py checks the sum).
+WORKER_JOIN_SECONDS = 10.0
+
+
+async def cancel_and_join(tasks: list[asyncio.Task], timeout: float) -> None:
+    """Cancel ``tasks`` and wait at most ``timeout`` seconds for them.
+
+    Bounded: a worker stuck closing a session on a dead connection
+    (SQLAlchemy shields that close from cancellation) would otherwise hold
+    shutdown until Fly kills the process. Stragglers are logged and left."""
+    for task in tasks:
+        task.cancel()
+    if not tasks:
+        return
+    _, stuck = await asyncio.wait(tasks, timeout=timeout)
+    for task in stuck:
+        logger.warning(
+            f"Worker {task.get_name()} did not stop within {timeout}s of being "
+            f"cancelled; shutting down without it"
+        )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -140,9 +162,7 @@ async def lifespan(app: FastAPI):
         # release the lease if this process still holds it.
         logger.info("Shutting down Fleet control plane...")
         lease.stop_admitting()
-        for task in workers:
-            task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        await cancel_and_join(workers, WORKER_JOIN_SECONDS)
         await lease.stop()
 
         await http_client.aclose()
