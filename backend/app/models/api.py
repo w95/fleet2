@@ -149,10 +149,17 @@ class ReadyLease(BaseModel):
 
 
 class ReadyResponse(BaseModel):
-    """Fields after ``reason`` are present only with the admin token."""
+    """``reason``, ``detail``, ``code`` and ``request_id`` are present only
+    on a 503 (the error format of ``app.errors``); ``lease``, ``leading``
+    and ``seconds_since_last_cycle`` only with the admin token."""
 
     status: Literal["ready", "not_ready"]
     reason: Literal["database"] | None = Field(default=None, description="Why not ready")
+    detail: str | None = Field(default=None, description="What happened, for people")
+    code: Literal["not_ready"] | None = Field(default=None, description="Stable error code")
+    request_id: str | None = Field(
+        default=None, description="This request's ID, as in the X-Request-ID header and the logs"
+    )
     lease: ReadyLease | None = Field(
         default=None, description="The workers lease; null when it could not be read"
     )

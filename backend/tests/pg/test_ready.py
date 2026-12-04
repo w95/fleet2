@@ -26,7 +26,6 @@ pytestmark = pytest.mark.postgres
 ADMIN_TOKEN = "admin-token-for-ready-pg-tests"
 ADMIN = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 BASIC_READY = {"status": "ready"}
-BASIC_NOT_READY = {"status": "not_ready", "reason": "database"}
 
 # A query that outlasts every bound, tagged so its backend can be found.
 SLOW_QUERY = "SELECT pg_sleep(5) /* ready-probe-test */"
@@ -35,6 +34,27 @@ SLOW_QUERY = "SELECT pg_sleep(5) /* ready-probe-test */"
 @pytest.fixture(autouse=True)
 def admin_token(monkeypatch):
     monkeypatch.setattr(settings, "admin_token", ADMIN_TOKEN)
+
+
+@pytest.fixture(autouse=True)
+def fresh_checks():
+    """No check in flight and no cached result from another test."""
+    ready.reset()
+    yield
+    ready.reset()
+
+
+def not_ready_body(resp, **extra) -> dict:
+    """The 503 body: the probe's fields and the error format's, with the
+    request ID the response's header carries."""
+    return {
+        "status": "not_ready",
+        "reason": "database",
+        "detail": ready.NOT_READY_DETAIL,
+        "code": "not_ready",
+        "request_id": resp.headers["x-request-id"],
+        **extra,
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -125,7 +145,7 @@ async def test_the_server_cancels_a_query_past_the_statement_timeout(
     resp, took = await timed(client)
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
     assert "statement timeout" not in resp.text
     assert 0.9 <= took < 2.5
     assert await slow_queries_running(database) == 0
@@ -138,7 +158,7 @@ async def test_the_application_deadline_ends_a_check_first(monkeypatch, database
     resp, took = await timed(client)
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
     assert 0.29 <= took < 1.0
     # The abandoned query does not run on: it is cancelled and its
     # connection given up, and the server stops it.
@@ -151,6 +171,7 @@ async def test_the_application_deadline_ends_a_check_first(monkeypatch, database
     # The pool is usable afterwards.
     monkeypatch.setattr(ready, "READY_QUERY", "SELECT 1")
     monkeypatch.setattr(ready, "READY_DEADLINE_SECONDS", 2.0)
+    ready.reset()  # not the cached failure: a new check
     assert (await client.get("/ready")).status_code == 200
 
 
@@ -161,10 +182,11 @@ async def test_a_server_that_stops_answering_answers_503_at_the_deadline(
     assert (await client.get("/ready")).status_code == 200  # a pooled connection now exists
 
     relayed.freeze()
+    ready.reset()  # not the cached success: a new check
     resp, took = await timed(client)
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
     # Neither the statement timeout (the client never hears it) nor the
     # connection's close (which waits for the server) holds the answer.
     assert 0.49 <= took < 1.5
@@ -179,7 +201,7 @@ async def test_a_server_that_never_accepts_the_connection_answers_503(
     resp, took = await timed(client)
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
     assert 0.49 <= took < 1.5
 
 

@@ -36,13 +36,33 @@ ADMIN = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 SECRET = "password=hunter2 host=db.internal.example"
 
 BASIC_READY = {"status": "ready"}
-BASIC_NOT_READY = {"status": "not_ready", "reason": "database"}
 NO_CYCLES = {worker: None for worker in WORKERS}
 
 
 @pytest.fixture(autouse=True)
 def admin_token(monkeypatch):
     monkeypatch.setattr(settings, "admin_token", ADMIN_TOKEN)
+
+
+@pytest.fixture(autouse=True)
+def fresh_checks():
+    """No check in flight and no cached result from another test."""
+    ready.reset()
+    yield
+    ready.reset()
+
+
+def not_ready_body(resp, **extra) -> dict:
+    """The 503 body: the probe's fields and the error format's, with the
+    request ID the response's header carries."""
+    return {
+        "status": "not_ready",
+        "reason": "database",
+        "detail": ready.NOT_READY_DETAIL,
+        "code": "not_ready",
+        "request_id": resp.headers["x-request-id"],
+        **extra,
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -95,11 +115,16 @@ class ScriptedSession:
         return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
 
     async def __aenter__(self):
+        self.script.open += 1
+        self.script.max_open = max(self.script.max_open, self.script.open)
         return self
 
     async def __aexit__(self, *exc):
         self.script.closing += 1
-        await asyncio.sleep(self.script.close_seconds)
+        try:
+            await asyncio.sleep(self.script.close_seconds)
+        finally:
+            self.script.open -= 1
         self.script.closed += 1
         return False
 
@@ -127,12 +152,23 @@ class Script:
         self.delay = delay
         self.close_seconds = close_seconds
         self.statements: list[str] = []
+        self.open = 0
+        self.max_open = 0
         self.closing = 0
         self.closed = 0
         self.cancelled = 0
 
     def factory(self):
         return lambda: ScriptedSession(self)
+
+    @property
+    def checks(self) -> int:
+        """How many checks reached the database (one SELECT 1 each)."""
+        return self.statements.count("SELECT 1")
+
+    @property
+    def lease_reads(self) -> int:
+        return sum("worker_leases" in s for s in self.statements)
 
 
 def scripted(monkeypatch, **kwargs) -> Script:
@@ -170,13 +206,17 @@ async def test_the_query_runs_after_its_database_bounds(monkeypatch, client):
     resp = await client.get("/ready")
 
     assert resp.status_code == 200
-    assert script.statements == [
+    bounds = [
         f"SET LOCAL statement_timeout = '{ready.READY_DB_TIMEOUT}'",
         f"SET LOCAL lock_timeout = '{ready.READY_DB_TIMEOUT}'",
         f"SET LOCAL idle_in_transaction_session_timeout = '{ready.READY_IDLE_TIMEOUT}'",
-        "SELECT 1",
     ]
-    assert script.closed == 1
+    # SELECT 1, then the lease row, each in a bounded transaction of its own.
+    assert script.statements[:4] == [*bounds, "SELECT 1"]
+    assert script.statements[4:7] == bounds
+    assert "worker_leases" in script.statements[7]
+    assert len(script.statements) == 8
+    assert script.closed == 2
 
 
 def test_the_database_bound_falls_inside_the_deadline():
@@ -193,7 +233,7 @@ async def test_a_failing_query_answers_503_without_the_error(monkeypatch, client
     resp = await client.get("/ready")
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
     assert SECRET not in resp.text
     assert "Readiness check failed" in caplog.text  # logged, not returned
 
@@ -205,7 +245,7 @@ async def test_a_database_that_cannot_be_reached_answers_503(monkeypatch, client
     resp = await client.get("/ready")
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
     assert SECRET not in resp.text
 
 
@@ -215,7 +255,7 @@ async def test_an_unexpected_error_answers_503(monkeypatch, client):
     resp = await client.get("/ready")
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
 
 
 @pytest.mark.parametrize(
@@ -233,7 +273,7 @@ async def test_a_database_that_never_answers_answers_503_at_the_deadline(
     took = loop.time() - began
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
     assert 0.19 <= took < 1.0
     # The check was cancelled, and its session closed, in the background.
     await unwound()
@@ -266,6 +306,130 @@ async def test_the_application_deadline_covers_a_check_that_is_merely_slow(monke
 
     assert resp.status_code == 503
     await unwound()
+
+
+# --- One check at a time, reused for a second ------------------------------
+
+
+async def test_a_flood_of_probes_runs_one_check_on_one_connection(monkeypatch, client):
+    # Each statement takes a while, so the check is in flight while every
+    # probe arrives.
+    script = scripted(monkeypatch, delay=0.02)
+
+    responses = await asyncio.gather(
+        *(client.get("/ready", headers=ADMIN if i % 2 else {}) for i in range(50))
+    )
+
+    assert {r.status_code for r in responses} == {200}
+    assert script.checks == 1
+    assert script.lease_reads == 1  # the admin's details come from the same check
+    assert script.max_open == 1  # never more than one pooled connection
+
+
+async def test_a_probe_within_the_cache_runs_no_check(monkeypatch, client):
+    script = scripted(monkeypatch)
+
+    first = await client.get("/ready")
+    second = await client.get("/ready", headers=ADMIN)
+
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert script.checks == 1
+    assert second.json()["lease"] == {
+        "holder": None, "expires_at": None, "holder_is_this_instance": False,
+    }
+
+
+async def test_a_probe_after_the_cache_expires_runs_a_new_check(monkeypatch, client):
+    monkeypatch.setattr(ready, "READY_CACHE_SECONDS", 0.05)
+    script = scripted(monkeypatch)
+
+    assert (await client.get("/ready")).status_code == 200
+    await asyncio.sleep(0.1)
+    assert (await client.get("/ready")).status_code == 200
+
+    assert script.checks == 2
+
+
+def test_the_cache_is_about_a_second():
+    assert ready.READY_CACHE_SECONDS == 1.0
+
+
+async def test_a_failure_is_cached_too_and_a_new_check_sees_the_recovery(
+    monkeypatch, client
+):
+    monkeypatch.setattr(ready, "READY_CACHE_SECONDS", 0.05)
+    script = scripted(monkeypatch, trigger="SELECT 1", error=driver_error())
+
+    assert (await client.get("/ready")).status_code == 503
+    script.error = None
+    script.trigger = None
+    assert (await client.get("/ready")).status_code == 503  # the cached failure
+    await asyncio.sleep(0.1)
+    assert (await client.get("/ready")).status_code == 200
+
+    assert script.checks == 2
+    assert script.statements.count("SELECT 1") == 2
+
+
+async def test_a_caller_that_goes_away_does_not_cancel_the_shared_check(monkeypatch):
+    script = scripted(monkeypatch, delay=0.05)
+
+    leaving = asyncio.create_task(ready._flight.result())
+    await asyncio.sleep(0.01)
+    leaving.cancel()
+    result = await ready._flight.result()
+
+    assert leaving.cancelled()
+    assert result.ready is True
+    assert script.checks == 1
+
+
+async def test_a_check_in_flight_answers_every_caller_with_its_own_request_id(
+    monkeypatch, client
+):
+    scripted(monkeypatch, trigger="SELECT 1", error=driver_error(), delay=0.02)
+
+    responses = await asyncio.gather(
+        *(client.get("/ready", headers={"X-Request-ID": f"probe-{i}"}) for i in range(5))
+    )
+
+    assert [r.json()["request_id"] for r in responses] == [f"probe-{i}" for i in range(5)]
+    assert all(r.json() == not_ready_body(r) for r in responses)
+
+
+# --- The 503 in the error format -------------------------------------------
+
+
+async def test_the_503_carries_the_error_formats_fields(monkeypatch, client):
+    scripted(monkeypatch, trigger="SELECT 1", error=driver_error())
+
+    resp = await client.get("/ready", headers={"X-Request-ID": "ready-req-1"})
+
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body == {
+        "status": "not_ready",
+        "reason": "database",
+        "detail": "The database is not ready",
+        "code": "not_ready",
+        "request_id": "ready-req-1",
+    }
+    assert resp.headers["x-request-id"] == "ready-req-1"
+
+
+async def test_the_503_request_id_is_the_header_one_when_none_was_sent(monkeypatch, client):
+    scripted(monkeypatch, trigger="SELECT 1", error=driver_error())
+
+    resp = await client.get("/ready")
+
+    assert resp.json()["request_id"] == resp.headers["x-request-id"]
+
+
+async def test_a_200_carries_no_error_fields(database, client):
+    resp = await client.get("/ready", headers={"X-Request-ID": "ready-req-2"})
+
+    assert resp.json() == BASIC_READY
+    assert resp.headers["x-request-id"] == "ready-req-2"
 
 
 # --- Who asks -------------------------------------------------------------
@@ -315,7 +479,7 @@ async def test_anyone_else_gets_the_basic_503_too(monkeypatch, client, headers):
     resp = await client.get("/ready", headers=headers)
 
     assert resp.status_code == 503
-    assert resp.json() == BASIC_NOT_READY
+    assert resp.json() == not_ready_body(resp)
 
 
 # --- The admin's details --------------------------------------------------
@@ -422,7 +586,7 @@ async def test_admin_still_gets_process_details_when_not_ready(monkeypatch, clie
 
     assert resp.status_code == 503
     assert resp.json() == {
-        **BASIC_NOT_READY,
+        **not_ready_body(resp),
         "lease": None,
         "leading": False,
         "seconds_since_last_cycle": {**NO_CYCLES, "ttl_enforcer": 1.0},
