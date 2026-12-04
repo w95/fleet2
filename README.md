@@ -625,7 +625,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 ### Required
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `DATABASE_URL` | PostgreSQL connection string | `postgresql+asyncpg://...` |
+| `DATABASE_URL` | PostgreSQL connection string. There is no default, so nothing ever falls back to some local database: the server, the migration runner (the release command) and Alembic refuse to start without it, or with it empty, and print one line naming it. Read from the environment or from a `.env` file in the working directory; the environment wins. | `postgresql+asyncpg://...` |
 | `FLY_API_TOKEN` | Fly API token for Machines API | `fly_...` |
 | `API_KEYS` | Comma-separated consumer API keys | `key1,key2,key3` |
 | `ADMIN_TOKEN` | Admin dashboard authentication token | `secret-admin-token` |
@@ -739,7 +739,7 @@ UPDATE pool_config SET browser_image = 'ghcr.io/steel-dev/steel-browser-api@sha2
 A new image applies only to machines created after the change. **Existing machines keep the image they were created with**: starting and stopping a machine does not change its image, and nothing replaces running machines. They move to the new image only as they are destroyed and the replenisher creates replacements. The startup warning reflects the settings when the process started; a later change to the row is not checked until the next restart.
 
 ### Migrations
-The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server.
+The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server. It needs `DATABASE_URL` too: without it, or with it empty, it exits 1 with one line naming it, before contacting any database, so a release without the secret stops the deploy.
 
 What the runner does with the database at `DATABASE_URL`:
 
@@ -831,7 +831,7 @@ make db-up
 make install
 make install-frontend
 
-# 3. Create or upgrade the schema (DATABASE_URL from backend/.env); run again after pulling new migrations
+# 3. Create or upgrade the schema (DATABASE_URL from backend/.env, see below); run again after pulling new migrations
 make migrate
 
 # 4. Start backend (http://localhost:8080): the API only
@@ -854,9 +854,17 @@ make test-integration
 make db-down
 ```
 
-Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, matching the proxy's) before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance. The backend no longer creates tables at startup: run `make migrate` first.
+Before `make migrate` and `make dev`, create `backend/.env` (git ignores it) with at least the Compose database's URL and your Fly token:
 
-If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`).
+```bash
+DATABASE_URL=postgresql+asyncpg://fleet:fleet@localhost:5432/fleet
+FLY_API_TOKEN=fly_...
+INTERNAL_API_TOKEN=...   # the proxy's value
+```
+
+`DATABASE_URL` has no default: without it, or with it empty, `make migrate` and `make dev` stop at once with `DATABASE_URL is not set or is empty: ...`. A variable exported in your shell overrides `backend/.env`. The backend no longer creates tables at startup: run `make migrate` first.
+
+If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`), and use that port in `DATABASE_URL` too.
 
 The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build. The image serves it from `/app/static`. A checkout has no bundle (`backend/static/` is ignored), so `make dev` serves the API only and the dashboard comes from the Vite dev server. Both images run as an unprivileged user (uid 10001) and write nothing to disk.
 
@@ -917,7 +925,7 @@ Python dependencies are locked with hashes. The ranges live in `backend/requirem
 - [x] **docker-compose.yml** — Local PostgreSQL 16 for development (`make db-up`)
 - [x] **Makefile** — Dev/test/build/deploy shortcuts including `db-up`, `db-down`, `install`, `install-frontend`
 - [x] **.dockerignore** — Proper exclusions
-- [x] **backend/.env** — Local development environment file (FLY_API_TOKEN, DATABASE_URL, pool sizing)
+- [x] **backend/.env** — Local development environment file, not committed (FLY_API_TOKEN, DATABASE_URL, pool sizing); see [Local Development](#local-development)
 
 ### Testing — 95 Tests, All Passing
 - [x] **Test fixtures** — In-memory SQLite, seeded machines/sessions, mocked services (`conftest.py`)
@@ -953,6 +961,8 @@ Each stress test simulates a specific real-world scenario with an in-memory SQLi
 
 `make test` passes its marker filter explicitly as well, so it never creates Fly machines, whatever `FLY_API_TOKEN` the environment or `backend/.env` holds.
 
+No tier needs `DATABASE_URL`. `tests/conftest.py` replaces whatever the environment or `backend/.env` holds with a URL in the reserved `.invalid` domain, which never resolves, before any test imports the app: a unit test that wrongly uses the app's own engine fails instead of reaching a local database. The Postgres tier uses `TEST_DATABASE_URL` only. `tests/test_database_url.py` starts the server, the migration runner and Alembic as child processes without it, and with it empty, and checks each stops with the one line.
+
 ```bash
 # Unit tier, by hand
 cd backend && pytest -v
@@ -984,7 +994,7 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI
-`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). The image checks run each image as built: both must run as a non-root user, the control-plane image must hold exactly the runtime lock and no test package, its release command must create the schema on a throwaway Postgres, and the server must then serve the dashboard from that database. Deploys stay manual.
+`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). The image checks run each image as built: both must run as a non-root user, the control-plane image's release command and server must refuse to start without `DATABASE_URL` (one line naming it), the image must hold exactly the runtime lock and no test package, its release command must create the schema on a throwaway Postgres, and the server must then serve the dashboard from that database. Deploys stay manual.
 
 #### Integration Tests (4 tests — real Fly.io deployments)
 These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run. They run only with `make test-integration` (or `pytest -m integration`).
