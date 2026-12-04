@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -451,6 +452,13 @@ func awaitArrival(t *testing.T, ch chan struct{}) {
 func startProxy(t *testing.T, l limits) string {
 	t.Helper()
 	useTransport(t, l)
+	return serveProxy(t, l)
+}
+
+// serveProxy runs the proxy's server with limits l, using the transport
+// already in place.
+func serveProxy(t *testing.T, l limits) string {
+	t.Helper()
 	srv := newServer("127.0.0.1:0", http.HandlerFunc(handler), l)
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
@@ -1452,8 +1460,13 @@ func TestSteadySlowUploadCompletes(t *testing.T) {
 	}
 }
 
-// Once the body has arrived its deadline is gone: a response that then
-// streams with pauses longer than the body idle timeout is not cut.
+// A response that streams, with pauses longer than the body idle timeout,
+// after a small body has arrived is not cut: no body deadline is left on
+// the connection, and the transport's extra read after a Content-Length
+// body does not abort the response (it races with the machine's answer, so
+// this test exercises that race without forcing it; TestIdleBodyRemembersEOF
+// covers it deterministically). It does not guard the deadline clear at EOF
+// in idleBody.Read, which net/http makes redundant.
 func TestBodyDeadlineEndsWithTheBody(t *testing.T) {
 	backend, _ := setup(t)
 	backend.set("s1", live("m1"))
@@ -1528,4 +1541,172 @@ func TestFirstSignalStartsShutdown(t *testing.T) {
 			t.Fatal("the signal did not start the shutdown")
 		}
 	})
+}
+
+// The body idle clock runs only while the proxy waits on the client. Time
+// spent on the machine's side (dialling it, writing to it while it reads
+// slowly, waiting for its answer) never turns into a 408.
+func TestSlowMachineIsNotBlamedOnClient(t *testing.T) {
+	l := bodyLimits() // body idle 200ms, the other timeouts 10s
+	slow := 3 * l.BodyIdleTimeout
+
+	type outcome struct {
+		status int
+		code   string
+	}
+	// post sends a request with a body of size bytes, all at once, and
+	// returns the answer.
+	post := func(t *testing.T, addr string, size int) outcome {
+		t.Helper()
+		conn := dial(t, addr)
+		go func() {
+			fmt.Fprintf(conn, "POST /upload HTTP/1.1\r\nHost: s1.%s\r\nContent-Length: %d\r\n\r\n", testDomain, size)
+			conn.Write(bytes.Repeat([]byte("x"), size))
+		}()
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Error string `json:"error"`
+		}
+		json.NewDecoder(resp.Body).Decode(&body)
+		return outcome{resp.StatusCode, body.Error}
+	}
+	noStall := func(t *testing.T, logs *syncBuffer) {
+		t.Helper()
+		if strings.Contains(logs.String(), "Request body stalled") {
+			t.Errorf("logged as a stalled body: %q", logs.String())
+		}
+	}
+
+	t.Run("machine reads slowly", func(t *testing.T) {
+		backend, _ := setup(t)
+		backend.set("s1", live("m1"))
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(5 * l.BodyIdleTimeout) // not reading: the proxy's writes block
+			body, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "received %d bytes", len(body))
+		}))
+		t.Cleanup(upstream.Close)
+		flycastAddr = strings.TrimPrefix(upstream.URL, "http://")
+		logs := captureLog(t)
+		addr := startProxy(t, l)
+
+		// 4 MiB: far more than the socket buffers hold, so the proxy is
+		// blocked writing to the machine while the client has sent it all.
+		if got := post(t, addr, 4<<20); got.status != 200 {
+			t.Errorf("got %+v, want 200", got)
+		}
+		noStall(t, logs)
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want outcome
+	}{
+		{"slow dial refused", syscall.ECONNREFUSED, outcome{502, "upstream_error"}},
+		{"slow dial timed out", os.ErrDeadlineExceeded, outcome{504, "upstream_error"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, _ := setup(t)
+			backend.set("s1", live("m1"))
+			logs := captureLog(t)
+			useTransport(t, l)
+			// Set before the server starts, so the server sees it.
+			proxyTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				time.Sleep(slow)
+				return nil, &net.OpError{Op: "dial", Net: network, Err: tc.err}
+			}
+			addr := serveProxy(t, l)
+
+			if got := post(t, addr, 5); got != tc.want {
+				t.Errorf("got %+v, want %+v", got, tc.want)
+			}
+			noStall(t, logs)
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		readBody bool
+	}{
+		{"machine reads the body and never answers", true},
+		{"machine never reads the body or answers", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, _ := setup(t)
+			backend.set("s1", live("m1"))
+			release := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.readBody {
+					io.ReadAll(r.Body)
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			t.Cleanup(func() { close(release) })
+			flycastAddr = strings.TrimPrefix(upstream.URL, "http://")
+			logs := captureLog(t)
+			l := l
+			l.UpstreamHeaderTimeout = slow
+			addr := startProxy(t, l)
+
+			if got := post(t, addr, 5); got != (outcome{504, "upstream_error"}) {
+				t.Errorf("got %+v, want 504 upstream_error", got)
+			}
+			noStall(t, logs)
+		})
+	}
+}
+
+// eofThenClosed is a request body that returns all its data with io.EOF,
+// then fails every read once closed, as net/http's body does.
+type eofThenClosed struct {
+	reads  int
+	closed bool
+}
+
+func (b *eofThenClosed) Read(p []byte) (int, error) {
+	b.reads++
+	if b.closed {
+		return 0, http.ErrBodyReadAfterClose
+	}
+	if b.reads > 1 {
+		return 0, io.EOF
+	}
+	return copy(p, "hello"), io.EOF
+}
+
+func (b *eofThenClosed) Close() error {
+	b.closed = true
+	return nil
+}
+
+// After EOF the wrapper answers EOF itself. The transport reads once more
+// after a Content-Length body; if net/http has closed the body by then
+// (the machine answered first), that read must not fail and abort the
+// response.
+func TestIdleBodyRemembersEOF(t *testing.T) {
+	src := &eofThenClosed{}
+	b := &idleBody{ReadCloser: src, rc: http.NewResponseController(httptest.NewRecorder()), idle: time.Second}
+
+	buf := make([]byte, 16)
+	if n, err := b.Read(buf); n != 5 || err != io.EOF {
+		t.Fatalf("first read: %d, %v", n, err)
+	}
+	src.Close() // the machine answered; net/http closes the request body
+	for i := 0; i < 2; i++ {
+		if n, err := b.Read(buf); n != 0 || err != io.EOF {
+			t.Errorf("read after EOF: %d, %v; want 0, EOF", n, err)
+		}
+	}
+	if src.reads != 1 {
+		t.Errorf("the body was read %d times after EOF", src.reads-1)
+	}
 }

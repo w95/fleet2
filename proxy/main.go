@@ -166,9 +166,10 @@ const (
 	// viewer send a few hundred bytes; cookies stay within a few KiB).
 	// Larger requests get 431.
 	defaultMaxHeaderBytes = 64 << 10
-	// Longest silence in a request body being proxied: each read that
-	// brings data pushes the deadline forward, so a slow but steady upload
-	// is never cut, while one that stops sending is.
+	// Longest a read of a request body being proxied may wait on the
+	// client. Armed afresh for every read, so a slow but steady upload is
+	// never cut, while one that stops sending is; time spent on the
+	// machine's side does not count.
 	defaultBodyIdleTimeout = 30 * time.Second
 	// Wait for a browser machine's response headers. Generous because
 	// Steel's own endpoints can be slow on first use.
@@ -341,62 +342,85 @@ func untilSignal(sigs <-chan os.Signal, onFirst func()) context.Context {
 // from the limits.
 var bodyIdleTimeout = defaultBodyIdleTimeout
 
-// idleBody wraps a request body being proxied. It arms a read deadline on
-// the client connection and pushes it forward after every read that brings
-// data, so the body may be slow but may not stop. At EOF the deadline is
-// dropped: net/http then starts its own background read on the connection,
-// and a deadline left on that read would cancel the request mid-response.
+// idleBody wraps a request body being proxied. Just before each read of the
+// body it arms a read deadline on the client connection, idle from now, so
+// the client may send slowly but may not stop. The clock runs only while a
+// read is waiting on the client: time spent dialling the machine, or
+// writing to a machine that reads slowly, never counts against the client.
 type idleBody struct {
 	io.ReadCloser
 	rc   *http.ResponseController
 	idle time.Duration
 
 	mu       sync.Mutex
-	deadline time.Time // zero when no deadline is armed
+	reading  bool      // a read of the body is waiting on the client
+	deadline time.Time // the deadline armed for that read
+	stalled  bool      // a read failed on its deadline: the client stopped sending
+	eof      bool      // the body has been read to the end
 	released bool      // the handler has returned; the connection is not ours
 }
 
-// newIdleBody arms the deadline and returns the wrapper, or nil when the
-// connection does not support read deadlines.
+// newIdleBody returns the wrapper, or nil when the connection does not
+// support read deadlines. No deadline is armed until the first read.
 func newIdleBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration) *idleBody {
-	b := &idleBody{ReadCloser: body, rc: http.NewResponseController(w), idle: idle}
-	if err := b.setDeadline(time.Now().Add(idle)); err != nil {
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Time{}); err != nil {
 		return nil
 	}
-	return b
-}
-
-func (b *idleBody) setDeadline(d time.Time) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.released {
-		return nil
-	}
-	if err := b.rc.SetReadDeadline(d); err != nil {
-		return err
-	}
-	b.deadline = d
-	return nil
+	return &idleBody{ReadCloser: body, rc: rc, idle: idle}
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if b.eof {
+		// Read to the end already: answer EOF without touching the body.
+		// The transport reads once more after a Content-Length body to
+		// check for extra data; by then net/http may have closed the body
+		// (the machine answered first), and a read of the closed body
+		// fails and aborts the response mid-stream.
+		b.mu.Unlock()
+		return 0, io.EOF
+	}
+	if !b.released {
+		d := time.Now().Add(b.idle)
+		if b.rc.SetReadDeadline(d) == nil {
+			b.reading, b.deadline = true, d
+		}
+	}
+	b.mu.Unlock()
+
 	n, err := b.ReadCloser.Read(p)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.reading = false
+	var netErr net.Error
 	switch {
-	case err == nil && n > 0:
-		b.setDeadline(time.Now().Add(b.idle))
 	case err == io.EOF:
-		b.setDeadline(time.Time{})
+		b.eof = true
+		// net/http has already cleared the deadline: when the body hits
+		// EOF it starts its own background read on the connection and
+		// clears the deadline first. Clearing it here too is only a safety
+		// measure; a deadline left on that background read would cancel
+		// the request mid-response.
+		if !b.released {
+			b.rc.SetReadDeadline(time.Time{})
+		}
+	case errors.As(err, &netErr) && netErr.Timeout():
+		b.stalled = true
 	}
 	return n, err
 }
 
-// timedOut reports whether the body stalled: its deadline has passed. A
-// stalled read also cancels the request's context inside net/http, so
-// this, not the error seen, tells a stalled body from a client that left.
+// timedOut reports whether the client stopped sending its body: a read
+// failed on its deadline, or a read is still waiting past it. The second
+// case is needed because a read failing on its deadline cancels the
+// request's context inside net/http before the read returns, so the error
+// handler can run before the flag is set.
 func (b *idleBody) timedOut() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return !b.deadline.IsZero() && !time.Now().Before(b.deadline)
+	return b.stalled || (b.reading && !time.Now().Before(b.deadline))
 }
 
 // release stops the wrapper from touching the connection. The transport
