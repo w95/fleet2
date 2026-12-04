@@ -1,5 +1,5 @@
 """HTTPS on the control plane: the HSTS header on every response, and the
-deploy configuration that goes with force_https."""
+deploy configuration that lets force_https be turned on."""
 
 import pathlib
 import tomllib
@@ -24,14 +24,10 @@ def test_hsts_is_a_year_without_subdomains_or_preload():
     assert HSTS_HEADER == "max-age=31536000"
 
 
-def test_the_control_plane_forces_https():
-    config = tomllib.loads((ROOT / "fly.toml").read_text())
-    assert config["http_service"]["force_https"] is True
-
-
 def test_the_proxy_does_not_reach_the_control_plane_over_flycast():
-    """Fly: "Don't use force_https; Flycast is HTTP-only." With force_https on
-    the control plane, the proxy must use the private network instead."""
+    """Fly: "Don't use force_https; Flycast is HTTP-only." Before force_https
+    can be turned on for the control plane, the proxy must use the private
+    network instead."""
     config = tomllib.loads((ROOT / "proxy" / "fly.toml").read_text())
     backend = config["env"]["BACKEND_URL"]
     assert "flycast" not in backend

@@ -12,12 +12,12 @@ primary_region = "iad"
 
 [http_service]
   internal_port = 8080
-  # Plain HTTP on the public address is redirected to HTTPS, so API keys and
-  # the admin token never travel unencrypted. Fly's documentation says not
-  # to combine force_https with Flycast ("Flycast is HTTP-only"), so the
-  # proxy reaches this app over the private network instead (see
-  # proxy/fly.toml).
-  force_https = true
+  # Stays off until the proxy reaches this app over the private network
+  # (proxy/fly.toml) rather than Flycast: Fly's documentation says not to
+  # combine force_https with Flycast ("Flycast is HTTP-only"), and a proxy
+  # still on Flycast would be redirected and fail. A separate change turns
+  # it on once both apps run this version.
+  force_https = false
   auto_stop_machines = "off"
   auto_start_machines = true
   min_machines_running = 1
