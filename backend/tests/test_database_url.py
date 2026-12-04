@@ -17,7 +17,9 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from app.config import DATABASE_URL_MISSING, Settings, load_settings
+from sqlalchemy.engine import make_url
+
+from app.config import DATABASE_URL_MISSING, Settings, load_settings, settings
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -66,6 +68,14 @@ def _assert_refused(result: subprocess.CompletedProcess) -> None:
 
 def test_the_setting_has_no_default():
     assert Settings.model_fields["database_url"].is_required()
+
+
+def test_unit_tests_run_against_a_port_nothing_listens_on():
+    # Set by tests/conftest.py before the app was imported: a literal
+    # loopback address and port 1, never a name to resolve or a default port.
+    url = make_url(settings.database_url)
+
+    assert (url.host, url.port) == ("127.0.0.1", 1)
 
 
 def test_the_message_names_the_variable_on_one_line():

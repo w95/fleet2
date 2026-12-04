@@ -130,12 +130,12 @@ jobs:
       # Serves the dashboard at / from the image, as the image's own user,
       # which must not be root. TestClient without a context manager skips
       # the lifespan, so no database, no workers and no network are needed.
-      # DATABASE_URL is required to start; this one (.invalid never
-      # resolves) is never connected to.
+      # DATABASE_URL is required to start; this one (loopback, port 1,
+      # where nothing listens) is never connected to.
       - name: Check the image serves the dashboard as a non-root user
         run: |
           docker run --rm --network none \
-            -e DATABASE_URL=postgresql+asyncpg://unused.invalid/fleet \
+            -e DATABASE_URL=postgresql+asyncpg://unused:unused@127.0.0.1:1/fleet \
             fleet-control:ci python -c '
           import os
           from fastapi.testclient import TestClient

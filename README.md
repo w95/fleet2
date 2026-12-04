@@ -894,7 +894,7 @@ Each stress test simulates a specific real-world scenario with an in-memory SQLi
 
 `make test` passes its marker filter explicitly as well, so it never creates Fly machines, whatever `FLY_API_TOKEN` the environment or `backend/.env` holds.
 
-No tier needs `DATABASE_URL`. `tests/conftest.py` replaces whatever the environment or `backend/.env` holds with a URL in the reserved `.invalid` domain, which never resolves, before any test imports the app: a unit test that wrongly uses the app's own engine fails instead of reaching a local database. The Postgres tier uses `TEST_DATABASE_URL` only. `tests/test_database_url.py` starts the server, the migration runner and Alembic as child processes without it, and with it empty, and checks each stops with the one line.
+No tier needs `DATABASE_URL`. `tests/conftest.py` replaces whatever the environment or `backend/.env` holds with `postgresql+asyncpg://unit:tests@127.0.0.1:1/no_database` before any test imports the app: a literal loopback address on port 1, where nothing listens, with no name to resolve and no default port. A unit test that wrongly uses the app's own engine is refused at once instead of reaching a local database. The Postgres tier uses `TEST_DATABASE_URL` only. `tests/test_database_url.py` starts the server, the migration runner and Alembic as child processes without it, and with it empty, and checks each stops with the one line.
 
 ```bash
 # Unit tier, by hand
