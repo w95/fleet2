@@ -104,17 +104,17 @@ class Control:
         self.base = base
         self.http = httpx.Client(base_url=base, timeout=90.0)
 
-    def get(self, path: str, token: str | None = None, **kw) -> httpx.Response:
-        return self.http.get(path, headers=_auth(token), **kw)
+    def get(self, path: str, token: str | None = None, headers: dict | None = None, **kw) -> httpx.Response:
+        return self.http.get(path, headers={**_auth(token), **(headers or {})}, **kw)
 
-    def post(self, path: str, token: str | None = None, **kw) -> httpx.Response:
-        return self.http.post(path, headers=_auth(token), **kw)
+    def post(self, path: str, token: str | None = None, headers: dict | None = None, **kw) -> httpx.Response:
+        return self.http.post(path, headers={**_auth(token), **(headers or {})}, **kw)
 
-    def patch(self, path: str, token: str | None = None, **kw) -> httpx.Response:
-        return self.http.patch(path, headers=_auth(token), **kw)
+    def patch(self, path: str, token: str | None = None, headers: dict | None = None, **kw) -> httpx.Response:
+        return self.http.patch(path, headers={**_auth(token), **(headers or {})}, **kw)
 
-    def delete(self, path: str, token: str | None = None, **kw) -> httpx.Response:
-        return self.http.delete(path, headers=_auth(token), **kw)
+    def delete(self, path: str, token: str | None = None, headers: dict | None = None, **kw) -> httpx.Response:
+        return self.http.delete(path, headers={**_auth(token), **(headers or {})}, **kw)
 
     # Public API
     def create(self, key: str = KEY_A, ttl: int | None = None, **body) -> httpx.Response:
@@ -153,11 +153,20 @@ def _auth(token: str | None) -> dict:
 # --- The proxy ---
 
 
-def proxy_get(subdomain: str, path: str = "/", headers: dict | None = None, **kw) -> httpx.Response:
+def proxy_get(subdomain: str, path: str = "/", headers: dict | None = None,
+              timeout: float = 30.0, **kw) -> httpx.Response:
     """A request to the proxy for ``{subdomain}.{DOMAIN}``."""
     h = {"Host": f"{subdomain}.{DOMAIN}"}
     h.update(headers or {})
-    return httpx.get(f"http://{PROXY_HOST}:{PROXY_PORT}{path}", headers=h, timeout=30.0, **kw)
+    return httpx.get(f"http://{PROXY_HOST}:{PROXY_PORT}{path}", headers=h, timeout=timeout, **kw)
+
+
+def proxy_healthy() -> bool:
+    """The proxy's own health answer (any host outside the domain)."""
+    try:
+        return httpx.get(f"http://{PROXY_HOST}:{PROXY_PORT}/", timeout=3).status_code == 200
+    except httpx.HTTPError:
+        return False
 
 
 def proxy_ws(subdomain: str, path: str = "/"):

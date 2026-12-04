@@ -24,6 +24,7 @@ def test_uncordon_failing_fails_the_allocation_with_502(settled, control, db, fl
     r = control.create(KEY_A, ttl=300)
     assert r.status_code == 502, r.text
     assert time.time() - began < 45
+    assert r.json()["code"] == "allocation_failed"
     detail = r.json()["detail"]
     assert "could not be made routable" in detail
     assert "the session was ended" in detail
@@ -84,18 +85,20 @@ def every_start_fails(request):
 def test_no_startable_machine_answers_503(every_start_fails, db):
     r = every_start_fails
     assert r.status_code == 503, r.text
+    assert r.json()["code"] == "pool_exhausted"
     assert r.json()["detail"].startswith("No machines available")
     assert db.live_sessions() == []
     assert all(m["pool"] == "starting" for m in db.machines())
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "F3: the 503 for a failed cold start carries the Fly error's repr, with "
-    "the Machines API URL and the browser app's name "
-    "(pool_manager._assign_cold -> NoMachines(last_error); sessions.create_session)"))
 def test_the_503_says_nothing_about_fly(every_start_fails):
-    detail = every_start_fails.json()["detail"]
-    assert leaked(detail) == [], detail
+    """Was F3 (fixed): the detail carried the Fly error's repr, with the
+    Machines API URL and the app's name."""
+    body = every_start_fails.json()
+    assert body["detail"] == "No machines available (hot=0, cold exhausted)", body
+    assert leaked(every_start_fails.text) == [], body
+    assert set(body) == {"detail", "code", "request_id"}
+    assert body["request_id"] == every_start_fails.headers["x-request-id"]
 
 
 def test_every_row_recovers(db, fly):

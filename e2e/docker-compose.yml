@@ -10,6 +10,7 @@
 name: fleet-e2e
 
 x-control-env: &control-env
+  # Required: the images refuse to start without it.
   DATABASE_URL: postgresql+asyncpg://fleet:fleet@postgres:5432/fleet_e2e_test
   # The fake Fly (test-only override; see backend/app/config.py).
   FLY_API_BASE_URL: http://fakefly:4280/v1
@@ -69,6 +70,8 @@ services:
     hostname: control
     environment: *control-env
     healthcheck: *control-healthcheck
+    # fly.toml's kill_timeout: a graceful stop may drain for this long.
+    stop_grace_period: 90s
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -82,6 +85,7 @@ services:
     hostname: control2
     environment: *control-env
     healthcheck: *control-healthcheck
+    stop_grace_period: 90s
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -98,6 +102,12 @@ services:
       FLYCAST_ADDR: fakebrowser:3000
       BACKEND_URL: http://control:8080
       INTERNAL_API_TOKEN: e2e-internal-token
+      # Short limits, so the tests can reach each one (proxy/main.go).
+      PROXY_READ_HEADER_TIMEOUT: 2s
+      PROXY_BODY_IDLE_TIMEOUT: 2s
+      PROXY_UPSTREAM_HEADER_TIMEOUT: 3s
+      PROXY_IDLE_TIMEOUT: 5s
+      PROXY_MAX_HEADER_BYTES: "8192"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 2s

@@ -92,10 +92,13 @@ class Docker:
         self.http.post(f"/containers/{container_id}/stop", params={"t": str(timeout)},
                        timeout=timeout + 30).raise_for_status()
 
-    def kill(self, service: str) -> None:
+    def kill(self, service: str, signal: str = "SIGKILL") -> None:
         container_id = self._id(service)
         self._ours(container_id)
-        self.http.post(f"/containers/{container_id}/kill", params={"signal": "SIGKILL"}).raise_for_status()
+        self.http.post(f"/containers/{container_id}/kill", params={"signal": signal}).raise_for_status()
+
+    def state(self, service: str) -> dict:
+        return self.inspect(service)["State"]
 
     def pause(self, service: str) -> None:
         container_id = self._id(service)
@@ -114,18 +117,26 @@ class Docker:
         if r.status_code not in (204, 304):
             r.raise_for_status()
 
-    def run_once(self, like: str, cmd: list[str], name_suffix: str, timeout: float = 120) -> tuple[int, str]:
+    def run_once(self, like: str, cmd: list[str], name_suffix: str, timeout: float = 120,
+                 env: dict[str, str | None] | None = None) -> tuple[int, str]:
         """Run ``cmd`` in a new container with the image, environment and
         network of service ``like``'s container, labelled as part of this
-        project; wait for it to exit and remove it. Returns (exit code,
-        output)."""
+        project; wait for it to exit and remove it. ``env`` changes the
+        environment: a value replaces the variable, None removes it.
+        Returns (exit code, output)."""
         model = self.inspect(like)
         networks = list(model["NetworkSettings"]["Networks"])
-        name = f"{PROJECT}-{name_suffix}-{int(time.time())}"
+        name = f"{PROJECT}-{name_suffix}-{int(time.time() * 1000)}"
+        variables = dict(e.split("=", 1) for e in model["Config"]["Env"])
+        for key, value in (env or {}).items():
+            if value is None:
+                variables.pop(key, None)
+            else:
+                variables[key] = value
         r = self.http.post("/containers/create", params={"name": name}, json={
             "Image": model["Config"]["Image"],
             "Cmd": cmd,
-            "Env": model["Config"]["Env"],
+            "Env": [f"{k}={v}" for k, v in variables.items()],
             "Labels": {PROJECT_LABEL: PROJECT, "fleet-e2e.one-off": "true"},
             "HostConfig": {"NetworkMode": networks[0]},
         })

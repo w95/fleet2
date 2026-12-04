@@ -60,29 +60,47 @@ def test_the_release_command_ran_as_the_image_user(docker):
     assert docker.inspect("migrate")["Config"]["User"] == "10001:10001"
 
 
-# A NUL byte in an ID reaches Postgres, which refuses it: an unhandled error.
-NUL_IDS = [
+# Control characters in a path ID. A NUL byte used to reach Postgres, which
+# refuses it: an unhandled 500.
+CONTROL_CHARACTER_IDS = [
     ("/sessions/abc%00def", KEY_A),
+    ("/sessions/abc%0Adef", KEY_A),
     ("/internal/resolve/abc%00def", INTERNAL),
     ("/api/ui/machines/abc%00def", ADMIN),
+    ("/api/ui/machines/abc%7Fdef", ADMIN),
 ]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "F6: an ID with a NUL byte answers 500 (asyncpg refuses the string; "
-    "nothing validates path IDs: routers/sessions.py, internal.py, ui.py)"))
-@pytest.mark.parametrize("path,token", NUL_IDS)
-def test_a_malformed_id_is_not_found(control, path, token):
+@pytest.mark.parametrize("path,token", CONTROL_CHARACTER_IDS)
+def test_an_id_with_a_control_character_is_not_found(control, path, token):
+    """Was F6 (fixed): 500."""
     r = control.get(path, token)
-    assert r.status_code in (404, 422), (r.status_code, r.text)
-
-
-@pytest.mark.xfail(strict=True, reason=(
-    "F7: a 500 carries no HSTS header: the header is added by an "
-    "@app.middleware('http') function, inside Starlette's "
-    "ServerErrorMiddleware, which builds the 500 (main.py)"))
-def test_a_server_error_carries_hsts(control):
-    r = control.get(NUL_IDS[0][0], KEY_A)
-    assert r.status_code == 500  # see F6
-    assert r.text == "Internal Server Error"  # nothing leaked
+    assert r.status_code == 404, (r.status_code, r.text)
+    body = r.json()
+    assert body["code"] == "not_found"
+    assert body["request_id"] == r.headers["x-request-id"]
     assert r.headers.get("strict-transport-security") == HSTS
+
+
+@pytest.fixture
+def broken_metrics_table(db):
+    """GET /api/ui/metrics fails in the database while a column it reads is
+    renamed: a real unhandled error inside the application. The table is
+    written only by cold starts, none of which run here."""
+    db.execute("ALTER TABLE boot_time_metrics RENAME COLUMN total_ms TO total_ms_e2e")
+    try:
+        yield
+    finally:
+        db.execute("ALTER TABLE boot_time_metrics RENAME COLUMN total_ms_e2e TO total_ms")
+
+
+def test_a_server_error_carries_hsts_and_a_request_id(settled, control, broken_metrics_table):
+    """Was F7 (fixed): a 500 carried no HSTS header."""
+    r = control.get("/api/ui/metrics", ADMIN, headers={"X-Request-ID": "e2e-five-hundred"})
+    assert r.status_code == 500, r.text
+    assert r.headers.get("strict-transport-security") == HSTS
+    assert r.headers.get("x-request-id") == "e2e-five-hundred"
+    body = r.json()
+    assert body == {"detail": body["detail"], "code": "internal_error", "request_id": "e2e-five-hundred"}
+    for internal in ("total_ms", "boot_time_metrics", "column", "asyncpg", "sqlalchemy", "Traceback"):
+        assert internal not in r.text, r.text

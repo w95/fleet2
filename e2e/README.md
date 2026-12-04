@@ -90,7 +90,18 @@ release, creation and destroy, and recovery of every row left in flight;
 pool stop and resume; HSTS; non-root containers; the worker lease across two
 instances (only the leader calls Fly, takeover after a stop and a crash); a
 crash in the middle of a release and a warm-up; a database stall; an
-unreachable browser.
+unreachable browser. Also the release command and the server without
+`DATABASE_URL`; the error format (`detail`, `code`, `request_id` and the
+`X-Request-ID` header) and CORS being off by default; `GET /ready`, with the
+admin's view of the lease on both instances and during a database stall; a
+graceful stop (SIGINT, as Fly sends, and SIGTERM) draining a release in
+flight and handing the lease over; and the proxy's limits (header read,
+request body idle, upstream response headers, header size, a WebSocket
+outliving them all, a client hang-up, the drain on SIGTERM).
+
+The proxy runs with short limits here (`docker-compose.yml`): header read
+2s, body idle 2s, upstream response headers 3s, keep-alive idle 5s, headers
+8 KiB.
 
 Product findings are tests marked `xfail(strict=True)` whose reason starts
 with the finding's ID: they fail today, and will turn the run red when the

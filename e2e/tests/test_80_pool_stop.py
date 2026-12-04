@@ -22,6 +22,7 @@ def test_pool_stop_and_resume(settled, control, db, fly):
 
     r = control.create(KEY_A, ttl=300)
     assert r.status_code == 503, r.text
+    assert r.json()["code"] == "pool_paused"
     assert "paused" in r.json()["detail"]
 
     # The destroy processor deletes them, about one a second.

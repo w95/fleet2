@@ -19,6 +19,8 @@ as a stand-in for Fly's proxy, when it would not.
   is closed as soon as the fake Fly reports its machine no longer started,
   as a machine's stop severs its connections on Fly (a cordon does not: it
   only stops new requests being routed).
+* ``/_hang?seconds=N`` (pinned): answers only after N seconds (30 by
+  default), a browser that does not answer.
 * ``/_fake/requests`` (GET, ``?since=``) and ``/_fake/reset`` (POST): the
   harness's view of what reached the browser, for requests that are not
   pinned to a machine (the harness calls them directly).
@@ -106,6 +108,12 @@ async def handle(request: web.Request) -> web.StreamResponse:
 
     if request.path.startswith("/v1/sessions"):
         return await steel(request)
+
+    if request.path == "/_hang":
+        entry = record(request, "hang", True)
+        await asyncio.sleep(float(request.query.get("seconds", "30")))
+        entry["answered"] = time.time()
+        return web.json_response({"machine_id": machine_id, "hung": True})
 
     entry = record(request, "http", True)
     body = await request.text()

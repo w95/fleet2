@@ -27,7 +27,11 @@ def test_another_keys_session_answers_404_like_an_unknown_one(settled, control, 
     ):
         theirs, missing = call(s["id"]), call(unknown)
         assert theirs.status_code == 404, theirs.text
-        assert (theirs.status_code, theirs.json()) == (missing.status_code, missing.json())
+        # The same answer, but for this request's own ID.
+        a, b = theirs.json(), missing.json()
+        assert a.pop("request_id") != b.pop("request_id")
+        assert (theirs.status_code, a) == (missing.status_code, b)
+        assert a == {"detail": "Session not found", "code": "session_not_found"}
     # Nothing happened to it.
     row = db.session(s["id"])
     assert row["status"] == "live" and row["ttl"] == 300

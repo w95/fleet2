@@ -64,12 +64,9 @@ def test_an_extended_session_outlives_its_first_expiry(settled, control, db):
     assert r.status_code == 200 and r.json()["machine_id"] == s["machine_id"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "F8: an expired session is reported 'released' (reason ttl_expired), "
-    "where the README documents status 'expired' (schema table; DELETE "
-    "example 'session_status': 'expired'); nothing writes 'expired' "
-    "(ttl_enforcer.run_once -> PoolManager.begin_release)"))
-def test_an_expired_session_reports_status_expired():
+def test_an_expired_session_reads_as_the_readme_documents():
+    """Was F8: the README documented an 'expired' row status that nothing
+    writes. It now documents what the code does: released, ttl_expired."""
     if not SEEN:
         pytest.skip("the expiry scenario did not run")
-    assert SEEN["api"]["status"] == "expired", SEEN["api"]
+    assert (SEEN["api"]["status"], SEEN["api"]["release_reason"]) == ("released", "ttl_expired")

@@ -2,6 +2,8 @@
 from the real image: compose's ``migrate`` service ran it once on the empty
 database before either instance started; a second run finds nothing to do."""
 
+import pytest
+
 from harness import DESIRED, WARM_MIN
 
 EXPECTED_TABLES = {
@@ -53,3 +55,18 @@ def test_second_run_reports_nothing_to_do(docker, db):
     code, log = docker.run_once("migrate", ["python", "-m", "app.db.migrate", "--check"], "migrate-check")
     assert code == 0, log
     assert "check: current" in log, log
+
+
+@pytest.mark.parametrize("module", ["app.db.migrate", "app.serve"])
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_without_database_url_the_image_exits_with_one_line(docker, module, value):
+    """The release command (and the server) refuse to start, with exactly
+    one line naming DATABASE_URL and no value, rather than fall back to
+    some database."""
+    code, log = docker.run_once("migrate", ["python", "-m", module], "no-database-url",
+                                timeout=60, env={"DATABASE_URL": value})
+    lines = log.strip().splitlines()
+    assert code == 1, (code, log)
+    assert len(lines) == 1, log
+    assert lines[0].startswith("DATABASE_URL is not set"), log
+    assert "postgres:5432" not in log and "fleet:fleet" not in log
