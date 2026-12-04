@@ -95,6 +95,7 @@ from app.db.operations import (
     update_session_status,
 )
 from app.services.machine_service import MachineService
+from app.workers.cycles import DEAD_WATCHER, worker_cycles
 from app.workers.phases import (
     DEADLINE_SECONDS,
     LeaderCheck,
@@ -934,7 +935,8 @@ async def dead_watcher_loop(
     """Background loop: one pass every ``INTERVAL_SECONDS``, run only when
     ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
     The pass asks that check before every step and every Fly call; it fails
-    from the first lapse in leadership on.
+    from the first lapse in leadership on. A pass that returns is recorded in
+    ``worker_cycles`` (``/ready``).
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each pass.
@@ -944,6 +946,7 @@ async def dead_watcher_loop(
         if is_leader is not None:
             try:
                 await run_once(machine_svc, session_factory, is_leader=is_leader)
+                worker_cycles.completed(DEAD_WATCHER)
             except NotLeader:
                 logger.info("Dead watcher pass stopped: not the worker leader")
             except Exception as e:
