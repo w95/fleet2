@@ -19,6 +19,8 @@ Fleet is a control plane that manages a pool of on-demand [Steel Browser](https:
 - [API Reference](#api-reference)
   - [Public API (API Key Auth)](#public-api-api-key-auth)
   - [Admin UI API (Admin Token Auth)](#admin-ui-api-admin-token-auth)
+  - [Errors and Request IDs](#errors-and-request-ids)
+  - [CORS](#cors)
 - [Database Schema](#database-schema)
 - [Configuration](#configuration)
 - [Deployment](#deployment)
@@ -281,6 +283,7 @@ fleet2/
 │   ├── app/
 │   │   ├── main.py               # App entrypoint, lifespan, static file serving
 │   │   ├── config.py             # Pydantic Settings (env vars)
+│   │   ├── errors.py             # Error bodies (detail, code, request_id), request IDs, the 500 handler
 │   │   ├── auth/
 │   │   │   └── dependencies.py   # API key + admin token verification
 │   │   ├── routers/
@@ -321,6 +324,8 @@ fleet2/
 │   │   ├── test_dead_watcher.py   # Dead watcher reconcile table, deadline, claims, orphans (420 tests)
 │   │   ├── test_destroy_processor.py # Destroy processor phases, ordering, sessions and cost (26 tests)
 │   │   ├── test_pool_stop.py      # Pool stop and resume (17 tests)
+│   │   ├── test_errors.py         # Error bodies hide internals; request IDs; the 500 and 422 shapes
+│   │   ├── test_cors.py           # CORS off by default, exact origins only, wildcards refused
 │   │   ├── test_hot_time.py       # Hot-time tracking accuracy stress tests (10 tests)
 │   │   ├── test_replenisher.py    # Replenisher pause guard stress tests (6 tests)
 │   │   ├── test_leader_lease.py   # Worker lease: local deadline, outcomes, holder ID, statements, shutdown order (41 tests)
@@ -400,7 +405,12 @@ Response 200:
   "expires_at": "2026-02-22T10:10:00Z"
 }
 
-Response 503: the pool is paused, no machine is available, or a lock wait ran out
+Response 503: the pool is paused (pool_paused), no machine is available (pool_exhausted),
+              a lock wait ran out (lock_timeout), or session routing is not configured
+              (session_routing_not_configured)
+Response 502: the machine could not be made routable (allocation_failed; the detail says
+              what became of the session), or creation failed unexpectedly
+              (session_create_failed)
 ```
 
 #### Release Session
@@ -410,7 +420,8 @@ Authorization: Bearer <API_KEY>
 
 Response 200: { "status": "released" }
 Response 200: { "status": "already_ended", "session_status": "expired" }   // not live any more; nothing done
-Response 503: a lock wait ran out; nothing was changed, retry
+Response 404: session_not_found
+Response 503: a lock wait ran out (lock_timeout); nothing was changed, retry
 ```
 
 Synchronous: returns once the machine is confirmed stopped, or after 30 seconds of polling, and in any case within 45 seconds of the session being ended, phase 3 included (the machine then stays `stopping`, or is `cold` if the last commit landed, and the dead watcher finishes it). The session is ended either way. Roughly 10 to 15 seconds.
@@ -429,7 +440,11 @@ Response 200:
   "ttl": 900
 }
 
-Response 400: the session is not live, or is past its expires_at (expiry is final), or the total TTL would exceed the maximum
+Response 400: the session is not live (session_not_live), is past its expires_at
+              (session_expired; expiry is final), has no expiry (session_no_expiry), is not
+              attached to a machine (session_not_attached), or the total TTL would exceed the
+              maximum (ttl_limit_exceeded)
+Response 503: a lock wait ran out (lock_timeout); nothing was changed, retry
 ```
 
 #### Get Session Details
@@ -494,6 +509,54 @@ All internal endpoints require `Authorization: Bearer <INTERNAL_API_TOKEN>`. The
 The resolve endpoint returns `{"machine_id": "...", "status": "live"}` only while the session is live **and** its machine is still assigned to that session. Otherwise it returns 404 with an error code: `session_not_found`, `session_not_active` (final) or `session_machine_unbound`; or 503 `session_busy` when it could not confirm an expiry in time (not final, not cached by the proxy). A live session past its `expires_at` is `session_not_active` with status `expired`: expiry is final at that instant, before the TTL enforcer releases it.
 
 The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machine calls, but only when the request carries the same token in an `X-Fleet-Internal-Token` header. The header is stripped before the request reaches the machine.
+
+### Errors and Request IDs
+
+Every error response, from every endpoint, has the same JSON body (`backend/app/errors.py`):
+
+```json
+{
+  "detail": "No machines available (hot=0, cold exhausted)",
+  "code": "pool_exhausted",
+  "request_id": "0f6c1b2e-8a44-4d19-9c3e-5b7a0d21f8ac"
+}
+```
+
+- `detail` is the human message, in the key clients already read. It says what happened (for a failed allocation, what became of the session; for a lock wait, that nothing was changed), never why internally: no exception text, Fly API body, internal URL or private address is sent. The internal API keeps its `{"error": ...}` object here, which the proxy reads.
+- `code` is stable and machine-readable: branch on it rather than on `detail`.
+- `request_id` is the request's ID, also sent as the `X-Request-ID` header.
+
+Request validation errors (422) keep FastAPI's `detail` list (`loc`, `msg`, `type`, ...) and add `code: "validation_error"` and `request_id`. An exception no handler expected answers 500 `internal_error` with the detail `"Internal server error"`, never a traceback or the exception's text.
+
+**Request IDs.** Send `X-Request-ID` to choose a request's ID. It is used as it is if it is 1 to 64 characters of `A-Z`, `a-z`, `0-9` and `-`, and replaced by a new UUID otherwise: an ID ends up in a header and in log lines, so nothing else is taken. Every response, success or error, carries the ID in `X-Request-ID`. Every log line written while the request is served carries it too (`[<request id>]` after the logger name; `-` outside a request), and each error response writes one line with the method, path, status and code, plus the full exception chain when an exception caused it (with the traceback for a 500 or a 502). To debug a client's error, search the logs for its `request_id`.
+
+| Code | Status | Meaning |
+|------|--------|---------|
+| `missing_credentials` | 401 | No `Authorization: Bearer` header |
+| `invalid_api_key`, `invalid_admin_token`, `invalid_internal_token` | 403 | The token is not valid for this API |
+| `session_not_found` | 404 | No such session, or not this key's |
+| `machine_not_found` | 404 | No such machine (admin) |
+| `not_found`, `method_not_allowed` | 404, 405 | No such route, or not with this method |
+| `session_not_live`, `session_expired`, `session_no_expiry`, `session_not_attached`, `ttl_limit_exceeded` | 400 | Extend refused; nothing was changed |
+| `wrong_state` | 409 | An admin machine action does not accept the machine's state |
+| `validation_error` | 422 | The request body, path or query is malformed |
+| `internal_error` | 500 | Unexpected failure; the logs have it under the request ID |
+| `service_not_ready` | 500 | The service has not finished starting (admin) |
+| `allocation_failed` | 502 | A machine was assigned but could not be made routable; the detail says whether the session was ended |
+| `session_create_failed` | 502 | Session creation failed unexpectedly |
+| `machine_start_failed` | 502 | An admin start's Fly call failed; the machine stays `starting` for the dead watcher |
+| `pool_paused` | 503 | The pool is paused |
+| `pool_exhausted` | 503 | No hot machine was free and no cold machine could be started |
+| `lock_timeout` | 503 | A database lock wait ran out; the detail says what, if anything, was changed. Retry |
+| `session_routing_not_configured` | 503 | Running on Fly without `BROWSER_PROXY_DOMAIN` |
+| `internal_token_not_configured` | 503 | `INTERNAL_API_TOKEN` is not set (internal API) |
+| `session_not_found`, `session_not_active`, `session_machine_unbound`, `session_busy` | 404, 503 | Internal API: the same as `detail.error` (see above) |
+
+### CORS
+
+Cross-origin browser calls are refused by default: the app installs no CORS middleware, so a browser lets no other origin's page read a response. Nothing needs them: the dashboard is served from the same origin as the API, the Vite dev server proxies `/api`, `/sessions`, `/pool` and `/health` to the backend (`frontend/vite.config.ts`), and the public API is called from servers.
+
+To let a browser app on another origin call the API, set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins (`scheme://host[:port]`, no path or trailing slash), for example `https://app.example.com,http://localhost:3000`. Only those origins are allowed, with the methods `GET`, `POST`, `PATCH` and `DELETE`, the request headers `Authorization`, `Content-Type` and `X-Request-ID`, and `X-Request-ID` exposed to the page. Credentials (cookies, HTTP authentication) are never allowed: the page sends the bearer token itself. The process refuses to start if the list contains `*` (alone or in a pattern such as `https://*.example.com`), `null`, or anything that is not an exact origin, since each would let pages nobody named call the API.
 
 ---
 
@@ -587,6 +650,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `API_PORT` | `8080` | Control plane listen port |
 | `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. **Required on Fly:** without it there is no per-session URL, so session creation returns 503. Leaving it empty is allowed for local development only, where every session shares the browser app's public URL. |
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
+| `CORS_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact origins (`https://app.example.com`) whose pages may call the API from a browser. Empty: none, and no CORS headers at all. `*`, `null` or anything but an exact origin stops the process at startup. See [CORS](#cors). |
 
 ### Pool sizing and the `pool_config` row
 `DESIRED_POOL_SIZE`, `WARM_POOL_MIN`, `MAX_BURST_SIZE`, `DEFAULT_REGION`, `MACHINE_SIZE` and `MACHINE_MEMORY_MB` seed the `pool_config` row once: migration 0002 inserts the row with their values at the time it runs, if the row does not exist yet (`browser_image` is left empty, `paused` false). From then on **the row wins**: the replenisher reads desired size, warm minimum, burst size and region from the row, and changing these variables has no effect until the row is changed or deleted. Before this migration the row existed only if someone had paused or resumed the pool, and those endpoints created it with the model defaults (20, 5, 5, `iad`), not with the environment's values; such a row is kept as it is. After the migration the row always exists. `BROWSER_IMAGE` keeps applying for as long as the row's `browser_image` is empty, and `MACHINE_SIZE` is still read from the environment when machines are created.
@@ -825,7 +889,8 @@ Python dependencies are locked with hashes. The ranges live in `backend/requirem
 - [x] **Pydantic API models** — Full request/response models for all endpoints
 - [x] **Health check endpoint** — `GET /health` (unauthenticated)
 - [x] **Static file serving** — SPA served from `/static/` directory with catch-all route
-- [x] **CORS middleware** — Configured for all origins
+- [x] **CORS** — Off by default; `CORS_ALLOWED_ORIGINS` allows exact origins only, without credentials; a wildcard stops startup (`main.py`, `config.py`)
+- [x] **Error responses** — Every error carries `detail`, a stable `code` and a `request_id`; no exception text reaches a client; `X-Request-ID` round-tripped and on every log line; unhandled exceptions answer 500 `internal_error` (`errors.py`)
 
 ### Frontend — Complete
 - [x] **Login gate** — Admin token input with validation against `/api/ui/dashboard` (`Layout.tsx`)
@@ -873,6 +938,8 @@ Each stress test simulates a specific real-world scenario with an in-memory SQLi
 - [x] **Worker lease** (`test_leader_lease.py` — 41 tests) — The local deadline (taken from the start of the attempt, leader before it and not at it), the three outcomes of an attempt and of a release, nothing claimed that was not confirmed, holder IDs unique and within the column, the lease statements on SQLite, and the lifespan's order (stop admitting, cancel the workers, then release).
 - [x] **Worker gating** (`test_leader_gating.py` — 56 tests) — `NotLeader` from each gated helper and worker step with nothing sent, nothing different with no check given, and each loop touching neither the database nor Fly while the process does not lead.
 - [x] **Lease review findings** (`test_leader_fixup.py` — 64 tests) — A cycle ends at any lapse even when leadership is regained; after an unconfirmed write a lapsed process backs off; a stalled statement, rollback or close does not hold an attempt, start or shutdown beyond its budget; "not held" takes effect before any clean-up; the unbound-session sweep is gated; the lifespan shuts down when something fails.
+- [x] **Error responses** (`test_errors.py`) — Every route that used to send an exception's text, driven with an exception holding an internal URL and a private address: neither is in the body or the headers, both are in a log record with the response's request ID; outcome messages kept word for word; request IDs round-tripped and unsafe ones replaced; the 500 handler (no traceback, logged once, HSTS still sent); the 422 shape; the codes of auth, framework and internal API errors.
+- [x] **CORS** (`test_cors.py`) — No CORS headers on preflights or simple requests by default; an allowed origin's preflight and request answered without credentials; other origins (suffix, prefix, scheme and port variants, `null`) refused; `*`, `null` and non-origins rejected when the settings load.
 - [x] **Bounded dispose** (`test_dispose.py` — 8 tests) — `dispose_within` returns within its bound when `dispose()` never does, terminates the tracked connections only past the bound, and the lifespan releases the lease before disposing and still shuts down.
 
 #### Test tiers and markers
