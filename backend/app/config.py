@@ -1,12 +1,18 @@
 """Application configuration via pydantic-settings."""
 
 import os
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
     # Fly.io
     fly_api_token: str = ""
+    # Test only: the Machines API base URL, read from FLY_API_BASE_URL. The
+    # end-to-end harness (e2e/) points it at its fake Fly. Empty, the
+    # default, keeps the choice made in fly_api_base_url below. Never set it
+    # on a deployment: the Fly API token is sent to whatever it names.
+    fly_api_base_url_override: str = Field(default="", validation_alias="fly_api_base_url")
     fly_browser_app: str = "fleet-browsers"
     fly_org: str = ""
     browser_image: str = "registry.fly.io/fleet/steel-browser:latest"
@@ -53,7 +59,10 @@ class Settings(BaseSettings):
 
     @property
     def fly_api_base_url(self) -> str:
-        """Use internal API when running on Fly, external otherwise."""
+        """FLY_API_BASE_URL when it is set (tests only); otherwise the
+        internal API when running on Fly, the external one elsewhere."""
+        if self.fly_api_base_url_override:
+            return self.fly_api_base_url_override.rstrip("/")
         if self.running_on_fly:
             return "http://_api.internal:4280/v1"
         return "https://api.machines.dev/v1"
