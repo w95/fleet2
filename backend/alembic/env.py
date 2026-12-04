@@ -1,9 +1,11 @@
 """Alembic environment configuration for async migrations.
 
 The database URL is DATABASE_URL (app settings), normalised exactly as the
-app normalises it (app/db/url.py). The migration runner (app.db.migrate)
-passes its own URL and lock timeout through ``config.attributes`` instead,
-with checks to run inside the migration transaction.
+app normalises it (app/db/url.py). It is required: without it, or with it
+empty, importing app.config stops Alembic with one line naming it. The
+migration runner (app.db.migrate) passes its own URL and lock timeout
+through ``config.attributes`` instead, with checks to run inside the
+migration transaction.
 
 Every migration transaction starts the same way, before it touches any
 table, the version table included:

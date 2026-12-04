@@ -50,7 +50,8 @@ lock:
 install-frontend:
 	$(NPM) install --prefix frontend
 
-# Unit tier: in-memory SQLite and mocks. No credentials, no network.
+# Unit tier: in-memory SQLite and mocks. No credentials, no network, no
+# DATABASE_URL: tests/conftest.py sets one that never resolves.
 test:
 	cd backend && $(PYTHON) -m pytest tests/ -v -m "$(UNIT_MARKERS)"
 
@@ -77,7 +78,10 @@ pg-test-db:
 	echo "could not create database $(PG_TEST_DB)" >&2; exit 1
 
 # Create or upgrade the schema of the database at DATABASE_URL (backend/.env
-# or the environment). The same runner is Fly's release command.
+# or the environment). The same runner is Fly's release command. There is no
+# default: without DATABASE_URL, this and `make dev` stop with one line
+# naming it. For the Compose database:
+#   DATABASE_URL=postgresql+asyncpg://fleet:fleet@localhost:$(FLEET_DB_PORT)/fleet
 migrate:
 	cd backend && $(PYTHON) -m app.db.migrate
 
