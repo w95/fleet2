@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 from app.auth.dependencies import verify_api_key
-from app.config import Settings, parse_origins, settings
+from app.config import Settings, canonical_origin, parse_origins, settings
 from app.errors import RequestIdMiddleware, install_error_handlers
 from app.main import app, install_cors
 
@@ -265,11 +265,65 @@ def test_null_is_refused():
         "ftp://dashboard.example.com",
         "https://",
         "https://user@dashboard.example.com",
+        "http://a:b:c",
+        "https://a..example.com",
+        "https://-a.example.com",
+        "https://a_b.example.com",
+        "https://dashboard.example.com:0",
+        "https://dashboard.example.com:70000",
+        "http://[::1",
+        "http://[not-an-address]",
     ],
 )
 def test_anything_but_an_exact_origin_is_refused(value):
     with pytest.raises(ValidationError, match="is not an origin"):
         make_settings(value)
+
+
+@pytest.mark.parametrize(
+    "value, canonical",
+    [
+        # Starlette compares exactly and browsers send the canonical form,
+        # so each of these would be accepted and then never match.
+        ("https://Dashboard.Example.com", "https://dashboard.example.com"),
+        ("HTTPS://dashboard.example.com", "https://dashboard.example.com"),
+        ("https://dashboard.example.com.", "https://dashboard.example.com"),
+        ("https://a.example.", "https://a.example"),
+        ("https://dashboard.example.com:443", "https://dashboard.example.com"),
+        ("http://localhost:80", "http://localhost"),
+        ("https://dashboard.example.com:", "https://dashboard.example.com"),
+        ("https://dashboard.example.com/", "https://dashboard.example.com"),
+        ("https://dashboard.example.com/app", "https://dashboard.example.com"),
+        ("https://user:pw@dashboard.example.com", "https://dashboard.example.com"),
+        ("https://dashboard.example.com?x=1", "https://dashboard.example.com"),
+        ("http://[0:0:0:0:0:0:0:1]:5173", "http://[::1]:5173"),
+        ("http://[::ABCD]", "http://[::abcd]"),
+        ("https://bücher.example", "https://xn--bcher-kva.example"),
+    ],
+)
+def test_an_origin_not_in_canonical_form_is_refused_with_that_form(value, canonical):
+    with pytest.raises(ValidationError) as raised:
+        make_settings(value)
+
+    message = str(raised.value)
+    assert "would never match" in message
+    assert f"write {canonical!r}" in message
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://dashboard.example.com",
+        "http://localhost:5173",
+        "https://dashboard.example.com:8443",
+        "http://127.0.0.1:8080",
+        "http://[::1]:5173",
+        "https://xn--bcher-kva.example",
+    ],
+)
+def test_canonical_origins_are_accepted_as_they_are(value):
+    assert canonical_origin(value) == value
+    assert make_settings(value).cors_origin_list == [value]
 
 
 def test_parse_origins_raises_value_error():
