@@ -421,7 +421,7 @@ DELETE /sessions/{session_id}
 Authorization: Bearer <API_KEY>
 
 Response 200: { "status": "released" }
-Response 200: { "status": "already_ended", "session_status": "expired" }   // not live any more; nothing done
+Response 200: { "status": "already_ended", "session_status": "released" }  // not live any more; nothing done
 Response 404: session_not_found
 Response 503: a lock wait ran out (lock_timeout); nothing was changed, retry
 ```
@@ -637,7 +637,7 @@ To let a browser app on another origin call the API, set `CORS_ALLOWED_ORIGINS` 
 |--------|------|-------------|
 | id | String(50) PK | Session ID (`sess_...`) |
 | machine_id | String(50) | Assigned machine |
-| status | String(20) | `pending`, `live`, `released`, `expired`, `lost` |
+| status | String(20) | `pending`, `live`, `released` or `lost`. A session whose TTL ran out is `released` with reason `ttl_expired`; no row is ever written as `expired`. The resolve endpoint reports `expired` for a live session past its `expires_at`, as a computed status only. |
 | api_key | String(100) | Requesting API key |
 | steel_session_id | String(100) | Steel Browser session ID |
 | websocket_url | Text | WebSocket connection URL |
