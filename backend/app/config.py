@@ -1,7 +1,48 @@
 """Application configuration via pydantic-settings."""
 
 import os
+import re
+
+from pydantic import ValidationError, field_validator
 from pydantic_settings import BaseSettings
+
+# The one line a process prints when it cannot start for want of a database
+# URL. It names the variable and the form of its value, never a value.
+DATABASE_URL_MISSING = (
+    "DATABASE_URL is not set or is empty: set it, in the environment or in a .env file in the "
+    "working directory, to the database's URL "
+    "(postgresql+asyncpg://USER:PASSWORD@HOST:PORT/DATABASE)"
+)
+
+
+# One exact origin: scheme and host, an optional port, nothing else. A
+# browser sends Origin in exactly this form, so anything more (a path, a
+# trailing slash) could never match.
+_ORIGIN = re.compile(r"https?://[A-Za-z0-9.\-\[\]:]+")
+
+
+def parse_origins(value: str) -> list[str]:
+    """The origins in a comma-separated list. Raises ValueError for ``*``
+    (any origin), ``null`` (sandboxed frames and local files) and anything
+    that is not an exact origin."""
+    origins = [o.strip() for o in value.split(",") if o.strip()]
+    for origin in origins:
+        if "*" in origin:
+            raise ValueError(
+                f"CORS_ALLOWED_ORIGINS must list exact origins; {origin!r} would "
+                f"allow any site to call the API from a browser"
+            )
+        if origin.lower() == "null":
+            raise ValueError(
+                "CORS_ALLOWED_ORIGINS must not contain 'null': sandboxed frames "
+                "and local files send it, so it would allow any of them"
+            )
+        if not _ORIGIN.fullmatch(origin):
+            raise ValueError(
+                f"CORS_ALLOWED_ORIGINS: {origin!r} is not an origin; write it as "
+                f"scheme://host[:port], with no path or trailing slash"
+            )
+    return origins
 
 
 class Settings(BaseSettings):
@@ -11,8 +52,11 @@ class Settings(BaseSettings):
     fly_org: str = ""
     browser_image: str = "registry.fly.io/fleet/steel-browser:latest"
 
-    # Database
-    database_url: str = "postgresql+asyncpg://localhost/fleet"
+    # Database. Required, with no default: a default once sent a test run to
+    # an unrelated database that happened to listen on localhost:5432. The
+    # server, the migration runner and Alembic all refuse to start without
+    # it rather than guess (see load_settings).
+    database_url: str
 
     # Pool
     warm_pool_min: int = 5
@@ -35,6 +79,12 @@ class Settings(BaseSettings):
     # API refuses every request while this is empty.
     internal_api_token: str = ""
 
+    # Origins whose pages may call the API from a browser (CORS), as a
+    # comma-separated list of exact origins. Empty, the default: none. The
+    # dashboard is served from the same origin and the public API is called
+    # from servers, so nothing needs it.
+    cors_allowed_origins: str = ""
+
     # Browser proxy (routes through Fly proxy app for local dev)
     browser_proxy_domain: str = ""  # e.g., "vibesite.app"
 
@@ -45,6 +95,27 @@ class Settings(BaseSettings):
     hourly_rate: float = 0.0092
 
     model_config = {"env_prefix": "", "case_sensitive": False, "env_file": ".env", "env_file_encoding": "utf-8"}
+
+    @field_validator("database_url")
+    @classmethod
+    def _database_url_not_blank(cls, value: str) -> str:
+        # `DATABASE_URL=`, as an unfilled .env leaves it, is as missing as
+        # no variable at all.
+        if not value.strip():
+            raise ValueError("DATABASE_URL is empty")
+        return value
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _exact_origins_only(cls, value: str) -> str:
+        # At startup: a wildcard would reopen the hole this setting closes,
+        # so the process refuses to start rather than ignore it.
+        parse_origins(value)
+        return value
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return parse_origins(self.cors_allowed_origins)
 
     @property
     def running_on_fly(self) -> bool:
@@ -82,4 +153,25 @@ class Settings(BaseSettings):
         return [k.strip() for k in self.api_keys.split(",") if k.strip()]
 
 
-settings = Settings()
+def load_settings() -> Settings:
+    """The settings, from the environment and ``.env``.
+
+    A missing or empty DATABASE_URL raises ``SystemExit`` carrying the single
+    line ``DATABASE_URL_MISSING``: Python prints it to stderr and exits 1,
+    with no traceback, so a process that cannot reach its database stops at
+    startup saying why. Any other invalid setting raises pydantic's
+    ``ValidationError``, as before.
+    """
+    try:
+        return Settings()
+    except ValidationError as exc:
+        if any(error["loc"][:1] == ("database_url",) for error in exc.errors()):
+            raise SystemExit(DATABASE_URL_MISSING) from None
+        raise
+
+
+# Read once, at import. The server (app.main, through app.db.engine), the
+# migration runner (app.db.migrate) and Alembic (alembic/env.py) all import
+# this module before they touch a database, so each of them stops here
+# without a URL, before an engine exists.
+settings = load_settings()

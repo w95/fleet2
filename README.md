@@ -19,6 +19,8 @@ Fleet is a control plane that manages a pool of on-demand [Steel Browser](https:
 - [API Reference](#api-reference)
   - [Public API (API Key Auth)](#public-api-api-key-auth)
   - [Admin UI API (Admin Token Auth)](#admin-ui-api-admin-token-auth)
+  - [Errors and Request IDs](#errors-and-request-ids)
+  - [CORS](#cors)
 - [Database Schema](#database-schema)
 - [Configuration](#configuration)
 - [Deployment](#deployment)
@@ -281,6 +283,7 @@ fleet2/
 │   ├── app/
 │   │   ├── main.py               # App entrypoint, lifespan, static file serving
 │   │   ├── config.py             # Pydantic Settings (env vars)
+│   │   ├── errors.py             # Error bodies (detail, code, request_id), request IDs, the 500 handler
 │   │   ├── auth/
 │   │   │   └── dependencies.py   # API key + admin token verification
 │   │   ├── routers/
@@ -323,6 +326,8 @@ fleet2/
 │   │   ├── test_dead_watcher.py   # Dead watcher reconcile table, deadline, claims, orphans (420 tests)
 │   │   ├── test_destroy_processor.py # Destroy processor phases, ordering, sessions and cost (26 tests)
 │   │   ├── test_pool_stop.py      # Pool stop and resume (17 tests)
+│   │   ├── test_errors.py         # Error bodies hide internals; request IDs; the 500 and 422 shapes
+│   │   ├── test_cors.py           # CORS off by default, exact origins only, wildcards refused
 │   │   ├── test_hot_time.py       # Hot-time tracking accuracy stress tests (10 tests)
 │   │   ├── test_replenisher.py    # Replenisher pause guard stress tests (6 tests)
 │   │   ├── test_leader_lease.py   # Worker lease: local deadline, outcomes, holder ID, statements, shutdown order (41 tests)
@@ -402,7 +407,12 @@ Response 200:
   "expires_at": "2026-02-22T10:10:00Z"
 }
 
-Response 503: the pool is paused, no machine is available, or a lock wait ran out
+Response 503: the pool is paused (pool_paused), no machine is available (pool_exhausted),
+              a lock wait ran out (lock_timeout), or session routing is not configured
+              (session_routing_not_configured)
+Response 502: the machine could not be made routable (allocation_failed; the detail says
+              what became of the session), or creation failed unexpectedly
+              (session_create_failed)
 ```
 
 #### Release Session
@@ -412,7 +422,8 @@ Authorization: Bearer <API_KEY>
 
 Response 200: { "status": "released" }
 Response 200: { "status": "already_ended", "session_status": "expired" }   // not live any more; nothing done
-Response 503: a lock wait ran out; nothing was changed, retry
+Response 404: session_not_found
+Response 503: a lock wait ran out (lock_timeout); nothing was changed, retry
 ```
 
 Synchronous: returns once the machine is confirmed stopped, or after 30 seconds of polling, and in any case within 45 seconds of the session being ended, phase 3 included (the machine then stays `stopping`, or is `cold` if the last commit landed, and the dead watcher finishes it). The session is ended either way. Roughly 10 to 15 seconds.
@@ -431,7 +442,11 @@ Response 200:
   "ttl": 900
 }
 
-Response 400: the session is not live, or is past its expires_at (expiry is final), or the total TTL would exceed the maximum
+Response 400: the session is not live (session_not_live), is past its expires_at
+              (session_expired; expiry is final), has no expiry (session_no_expiry), is not
+              attached to a machine (session_not_attached), or the total TTL would exceed the
+              maximum (ttl_limit_exceeded)
+Response 503: a lock wait ran out (lock_timeout); nothing was changed, retry
 ```
 
 #### Get Session Details
@@ -530,6 +545,54 @@ The resolve endpoint returns `{"machine_id": "...", "status": "live"}` only whil
 
 The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machine calls, but only when the request carries the same token in an `X-Fleet-Internal-Token` header. The header is stripped before the request reaches the machine.
 
+### Errors and Request IDs
+
+Every error response, from every endpoint, has the same JSON body (`backend/app/errors.py`):
+
+```json
+{
+  "detail": "No machines available (hot=0, cold exhausted)",
+  "code": "pool_exhausted",
+  "request_id": "0f6c1b2e-8a44-4d19-9c3e-5b7a0d21f8ac"
+}
+```
+
+- `detail` is the human message, in the key clients already read. It says what happened (for a failed allocation, what became of the session; for a lock wait, that nothing was changed), never why internally: no exception text, Fly API body, internal URL or private address is sent. The internal API keeps its `{"error": ...}` object here, which the proxy reads.
+- `code` is stable and machine-readable: branch on it rather than on `detail`.
+- `request_id` is the request's ID, also sent as the `X-Request-ID` header.
+
+Request validation errors (422) keep FastAPI's `detail` list (`loc`, `msg`, `type`, ...) and add `code: "validation_error"` and `request_id`. An exception no handler expected answers 500 `internal_error` with the detail `"Internal server error"`, never a traceback or the exception's text.
+
+**Request IDs.** Send `X-Request-ID` to choose a request's ID. It is used as it is if it is 1 to 64 characters of `A-Z`, `a-z`, `0-9` and `-`, and replaced by a new UUID otherwise: an ID ends up in a header and in log lines, so nothing else is taken. Every response, success or error, carries the ID in `X-Request-ID`. Every log line written while the request is served carries it too (`[<request id>]` after the logger name; `-` outside a request), and each error response writes one line with the method, path, status and code, plus the full exception chain when an exception caused it (with the traceback for a 500 or a 502). To debug a client's error, search the logs for its `request_id`.
+
+| Code | Status | Meaning |
+|------|--------|---------|
+| `missing_credentials` | 401 | No `Authorization: Bearer` header |
+| `invalid_api_key`, `invalid_admin_token`, `invalid_internal_token` | 403 | The token is not valid for this API |
+| `session_not_found` | 404 | No such session, or not this key's |
+| `machine_not_found` | 404 | No such machine (admin) |
+| `not_found`, `method_not_allowed` | 404, 405 | No such route, or not with this method |
+| `session_not_live`, `session_expired`, `session_no_expiry`, `session_not_attached`, `ttl_limit_exceeded` | 400 | Extend refused; nothing was changed |
+| `wrong_state` | 409 | An admin machine action does not accept the machine's state |
+| `validation_error` | 422 | The request body, path or query is malformed |
+| `internal_error` | 500 | Unexpected failure; the logs have it under the request ID |
+| `service_not_ready` | 500 | The service has not finished starting (admin) |
+| `allocation_failed` | 502 | A machine was assigned but could not be made routable; the detail says whether the session was ended |
+| `session_create_failed` | 502 | Session creation failed unexpectedly |
+| `machine_start_failed` | 502 | An admin start's Fly call failed; the machine stays `starting` for the dead watcher |
+| `pool_paused` | 503 | The pool is paused |
+| `pool_exhausted` | 503 | No hot machine was free and no cold machine could be started |
+| `lock_timeout` | 503 | A database lock wait ran out; the detail says what, if anything, was changed. Retry |
+| `session_routing_not_configured` | 503 | Running on Fly without `BROWSER_PROXY_DOMAIN` |
+| `internal_token_not_configured` | 503 | `INTERNAL_API_TOKEN` is not set (internal API) |
+| `session_not_found`, `session_not_active`, `session_machine_unbound`, `session_busy` | 404, 503 | Internal API: the same as `detail.error` (see above) |
+
+### CORS
+
+Cross-origin browser calls are refused by default: the app installs no CORS middleware, so a browser lets no other origin's page read a response. Nothing needs them: the dashboard is served from the same origin as the API, the Vite dev server proxies `/api`, `/sessions`, `/pool` and `/health` to the backend (`frontend/vite.config.ts`), and the public API is called from servers.
+
+To let a browser app on another origin call the API, set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins (`scheme://host[:port]`, no path or trailing slash), for example `https://app.example.com,http://localhost:3000`. Only those origins are allowed, with the methods `GET`, `POST`, `PATCH` and `DELETE`, the request headers `Authorization`, `Content-Type` and `X-Request-ID`, and `X-Request-ID` exposed to the page. Credentials (cookies, HTTP authentication) are never allowed: the page sends the bearer token itself. The process refuses to start if the list contains `*` (alone or in a pattern such as `https://*.example.com`), `null`, or anything that is not an exact origin, since each would let pages nobody named call the API.
+
 ---
 
 ## Database Schema
@@ -597,7 +660,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 ### Required
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `DATABASE_URL` | PostgreSQL connection string | `postgresql+asyncpg://...` |
+| `DATABASE_URL` | PostgreSQL connection string. There is no default, so nothing ever falls back to some local database: the server, the migration runner (the release command) and Alembic refuse to start without it, or with it empty, and print one line naming it. Read from the environment or from a `.env` file in the working directory; the environment wins. | `postgresql+asyncpg://...` |
 | `FLY_API_TOKEN` | Fly API token for Machines API | `fly_...` |
 | `API_KEYS` | Comma-separated consumer API keys | `key1,key2,key3` |
 | `ADMIN_TOKEN` | Admin dashboard authentication token | `secret-admin-token` |
@@ -622,6 +685,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `API_PORT` | `8080` | Control plane listen port |
 | `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. **Required on Fly:** without it there is no per-session URL, so session creation returns 503. Leaving it empty is allowed for local development only, where every session shares the browser app's public URL. |
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
+| `CORS_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact origins (`https://app.example.com`) whose pages may call the API from a browser. Empty: none, and no CORS headers at all. `*`, `null` or anything but an exact origin stops the process at startup. See [CORS](#cors). |
 
 ### Pool sizing and the `pool_config` row
 `DESIRED_POOL_SIZE`, `WARM_POOL_MIN`, `MAX_BURST_SIZE`, `DEFAULT_REGION`, `MACHINE_SIZE` and `MACHINE_MEMORY_MB` seed the `pool_config` row once: migration 0002 inserts the row with their values at the time it runs, if the row does not exist yet (`browser_image` is left empty, `paused` false). From then on **the row wins**: the replenisher reads desired size, warm minimum, burst size and region from the row, and changing these variables has no effect until the row is changed or deleted. Before this migration the row existed only if someone had paused or resumed the pool, and those endpoints created it with the model defaults (20, 5, 5, `iad`), not with the environment's values; such a row is kept as it is. After the migration the row always exists. `BROWSER_IMAGE` keeps applying for as long as the row's `browser_image` is empty, and `MACHINE_SIZE` is still read from the environment when machines are created.
@@ -710,7 +774,7 @@ UPDATE pool_config SET browser_image = 'ghcr.io/steel-dev/steel-browser-api@sha2
 A new image applies only to machines created after the change. **Existing machines keep the image they were created with**: starting and stopping a machine does not change its image, and nothing replaces running machines. They move to the new image only as they are destroyed and the replenisher creates replacements. The startup warning reflects the settings when the process started; a later change to the row is not checked until the next restart.
 
 ### Migrations
-The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server.
+The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server. It needs `DATABASE_URL` too: without it, or with it empty, it exits 1 with one line naming it, before contacting any database, so a release without the secret stops the deploy.
 
 What the runner does with the database at `DATABASE_URL`:
 
@@ -802,7 +866,7 @@ make db-up
 make install
 make install-frontend
 
-# 3. Create or upgrade the schema (DATABASE_URL from backend/.env); run again after pulling new migrations
+# 3. Create or upgrade the schema (DATABASE_URL from backend/.env, see below); run again after pulling new migrations
 make migrate
 
 # 4. Start backend (http://localhost:8080): the API only
@@ -825,9 +889,17 @@ make test-integration
 make db-down
 ```
 
-Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, matching the proxy's) before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance. The backend no longer creates tables at startup: run `make migrate` first.
+Before `make migrate` and `make dev`, create `backend/.env` (git ignores it) with at least the Compose database's URL and your Fly token:
 
-If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`).
+```bash
+DATABASE_URL=postgresql+asyncpg://fleet:fleet@localhost:5432/fleet
+FLY_API_TOKEN=fly_...
+INTERNAL_API_TOKEN=...   # the proxy's value
+```
+
+`DATABASE_URL` has no default: without it, or with it empty, `make migrate` and `make dev` stop at once with `DATABASE_URL is not set or is empty: ...`. A variable exported in your shell overrides `backend/.env`. The backend no longer creates tables at startup: run `make migrate` first.
+
+If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`), and use that port in `DATABASE_URL` too.
 
 The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build. The image serves it from `/app/static`. A checkout has no bundle (`backend/static/` is ignored), so `make dev` serves the API only and the dashboard comes from the Vite dev server. Both images run as an unprivileged user (uid 10001) and write nothing to disk.
 
@@ -861,7 +933,8 @@ Python dependencies are locked with hashes. The ranges live in `backend/requirem
 - [x] **Health check endpoint** — `GET /health` (unauthenticated, never touches the database; Fly's routing check)
 - [x] **Readiness endpoint** — `GET /ready` (unauthenticated): `SELECT 1` within a 1-second statement timeout and a 2-second deadline, 200 or 503; with the admin token, the worker lease, whether this instance leads, and each worker loop's time since its last completed cycle
 - [x] **Static file serving** — SPA served from `/static/` directory with catch-all route
-- [x] **CORS middleware** — Configured for all origins
+- [x] **CORS** — Off by default; `CORS_ALLOWED_ORIGINS` allows exact origins only, without credentials; a wildcard stops startup (`main.py`, `config.py`)
+- [x] **Error responses** — Every error carries `detail`, a stable `code` and a `request_id`; no exception text reaches a client; `X-Request-ID` round-tripped and on every log line; unhandled exceptions answer 500 `internal_error` (`errors.py`)
 
 ### Frontend — Complete
 - [x] **Login gate** — Admin token input with validation against `/api/ui/dashboard` (`Layout.tsx`)
@@ -888,7 +961,7 @@ Python dependencies are locked with hashes. The ranges live in `backend/requirem
 - [x] **docker-compose.yml** — Local PostgreSQL 16 for development (`make db-up`)
 - [x] **Makefile** — Dev/test/build/deploy shortcuts including `db-up`, `db-down`, `install`, `install-frontend`
 - [x] **.dockerignore** — Proper exclusions
-- [x] **backend/.env** — Local development environment file (FLY_API_TOKEN, DATABASE_URL, pool sizing)
+- [x] **backend/.env** — Local development environment file, not committed (FLY_API_TOKEN, DATABASE_URL, pool sizing); see [Local Development](#local-development)
 
 ### Testing — 95 Tests, All Passing
 - [x] **Test fixtures** — In-memory SQLite, seeded machines/sessions, mocked services (`conftest.py`)
@@ -910,6 +983,8 @@ Each stress test simulates a specific real-world scenario with an in-memory SQLi
 - [x] **Readiness** (`test_ready.py` — 54 tests) — 200 and 503 with exact bodies and no error text; the timeouts set before the query; a database that never answers, while connecting or querying, answered at the deadline with the check cancelled and closed in the background, and a slow close not waited for; any other caller (no, wrong, longer or non-Bearer token, an API key, no admin token configured) gets the basic body and never 401; the admin's lease (held here, held elsewhere, named here but no longer leading, no row, unreadable, read within what is left of the deadline) and per-loop cycle ages, also when not ready; `/health` untouched by a database outage and still Fly's only check; each loop recording a cycle that returns, and none that raised (an error or `NotLeader`) or did not run.
 - [x] **Worker gating** (`test_leader_gating.py` — 56 tests) — `NotLeader` from each gated helper and worker step with nothing sent, nothing different with no check given, and each loop touching neither the database nor Fly while the process does not lead.
 - [x] **Lease review findings** (`test_leader_fixup.py` — 64 tests) — A cycle ends at any lapse even when leadership is regained; after an unconfirmed write a lapsed process backs off; a stalled statement, rollback or close does not hold an attempt, start or shutdown beyond its budget; "not held" takes effect before any clean-up; the unbound-session sweep is gated; the lifespan shuts down when something fails.
+- [x] **Error responses** (`test_errors.py`) — Every route that used to send an exception's text, driven with an exception holding an internal URL and a private address: neither is in the body or the headers, both are in a log record with the response's request ID; outcome messages kept word for word; request IDs round-tripped and unsafe ones replaced; the 500 handler (no traceback, logged once, HSTS still sent); the 422 shape; the codes of auth, framework and internal API errors.
+- [x] **CORS** (`test_cors.py`) — No CORS headers on preflights or simple requests by default; an allowed origin's preflight and request answered without credentials; other origins (suffix, prefix, scheme and port variants, `null`) refused; `*`, `null` and non-origins rejected when the settings load.
 - [x] **Bounded dispose** (`test_dispose.py` — 8 tests) — `dispose_within` returns within its bound when `dispose()` never does, terminates the tracked connections only past the bound, and the lifespan releases the lease before disposing and still shuts down.
 
 #### Test tiers and markers
@@ -922,6 +997,8 @@ Each stress test simulates a specific real-world scenario with an in-memory SQLi
 | Integration (real Fly) | `make test-integration` | `-m integration` | `FLY_API_TOKEN`; creates billed machines |
 
 `make test` passes its marker filter explicitly as well, so it never creates Fly machines, whatever `FLY_API_TOKEN` the environment or `backend/.env` holds.
+
+No tier needs `DATABASE_URL`. `tests/conftest.py` replaces whatever the environment or `backend/.env` holds with a URL in the reserved `.invalid` domain, which never resolves, before any test imports the app: a unit test that wrongly uses the app's own engine fails instead of reaching a local database. The Postgres tier uses `TEST_DATABASE_URL` only. `tests/test_database_url.py` starts the server, the migration runner and Alembic as child processes without it, and with it empty, and checks each stops with the one line.
 
 ```bash
 # Unit tier, by hand
@@ -955,7 +1032,7 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI
-`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). The image checks run each image as built: both must run as a non-root user, the control-plane image must hold exactly the runtime lock and no test package, its release command must create the schema on a throwaway Postgres, and the server must then serve the dashboard from that database. Deploys stay manual.
+`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). The image checks run each image as built: both must run as a non-root user, the control-plane image's release command and server must refuse to start without `DATABASE_URL` (one line naming it), the image must hold exactly the runtime lock and no test package, its release command must create the schema on a throwaway Postgres, and the server must then serve the dashboard from that database. Deploys stay manual.
 
 #### Integration Tests (4 tests — real Fly.io deployments)
 These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run. They run only with `make test-integration` (or `pytest -m integration`).

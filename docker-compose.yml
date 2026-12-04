@@ -1,3 +1,6 @@
+# Local development database. The backend has no default DATABASE_URL; for
+# this one, put in backend/.env (with the host port FLEET_DB_PORT sets):
+#   DATABASE_URL=postgresql+asyncpg://fleet:fleet@localhost:5432/fleet
 services:
   db:
     image: postgres:16-alpine

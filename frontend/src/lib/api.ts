@@ -12,6 +12,27 @@ function getHeaders(): HeadersInit {
   };
 }
 
+/**
+ * The message for an error response. The API answers
+ * `{"detail": ..., "code": ..., "request_id": ...}`: show the detail, and the
+ * request ID an operator can find the cause in the logs with. A body that is
+ * not that shape (a proxy's error page, say) is shown as it is.
+ */
+function errorMessage(status: number, text: string): string {
+  try {
+    const body = JSON.parse(text);
+    if (body && typeof body === "object" && "detail" in body) {
+      const detail =
+        typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      const id = body.request_id ? ` (request ID ${body.request_id})` : "";
+      return `API error ${status}: ${detail}${id}`;
+    }
+  } catch {
+    // Not JSON.
+  }
+  return `API error ${status}: ${text}`;
+}
+
 async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${API_BASE}${url}`, {
     ...init,
@@ -23,7 +44,7 @@ async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
       localStorage.removeItem("admin_token");
       window.location.reload();
     }
-    throw new Error(`API error ${resp.status}: ${text}`);
+    throw new Error(errorMessage(resp.status, text));
   }
   return resp.json();
 }

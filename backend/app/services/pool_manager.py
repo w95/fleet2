@@ -52,6 +52,13 @@ SESSION_ROUTING_NOT_CONFIGURED = (
     "when running on Fly"
 )
 
+
+class RoutingNotConfigured(RuntimeError):
+    """Session creation is refused: no proxy domain on Fly."""
+
+    def __init__(self) -> None:
+        super().__init__(SESSION_ROUTING_NOT_CONFIGURED)
+
 # Cold machines a session request tries before it gives up.
 COLD_START_ATTEMPTS = 3
 
@@ -96,7 +103,8 @@ CLEANUP_PAUSE_SECONDS = 0.5
 
 
 class NoMachines(RuntimeError):
-    """No machine could be allocated."""
+    """No machine could be allocated. The message goes to the client, so it
+    never carries a failed Fly call's error; that is logged."""
 
 
 class MachineNotFound(LookupError):
@@ -118,7 +126,17 @@ class WrongState(Exception):
 
 class StartFailed(Exception):
     """An admin start's Fly call failed. The machine stays ``starting`` until
-    the dead watcher reconciles it."""
+    the dead watcher reconciles it. The message goes to the client; the Fly
+    error is its cause, for the logs."""
+
+
+class ExtendRefused(ValueError):
+    """An extend refused for the session's state or the TTL limit; nothing
+    was changed. ``code`` is the API's error code, the message the client's."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 # Outcomes of a release's phase 1.
@@ -233,7 +251,7 @@ class PoolManager:
         # Refuse before claiming anything: without a proxy domain there is no
         # per-session URL to hand out (see Settings.session_routing_configured).
         if not settings.session_routing_configured:
-            raise RuntimeError(SESSION_ROUTING_NOT_CONFIGURED)
+            raise RoutingNotConfigured()
 
         ttl = ttl or settings.default_session_ttl
         # The session ID is the only credential the proxy checks, so it must
@@ -439,11 +457,15 @@ class PoolManager:
                 started.written,
             )
 
-        raise NoMachines(
-            f"No machines available (hot=0, cold exhausted: {last_error})"
-            if last_error
-            else "No machines available in pool"
-        )
+        if last_error:
+            # Each attempt's error was logged as it happened; this is the
+            # summary. The client is told the outcome only.
+            logger.warning(
+                f"No machine for a session: cold machines {tried} all failed; "
+                f"last: {last_error}"
+            )
+            raise NoMachines("No machines available (hot=0, cold exhausted)")
+        raise NoMachines("No machines available in pool")
 
     # --- Release ---
 
@@ -586,18 +608,20 @@ class PoolManager:
             session = await ops.lock_session(db, session_id)
             if not session or session.status != "live":
                 await db.rollback()
-                raise ValueError("Session not found or not live")
+                raise ExtendRefused("session_not_live", "Session not found or not live")
             if not session.expires_at:
                 await db.rollback()
-                raise ValueError("Session has no expiration")
+                raise ExtendRefused("session_no_expiry", "Session has no expiration")
             if ops.is_expired(session, await ops.db_utc_now(db)):
                 await db.rollback()
-                raise ValueError("Session has expired")
+                raise ExtendRefused("session_expired", "Session has expired")
             # A session without its machine bound to it exactly cannot be
             # reached (resolve refuses it), and the dead watcher ends it.
             if not await ops.is_exactly_bound(db, session):
                 await db.rollback()
-                raise ValueError("Session is not attached to a machine")
+                raise ExtendRefused(
+                    "session_not_attached", "Session is not attached to a machine"
+                )
 
             old_expires = session.expires_at
             new_expires = old_expires + timedelta(seconds=extend_by)
@@ -605,8 +629,9 @@ class PoolManager:
                 total_ttl = (new_expires - session.started_at).total_seconds()
                 if total_ttl > settings.max_session_ttl:
                     await db.rollback()
-                    raise ValueError(
-                        f"Total TTL would exceed max of {settings.max_session_ttl}s"
+                    raise ExtendRefused(
+                        "ttl_limit_exceeded",
+                        f"Total TTL would exceed max of {settings.max_session_ttl}s",
                     )
 
             session.expires_at = new_expires
@@ -717,7 +742,7 @@ class PoolManager:
             )
         except FlyCallFailed as e:
             raise StartFailed(
-                f"Failed to start machine {machine_id}: {e}; it stays starting "
+                f"Failed to start machine {machine_id}; it stays starting "
                 f"until the dead watcher reconciles it"
             ) from e
         if started is None:
