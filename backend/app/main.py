@@ -148,9 +148,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Tell browsers to use HTTPS for this host from now on. Fly redirects plain
-# HTTP on the public address (force_https in fly.toml); browsers ignore this
-# header on a plain-HTTP response, so sending it on every response is safe.
+# Tell browsers to use HTTPS for this host from now on. Browsers ignore this
+# header on a plain-HTTP response, so sending it on every response is safe,
+# whether or not Fly redirects plain HTTP (force_https in fly.toml).
 HSTS_HEADER = "max-age=31536000"
 
 
