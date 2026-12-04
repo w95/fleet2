@@ -385,6 +385,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var machineID string
+	var route string // who the request was for, for log lines only
 	if token := r.Header.Get(internalTokenHeader); token != "" {
 		// Direct machine-ID route, for control-plane-to-machine calls only.
 		// A machine ID is not a secret (the API returns it), so this route
@@ -394,6 +395,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		machineID = subdomain
+		route = "internal route, machine " + machineID
 	} else {
 		// Public route: the subdomain must be a live session.
 		if entry, ok := getCached(subdomain); ok {
@@ -413,6 +415,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		machineID = result.machineID
+		route = "session " + subdomain + ", machine " + machineID
 	}
 
 	// Route via Flycast
@@ -434,16 +437,27 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		// The client went away (or the request was otherwise canceled)
+		// before the machine answered. Not an upstream failure: no 502,
+		// one short line. 499 (nginx's "client closed request") is for
+		// anything that records the status; the client never sees it.
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			log.Printf("Client closed the request before the machine answered (%s)", route)
+			w.WriteHeader(statusClientClosedRequest)
+			return
+		}
 		// A timeout (no response headers within the upstream header
 		// timeout, or no connection within the dial timeout) is 504;
-		// anything else stays 502.
-		status := http.StatusBadGateway
+		// anything else is 502. The client gets a fixed message only: the
+		// error text names internal addresses (Flycast, the machine), so it
+		// goes to the log alone.
+		status, message := http.StatusBadGateway, "browser unreachable"
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
-			status = http.StatusGatewayTimeout
+			status, message = http.StatusGatewayTimeout, "browser timed out"
 		}
-		log.Printf("Proxy error for machine %s (%d): %v", machineID, status, err)
-		http.Error(w, "proxy error: "+err.Error(), status)
+		log.Printf("Proxy error for %s (%d): %v", route, status, err)
+		writeErrorCodeJSON(w, "upstream_error", message, status)
 	}
 
 	// TODO: re-enable URL rewriting once verified
@@ -473,11 +487,21 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
+// statusClientClosedRequest records a request whose client went away before
+// it was answered. Not a standard status; the code nginx uses.
+const statusClientClosedRequest = 499
+
 func writeErrorJSON(w http.ResponseWriter, message string, status int) {
+	writeErrorCodeJSON(w, "session_error", message, status)
+}
+
+// writeErrorCodeJSON writes the proxy's error shape. message must be a fixed
+// text, never an error's text: errors carry internal addresses.
+func writeErrorCodeJSON(w http.ResponseWriter, code, message string, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]string{
-		"error":   "session_error",
+		"error":   code,
 		"message": message,
 	})
 }

@@ -712,15 +712,19 @@ func TestSlowUpstreamTimesOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
 	if resp.StatusCode != http.StatusGatewayTimeout {
 		t.Errorf("status = %d, want 504", resp.StatusCode)
 	}
+	if want := `{"error":"upstream_error","message":"browser timed out"}`; strings.TrimSpace(string(body)) != want {
+		t.Errorf("body = %q, want %s", body, want)
+	}
 	if elapsed < l.UpstreamHeaderTimeout/2 || elapsed > l.UpstreamHeaderTimeout+2*time.Second {
 		t.Errorf("answered after %s, want about %s", elapsed, l.UpstreamHeaderTimeout)
 	}
-	if got := logs.String(); !strings.Contains(got, "machine m1") || !strings.Contains(got, "timeout awaiting response headers") {
+	if got := logs.String(); !strings.Contains(got, "session s1, machine m1 (504)") || !strings.Contains(got, "timeout awaiting response headers") {
 		t.Errorf("log does not record the upstream timeout: %q", got)
 	}
 }
@@ -1064,5 +1068,111 @@ func TestLongStreamsOutliveEveryTimeout(t *testing.T) {
 		if want := fmt.Sprintf("received %d bytes", 10*chunks); resp.StatusCode != 200 || string(body) != want {
 			t.Fatalf("status %d %q, want 200 %q", resp.StatusCode, body, want)
 		}
+	})
+}
+
+// An upstream failure's error text names the Flycast address. The client
+// gets a fixed message; the log gets the full error, session and machine.
+func TestUpstreamErrorDoesNotLeakInternals(t *testing.T) {
+	backend, _ := setup(t)
+	backend.set("s1", live("m1"))
+	logs := captureLog(t)
+	useTransport(t, defaultLimits())
+
+	// Nothing listens here, so the dial fails with an error that contains
+	// the address.
+	flycastAddr = "127.0.0.1:1"
+	rec := get("s1", nil)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", rec.Code)
+	}
+	body := rec.Body.String()
+	if want := `{"error":"upstream_error","message":"browser unreachable"}`; strings.TrimSpace(body) != want {
+		t.Errorf("body = %q, want %s", body, want)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	for _, secret := range []string{flycastAddr, "127.0.0.1", "dial tcp", "m1"} {
+		if strings.Contains(body, secret) {
+			t.Errorf("response body leaks %q: %q", secret, body)
+		}
+	}
+	got := logs.String()
+	for _, want := range []string{"session s1, machine m1 (502)", flycastAddr, "connection refused"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log does not contain %q: %q", want, got)
+		}
+	}
+}
+
+// A client that goes away before the machine answers is not a proxy error:
+// no 502 and no "Proxy error" line, just one short line.
+func TestClientDisconnectIsNotAProxyError(t *testing.T) {
+	newSilentUpstream := func(t *testing.T) {
+		t.Helper()
+		release := make(chan struct{})
+		silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(silent.Close)
+		t.Cleanup(func() { close(release) })
+		flycastAddr = strings.TrimPrefix(silent.URL, "http://")
+	}
+	checkLog := func(t *testing.T, got string) {
+		t.Helper()
+		if strings.Contains(got, "Proxy error") || strings.Contains(got, "502") {
+			t.Errorf("client disconnect logged as a proxy error: %q", got)
+		}
+		if n := strings.Count(got, "Client closed the request before the machine answered (session s1, machine m1)"); n != 1 {
+			t.Errorf("want exactly one short line, got %d: %q", n, got)
+		}
+	}
+
+	t.Run("handler", func(t *testing.T) {
+		backend, _ := setup(t)
+		backend.set("s1", live("m1"))
+		newSilentUpstream(t)
+		logs := captureLog(t)
+		useTransport(t, defaultLimits())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, cancel)
+		req := httptest.NewRequest(http.MethodGet, "/json/version", nil).WithContext(ctx)
+		req.Host = "s1." + testDomain
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+
+		if rec.Code != statusClientClosedRequest {
+			t.Errorf("status = %d, want %d", rec.Code, statusClientClosedRequest)
+		}
+		if rec.Body.Len() != 0 {
+			t.Errorf("body = %q, want none", rec.Body.String())
+		}
+		checkLog(t, logs.String())
+	})
+
+	t.Run("real connection", func(t *testing.T) {
+		backend, _ := setup(t)
+		backend.set("s1", live("m1"))
+		newSilentUpstream(t)
+		logs := captureLog(t)
+		l := defaultLimits()
+		addr := startProxy(t, l)
+
+		conn := dial(t, addr)
+		fmt.Fprintf(conn, "GET /json/version HTTP/1.1\r\nHost: s1.%s\r\n\r\n", testDomain)
+		time.Sleep(100 * time.Millisecond) // the request is waiting on the machine
+		conn.Close()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(logs.String(), "Client closed the request") && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		checkLog(t, logs.String())
 	})
 }
