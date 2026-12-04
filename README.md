@@ -288,6 +288,7 @@ fleet2/
 │   │   │   ├── pool.py           # Pool status endpoint (API key auth)
 │   │   │   ├── ui.py             # Admin dashboard API (admin token auth)
 │   │   │   ├── analytics.py      # Cost + session analytics (admin token auth)
+│   │   │   ├── ready.py          # GET /ready: bounded database check (no auth; details with the admin token)
 │   │   │   └── internal.py       # Internal API for proxy (session resolve, internal token auth)
 │   │   ├── services/
 │   │   │   ├── machine_service.py  # Fly Machines API client
@@ -300,6 +301,7 @@ fleet2/
 │   │   │   ├── destroy_processor.py # Machine destruction queue (1s)
 │   │   │   ├── dead_watcher.py     # Dead machine detection (15s)
 │   │   │   ├── phases.py           # Claim re-check and bounds shared by every Fly call
+│   │   │   ├── cycles.py           # In-memory time of each loop's last completed cycle (/ready)
 │   │   │   └── leader.py           # Worker lease: which instance runs the workers
 │   │   ├── db/
 │   │   │   ├── engine.py          # SQLAlchemy async engine + session factory
@@ -481,7 +483,40 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | POST | `/api/ui/pool/start` | Resume the pool (committed before the response). Waits for allocations holding the `pool_config` row; answers 503 with nothing changed if that lock wait runs out |
 | GET | `/api/ui/analytics/costs` | Cost analytics: total cost, hot seconds, utilization %, cost/session (`?days=30`) |
 | GET | `/api/ui/analytics/sessions` | Session analytics (`?days=30`) |
-| GET | `/health` | Health check (no auth) |
+| GET | `/health` | Health check (no auth): see [Health and readiness](#health-and-readiness) |
+| GET | `/ready` | Readiness: database check (no auth); more with the admin token. See [Health and readiness](#health-and-readiness) |
+
+### Health and readiness
+
+Two unauthenticated probes, for different questions:
+
+| | `GET /health` | `GET /ready` |
+|---|---|---|
+| Answers | Is the process up? | Can this instance use the database now? |
+| Touches the database | Never | `SELECT 1`, bounded |
+| Body | `{"status": "ok", "version": "1.0.0"}`, always 200 | 200 `{"status": "ready"}`, or 503 `{"status": "not_ready", "reason": "database"}` |
+| Use it for | Fly's routing check (`fly.toml`), and anything that decides whether to restart or stop routing to an instance | Deploy scripts, monitors and alerting, and an operator checking an instance; with the admin token, why workers do or do not run here |
+
+Fly routes on `/health` only. Do not point `fly.toml` checks at `/ready`: a database outage fails `/ready` on every instance at once, and Fly would take them all out of routing, although requests that do not need the database (the dashboard, `/health`) still work and every instance recovers by itself when the database does.
+
+`/ready` is bounded twice, so it answers within about two seconds whatever the database or the network does. In the database, its transaction sets a 1-second statement and lock timeout and a 5-second idle-in-transaction timeout (the helpers in `app/db/operations.py`); in the application, a 2-second deadline covers everything, checking a connection out and connecting included. At the deadline it answers 503 at once; the query is cancelled and its session closed in the background. It uses the app's own connection pool, so an exhausted pool shows as not ready too. The error is logged as a warning (`Readiness check failed`), never returned.
+
+With the admin token (`Authorization: Bearer <ADMIN_TOKEN>`, exactly as the admin routes) the body adds, whether ready or not:
+
+```json
+{
+  "status": "ready",
+  "lease": {"holder": "e784079b-3f1a9c0d2b4e6f70", "expires_at": "2026-12-04T11:30:29.801791Z", "holder_is_this_instance": true},
+  "leading": true,
+  "seconds_since_last_cycle": {"ttl_enforcer": 1.204, "replenisher": 6.881, "destroy_processor": 0.318, "dead_watcher": null}
+}
+```
+
+- `lease` — the `workers` row as committed: its holder, `expires_at` by the database clock in UTC, and whether the row names this instance. `holder` and `expires_at` are null when there is no row; `lease` is null when it could not be read (database not ready, or the read ran out of what was left of the same 2 seconds).
+- `leading` — whether this instance leads now, from its local state (the lease's local deadline). It can disagree with the row: a row naming this instance whose renewal was not confirmed in time is `holder_is_this_instance: true` with `leading: false`.
+- `seconds_since_last_cycle` — per worker loop, seconds since its last completed cycle in this process, or null if none has completed here (a process that has never led shows nulls). Only a cycle that ran and returned counts: one ended by an exception that reaches the loop (`NotLeader` from a gate, or an unexpected error) does not, while failures a cycle handles itself (one machine that could not be created) do not stop it counting. On the leader, a growing value therefore means a loop that is stuck or whose cycles keep failing outright. Kept in memory (`app/workers/cycles.py`), lost at restart.
+
+Without the token, or with a wrong one, `/ready` answers the basic body with the same status: never 401, since it is a probe.
 
 ### Internal API (Internal Token Auth)
 
@@ -823,7 +858,8 @@ Python dependencies are locked with hashes. The ranges live in `backend/requirem
 - [x] **Dead watcher worker** — State drift reconciliation against the Fly Machines API, from a snapshot, one short transaction per repair, guarded on the snapshot's state and generation. Acts only on what a fresh read of the machine by ID confirms. Handles: orphan adoption into the destroy queue (60s grace, skips machines with no readable creation time, confirmed by a read by ID, no Fly mutation), billing leak prevention (claims cold-in-DB but running-on-Fly machines to `stopping`, then stops them), recovery of `provisioning`/`starting`/`stopping`/`destroying` rows past a 90-second deadline, a 10-minute bound on `stopping`, assigned-machine failure detection (ends the bound session as `lost` and clears the link in the same transaction), and health check failures.
 - [x] **Hot-time tracking** — `hot_since` and `total_hot_seconds` columns on machines with automatic accumulation on every state transition. Enables utilization analytics (session time / hot time).
 - [x] **Pydantic API models** — Full request/response models for all endpoints
-- [x] **Health check endpoint** — `GET /health` (unauthenticated)
+- [x] **Health check endpoint** — `GET /health` (unauthenticated, never touches the database; Fly's routing check)
+- [x] **Readiness endpoint** — `GET /ready` (unauthenticated): `SELECT 1` within a 1-second statement timeout and a 2-second deadline, 200 or 503; with the admin token, the worker lease, whether this instance leads, and each worker loop's time since its last completed cycle
 - [x] **Static file serving** — SPA served from `/static/` directory with catch-all route
 - [x] **CORS middleware** — Configured for all origins
 
@@ -871,6 +907,7 @@ Each stress test simulates a specific real-world scenario with an in-memory SQLi
 - [x] **Hot-time tracking** (`test_hot_time.py` — 10 tests) — Tests every state transition's effect on `hot_since` and `total_hot_seconds`: cold→hot (starts timer), hot→cold (accumulates), hot→assigned (no change — both running), assigned→cold (accumulates), hot→destroyed (final accumulation), cold→cold (no change), full lifecycle accumulation across multiple transitions, and legacy data with null `hot_since`.
 - [x] **Replenisher pause guard** (`test_replenisher.py` — 6 tests) — Tests that the replenisher respects the pause flag: paused pool → no creation/starts, pause set mid-creation → stops creating immediately, pause set mid-warmup → stops starting immediately, normal creation when below desired size, normal warm-up of cold machines, and fallback to settings defaults when no pool config exists.
 - [x] **Worker lease** (`test_leader_lease.py` — 41 tests) — The local deadline (taken from the start of the attempt, leader before it and not at it), the three outcomes of an attempt and of a release, nothing claimed that was not confirmed, holder IDs unique and within the column, the lease statements on SQLite, and the lifespan's order (stop admitting, cancel the workers, then release).
+- [x] **Readiness** (`test_ready.py` — 54 tests) — 200 and 503 with exact bodies and no error text; the timeouts set before the query; a database that never answers, while connecting or querying, answered at the deadline with the check cancelled and closed in the background, and a slow close not waited for; any other caller (no, wrong, longer or non-Bearer token, an API key, no admin token configured) gets the basic body and never 401; the admin's lease (held here, held elsewhere, named here but no longer leading, no row, unreadable, read within what is left of the deadline) and per-loop cycle ages, also when not ready; `/health` untouched by a database outage and still Fly's only check; each loop recording a cycle that returns, and none that raised (an error or `NotLeader`) or did not run.
 - [x] **Worker gating** (`test_leader_gating.py` — 56 tests) — `NotLeader` from each gated helper and worker step with nothing sent, nothing different with no check given, and each loop touching neither the database nor Fly while the process does not lead.
 - [x] **Lease review findings** (`test_leader_fixup.py` — 64 tests) — A cycle ends at any lapse even when leadership is regained; after an unconfirmed write a lapsed process backs off; a stalled statement, rollback or close does not hold an attempt, start or shutdown beyond its budget; "not held" takes effect before any clean-up; the unbound-session sweep is gated; the lifespan shuts down when something fails.
 - [x] **Bounded dispose** (`test_dispose.py` — 8 tests) — `dispose_within` returns within its bound when `dispose()` never does, terminates the tracked connections only past the bound, and the lifespan releases the lease before disposing and still shuts down.
@@ -914,6 +951,7 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 - **Worker lease** (`tests/pg/test_leadership.py`) — of concurrent contenders exactly one leads; a holder that stops renewing is taken over after expiry and not before; a slow renewal shortens the local deadline and a failed one (error, lock wait, application deadline) leaves it unchanged; a holder that stalls part-way through any worker path makes no further Fly call; a stale holder shutting down leaves the new holder's lease; a clean stop hands over within a renewal interval; API requests on an instance that does not lead behave as usual; of two processes' loops against one database only the leader's work, and the other takes over when it stops.
 - **Lease review findings** (`tests/pg/test_leadership_fixup.py`) — the reviewer's schedule (count, lapse, another process fills the pool, reacquire, resume) creates nothing more; with commits landing unconfirmed the other process takes over within about a lease length and an interval; a connection that stops answering (through a relay) does not hold an attempt, a cancellation or shutdown past its bound; the server ends a lease transaction left idle; an attempt in progress cannot retake a released lease.
 - **Bounded dispose** (`tests/pg/test_dispose_bound.py`, and the lease fixup file) — connections that never see the server close (through a relay) are terminated at the bound, by `dispose_within` and by the `pg_engine` fixture's teardown; a cancellation or `stop()` while a lease session's close waits on an unanswered rollback gives the connection up.
+- **Readiness** (`tests/pg/test_ready.py`) — `/ready` on a real database; a query past the 1-second statement timeout cancelled by the server (503 in about a second); the 2-second deadline ending a check first, with the server-side query stopped and the pool usable afterwards; a server that stops answering, or never completes the handshake (through a relay), answered 503 at the deadline; the admin's view of a real lease row (`expires_at` in UTC); a lease read behind an `ACCESS EXCLUSIVE` lock bounded by the lock timeout without changing the status.
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI

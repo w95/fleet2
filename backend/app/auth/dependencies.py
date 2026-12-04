@@ -48,6 +48,17 @@ async def verify_admin_token(
     return token
 
 
+def is_admin(credentials: HTTPAuthorizationCredentials | None) -> bool:
+    """Whether ``credentials`` carry the admin token ``verify_admin_token``
+    accepts, refusing nothing: for a route that answers everyone and tells
+    the admin more (``/ready``). False while no admin token is configured.
+    Compared in constant time."""
+    expected = settings.admin_token
+    if not expected or credentials is None:
+        return False
+    return secrets.compare_digest(credentials.credentials.encode(), expected.encode())
+
+
 async def verify_internal_token(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> None:

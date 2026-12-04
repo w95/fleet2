@@ -36,6 +36,7 @@ from app.services.machine_service import MachineService
 from app.services.pool_manager import RELEASED, PoolManager
 from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
+from app.workers.cycles import TTL_ENFORCER, worker_cycles
 from app.workers.phases import Claim, LeaderCheck, Leadership, NotLeader, SessionFactory
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,7 @@ async def ttl_enforcer_loop(
     ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
     The cycle asks that check before every release and every Fly call; it
     fails from the first lapse in leadership on.
+    A cycle that returns is recorded in ``worker_cycles`` (``/ready``).
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each cycle.
@@ -119,6 +121,7 @@ async def ttl_enforcer_loop(
             pool_mgr = PoolManager(machine_svc, session_svc, proxy_svc, factory)
             try:
                 await run_once(pool_mgr, factory, is_leader=is_leader)
+                worker_cycles.completed(TTL_ENFORCER)
             except NotLeader:
                 logger.info("TTL enforcer cycle stopped: not the worker leader")
             except Exception as e:
