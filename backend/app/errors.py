@@ -43,6 +43,12 @@ _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 # by RequestIdMiddleware; None outside a request (workers, startup).
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
+# Where RequestIdMiddleware also keeps the ID: in the request's scope state,
+# which outlives its context. Starlette runs the last-resort 500 handler
+# outside every app middleware, after RequestIdMiddleware has reset the
+# context variable; the scope is the one thing it still shares with them.
+SCOPE_STATE_KEY = "request_id"
+
 INTERNAL_ERROR = "internal_error"
 VALIDATION_ERROR = "validation_error"
 
@@ -99,12 +105,23 @@ def current_request_id() -> str | None:
     return request_id_var.get()
 
 
-def error_body(detail, code: str) -> dict:
+def error_body(detail, code: str, request_id: str | None = None) -> dict:
     return {
         "detail": detail,
         "code": code,
-        "request_id": current_request_id() or new_request_id(),
+        "request_id": request_id or current_request_id() or new_request_id(),
     }
+
+
+def cause_of(exc: BaseException) -> BaseException | None:
+    """What led to ``exc``: its explicit cause (``raise ... from e``), else
+    the exception being handled when it was raised (a bare ``raise`` inside
+    an ``except``), unless that was suppressed (``from None``)."""
+    if exc.__cause__ is not None:
+        return exc.__cause__
+    if exc.__suppress_context__:
+        return None
+    return exc.__context__
 
 
 def describe(exc: BaseException) -> str:
@@ -116,9 +133,7 @@ def describe(exc: BaseException) -> str:
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         parts.append(repr(current))
-        current = current.__cause__ or (
-            None if current.__suppress_context__ else current.__context__
-        )
+        current = cause_of(current)
     return " <- ".join(parts)
 
 
@@ -165,7 +180,7 @@ async def http_error_handler(
     ``detail`` passed through unchanged (a string, or the internal API's
     ``{"error": ...}`` object)."""
     code = _code_of(exc)
-    _log_error(request, exc.status_code, code, exc.__cause__)
+    _log_error(request, exc.status_code, code, cause_of(exc))
     headers = getattr(exc, "headers", None)
     if exc.status_code < 200 or exc.status_code in (204, 205, 304):
         return Response(status_code=exc.status_code, headers=headers)
@@ -185,9 +200,10 @@ async def validation_error_handler(
     )
 
 
-def internal_error_response() -> JSONResponse:
+def internal_error_response(request_id: str | None = None) -> JSONResponse:
     return JSONResponse(
-        error_body("Internal server error", INTERNAL_ERROR), status_code=500
+        error_body("Internal server error", INTERNAL_ERROR, request_id),
+        status_code=500,
     )
 
 
@@ -204,9 +220,23 @@ def _log_unhandled(scope: Scope, exc: BaseException) -> None:
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> Response:
     """Backstop in ServerErrorMiddleware, for an exception raised outside
-    UnhandledErrorMiddleware (in a middleware wrapped around it)."""
-    _log_unhandled(request.scope, exc)
-    return internal_error_response()
+    UnhandledErrorMiddleware (in a middleware wrapped around it: HSTS, CORS,
+    the request ID's own).
+
+    It runs outside RequestIdMiddleware, so neither the context variable nor
+    the header that middleware adds reaches it: the ID is read back from the
+    scope (a new one if the exception came before it was assigned), set for
+    the log line, and put in the header here.
+    """
+    request_id = request.scope.get("state", {}).get(SCOPE_STATE_KEY) or new_request_id()
+    token = request_id_var.set(request_id)
+    try:
+        _log_unhandled(request.scope, exc)
+    finally:
+        request_id_var.reset(token)
+    response = internal_error_response(request_id)
+    response.headers[REQUEST_ID_HEADER] = request_id
+    return response
 
 
 class RequestIdMiddleware:
@@ -231,6 +261,7 @@ class RequestIdMiddleware:
                 incoming = value.decode("latin-1")
                 break
         request_id = accept_request_id(incoming)
+        scope.setdefault("state", {})[SCOPE_STATE_KEY] = request_id
 
         async def send_with_id(message: Message) -> None:
             if message["type"] == "http.response.start":

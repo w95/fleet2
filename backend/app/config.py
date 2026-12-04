@@ -1,7 +1,9 @@
 """Application configuration via pydantic-settings."""
 
+import ipaddress
 import os
 import re
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError, field_validator
 from pydantic_settings import BaseSettings
@@ -15,16 +17,52 @@ DATABASE_URL_MISSING = (
 )
 
 
-# One exact origin: scheme and host, an optional port, nothing else. A
-# browser sends Origin in exactly this form, so anything more (a path, a
-# trailing slash) could never match.
-_ORIGIN = re.compile(r"https?://[A-Za-z0-9.\-\[\]:]+")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+
+
+def canonical_origin(origin: str) -> str | None:
+    """The origin as a browser serialises it in an ``Origin`` header, or
+    None if ``origin`` does not name one.
+
+    Browsers send scheme and host in lowercase, an IPv6 address compressed,
+    no trailing dot, no userinfo, path, query or fragment, and no port when
+    it is the scheme's default. Starlette compares origins as exact strings,
+    so a configured origin in any other form would never match.
+    """
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        # An unparseable netloc, or a port that is not a number in range.
+        return None
+    scheme = parts.scheme.lower()
+    host = parts.hostname
+    if scheme not in _DEFAULT_PORTS or not host or port == 0:
+        return None
+    if parts.netloc.startswith("[") or ":" in host:
+        try:
+            host = f"[{ipaddress.IPv6Address(host).compressed}]"
+        except ValueError:
+            return None
+    else:
+        try:
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return None
+        host = host.rstrip(".")
+        if not all(_HOST_LABEL.fullmatch(label) for label in host.split(".")):
+            return None
+    if port is not None and port != _DEFAULT_PORTS[scheme]:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
 
 
 def parse_origins(value: str) -> list[str]:
     """The origins in a comma-separated list. Raises ValueError for ``*``
-    (any origin), ``null`` (sandboxed frames and local files) and anything
-    that is not an exact origin."""
+    (any origin), ``null`` (sandboxed frames and local files), anything that
+    is not an origin, and an origin not written the way browsers send it
+    (the message gives that form)."""
     origins = [o.strip() for o in value.split(",") if o.strip()]
     for origin in origins:
         if "*" in origin:
@@ -37,10 +75,16 @@ def parse_origins(value: str) -> list[str]:
                 "CORS_ALLOWED_ORIGINS must not contain 'null': sandboxed frames "
                 "and local files send it, so it would allow any of them"
             )
-        if not _ORIGIN.fullmatch(origin):
+        canonical = canonical_origin(origin)
+        if canonical is None:
             raise ValueError(
                 f"CORS_ALLOWED_ORIGINS: {origin!r} is not an origin; write it as "
-                f"scheme://host[:port], with no path or trailing slash"
+                f"scheme://host[:port] (http or https), with no path or trailing slash"
+            )
+        if origin != canonical:
+            raise ValueError(
+                f"CORS_ALLOWED_ORIGINS: {origin!r} is not an origin as browsers "
+                f"send it, so it would never match; write {canonical!r}"
             )
     return origins
 

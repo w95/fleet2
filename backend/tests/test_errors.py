@@ -622,3 +622,166 @@ async def test_success_responses_are_unchanged(api):
     response = await api.get("/health")
 
     assert response.json() == {"status": "ok", "version": "1.0.0"}
+
+
+# ---------------------------------------------------------------------------
+# An exception in a middleware layer: Starlette's last-resort handler
+# ---------------------------------------------------------------------------
+
+
+class _RaisingMiddleware:
+    """Raises before the request reaches the app, like a failing HSTS or
+    CORS layer would."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            raise RuntimeError(SECRET)
+        await self.app(scope, receive, send)
+
+
+def _app_failing_in_a_middleware():
+    """The real app's layering, with a failing layer between the request ID
+    (outside it) and the unhandled-error middleware (inside it)."""
+    from fastapi import FastAPI
+
+    from app.errors import (
+        RequestIdMiddleware,
+        UnhandledErrorMiddleware,
+        install_error_handlers,
+    )
+
+    small = FastAPI()
+    install_error_handlers(small)
+
+    @small.get("/ping")
+    async def ping():
+        return {"ok": True}
+
+    small.add_middleware(UnhandledErrorMiddleware)
+    small.add_middleware(_RaisingMiddleware)
+    small.add_middleware(RequestIdMiddleware)
+    return small
+
+
+async def _get(target, path, headers):
+    # Starlette's ServerErrorMiddleware re-raises after sending its 500.
+    transport = ASGITransport(app=target, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://t") as http:
+        return await http.get(path, headers=headers)
+
+
+@pytest.mark.parametrize("incoming", [None, "mw-1", "not safe!"])
+async def test_a_middleware_failure_answers_with_the_requests_id(logs, incoming):
+    headers = {"X-Request-ID": incoming} if incoming else {}
+
+    response = await _get(_app_failing_in_a_middleware(), "/ping", headers)
+
+    body = assert_error(response, 500, "internal_error")
+    assert body["detail"] == "Internal server error"
+    request_id = response.headers["x-request-id"]
+    if incoming == "mw-1":
+        assert request_id == "mw-1"
+    else:
+        assert UUID.fullmatch(request_id)
+    assert_hidden(response)
+    record = assert_logged(logs, response)
+    assert record.levelno == logging.ERROR and record.exc_info
+
+
+async def test_a_failure_in_the_real_apps_hsts_layer_answers_with_the_requests_id(
+    logs, monkeypatch
+):
+    """The HSTS middleware is outside the unhandled-error middleware: an
+    exception there reaches Starlette's own 500 handler."""
+    import app.main as main
+
+    class Unencodable(str):
+        def encode(self, *args, **kwargs):
+            raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(main, "HSTS_HEADER", Unencodable("max-age=1"))
+
+    response = await _get(app, "/health", {"X-Request-ID": "hsts-1"})
+
+    body = assert_error(response, 500, "internal_error")
+    assert body["request_id"] == "hsts-1"
+    assert_hidden(response)
+    assert assert_logged(logs, response).request_id == "hsts-1"
+
+
+# ---------------------------------------------------------------------------
+# The cause of an error raised inside an except block is logged
+# ---------------------------------------------------------------------------
+
+
+class _LockWait(Exception):
+    """What asyncpg raises for a lock wait that ran out."""
+
+    sqlstate = "55P03"
+
+
+async def test_the_resolve_lock_timeout_logs_its_cause(api, logs, monkeypatch):
+    """``internal.py`` raises session_busy inside its ``except``, without
+    ``from``: the exception it was handling is still the logged cause."""
+    from app.routers import internal
+
+    async def busy(db, session_id):
+        raise _LockWait(SECRET)
+
+    monkeypatch.setattr(settings, "internal_api_token", "internal")
+    monkeypatch.setattr(internal, "_resolve", busy)
+
+    response = await api.get(
+        "/internal/resolve/s1", headers={"Authorization": "Bearer internal"}
+    )
+
+    body = assert_error(response, 503, "session_busy")
+    assert body["detail"] == {"error": "session_busy"}
+    assert_hidden(response)
+    assert_logged(logs, response)
+
+
+def _route_app(raiser):
+    from fastapi import FastAPI
+
+    from app.errors import RequestIdMiddleware, install_error_handlers
+
+    small = FastAPI()
+    install_error_handlers(small)
+    small.get("/x")(raiser)
+    small.add_middleware(RequestIdMiddleware)
+    return small
+
+
+async def test_a_cause_raised_without_from_is_logged(logs):
+    from app.errors import ApiError
+
+    async def raiser():
+        try:
+            raise RuntimeError(SECRET)
+        except RuntimeError:
+            raise ApiError(503, "busy", "Busy")
+
+    response = await _get(_route_app(raiser), "/x", {})
+
+    assert_error(response, 503, "busy")
+    assert_hidden(response)
+    assert_logged(logs, response)
+
+
+async def test_a_suppressed_context_is_not_logged(logs):
+    from app.errors import ApiError
+
+    async def raiser():
+        try:
+            raise RuntimeError(SECRET)
+        except RuntimeError:
+            raise ApiError(503, "busy", "Busy") from None
+
+    response = await _get(_route_app(raiser), "/x", {})
+
+    assert_error(response, 503, "busy")
+    assert not any(INTERNAL_URL in r.getMessage() for r in logs.records)
