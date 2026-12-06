@@ -334,7 +334,9 @@ async def test_a_cold_start_that_hangs_to_its_bound_still_leaves_room_for_anothe
 ):
     """The deadline in small: a first cold start that fails only at its
     start request's bound leaves a full cold start's budget for the next
-    machine, which is tried and handed out."""
+    machine, though not that plus registration's (0.55s left: at least the
+    0.5s budget, below 0.6s), and the next machine is tried and handed
+    out."""
     for name, value in (
         ("HOT_ATTEMPT_SECONDS", 0.3), ("COLD_ATTEMPT_SECONDS", 0.5),
         ("REGISTRATION_SECONDS", 0.1), ("CREATE_DEADLINE_SECONDS", 1.2),
@@ -346,7 +348,7 @@ async def test_a_cold_start_that_hangs_to_its_bound_still_leaves_room_for_anothe
     async def first_hangs(machine_id):
         starts.append(machine_id)
         if len(starts) == 1:
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.65)
             raise TimeoutError("start request bound")
 
     mock_machine_svc.start_machine.side_effect = first_hangs

@@ -162,8 +162,13 @@ class NoMachines(RuntimeError):
 # Any attempt after the first of its kind (another hot machine, another cold
 # start) begins only while what is left of the deadline still holds its
 # whole budget, and for another hot machine a cold start's after it
-# (``_room_for``): a slow attempt never leaves a cold start to be cut off
-# part-way, stranding a started machine in ``starting``. The two hot
+# (``_room_for``): as long as each phase stays within the budget counted
+# for it, a slow attempt never leaves a cold start to be cut off part-way,
+# stranding a started machine in ``starting``. The budgets count lock waits
+# (bounded at 5 seconds) and the Fly calls' bounds; a statement that is slow
+# without waiting for a lock may take up to the 10-second statement timeout,
+# so a database slow in that way can still push a cold start past the
+# deadline, and the dead watcher then recovers the machine. The two hot
 # attempts and the cold start fit with registration's 10 seconds to spare,
 # and so does a cold start that hangs to its 30-second start bound followed
 # by another; only a compound of slow attempts can leave registration to be
@@ -1065,7 +1070,7 @@ class PoolManager:
                 f"Hot machine {machine_id} not handed out: Fly "
                 + (f"could not be read ({state})" if seen == _HOT_UNREADABLE else f"says {state}")
                 + "; it stays starting until the dead watcher reconciles it, and "
-                f"the next machine is tried"
+                f"the allocation goes on to the cold path"
             )
             return
         async with self.creation_sessions() as db:
