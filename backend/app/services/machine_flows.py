@@ -6,7 +6,9 @@ and the generation that move produced. No ORM object crosses a phase.
 
 * ``start_claimed``: a claimed ``starting`` machine is started and, once Fly
   reports it started, moved to the target state. Cold start for a session
-  (``assigned``), warm-up and admin start (``hot``) all use it.
+  (``assigned``), warm-up and admin start (``hot``) all use it. Its phase 3,
+  ``commit_started``, is also the outcome of a session's hot claim, once Fly
+  reports the claimed machine started.
 * ``stop_claimed``: a claimed ``stopping`` machine is cordoned, stopped with
   the kill timeout and polled until Fly reports it stopped, then moved to
   ``cold``. Release (user, TTL, admin) and admin stop use it.
@@ -127,6 +129,34 @@ async def start_claimed(
     """
     if not await start_and_wait(session_factory, machine_svc, claim, is_leader=is_leader):
         return None
+    return await commit_started(
+        session_factory,
+        claim,
+        to_state,
+        reason=reason,
+        session_id=session_id,
+        write_with=write_with,
+    )
+
+
+async def commit_started(
+    session_factory: SessionFactory,
+    claim: Claim,
+    to_state: str,
+    *,
+    reason: str,
+    session_id: str | None | Any = KEEP,
+    write_with: Callable[[AsyncSession, TransitionResult], Awaitable[Any]] | None = None,
+) -> Started:
+    """Phase 3 for a claimed ``starting`` machine that Fly has reported
+    started: one transaction takes the configuration row shared and reads
+    the pause flag under it, moves the machine ``starting → to_state``
+    guarded on the claim's generation (``session_id`` written in the same
+    guarded write), then runs ``write_with(db, result)`` if the move applied.
+
+    A refused move is returned, not raised: the claim was taken over.
+    Raises ``PoolPaused`` when the pool is paused; anything ``write_with``
+    raises rolls the whole transaction back and propagates."""
     async with session_factory() as db:
         await set_lock_timeout(db)
         if await allocation_paused(db):

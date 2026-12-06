@@ -272,23 +272,25 @@ async def test_a_stall_longer_than_the_deadline_answers_in_time_and_creates_noth
     assert tuple(await machine_row(pg_sessions, "m1")) == (states.HOT, 0, None)
 
 
-async def test_a_stall_after_the_claim_rolls_the_claim_back(
+async def test_a_stall_inside_the_session_transaction_rolls_it_back(
     relay, pg_sessions, pg_seed, monkeypatch
 ):
-    """The server has claimed the machine in the creation's transaction when
-    it stops answering: once it answers again, the transaction is rolled
-    back, and the machine is hot as before."""
+    """The server has assigned the claimed machine and inserted the session
+    in the creation's transaction when it stops answering: once it answers
+    again, that transaction is rolled back. The machine stays as its
+    committed claim left it, ``starting``, for the dead watcher, as after
+    any interrupted flow."""
     relay, sessions = relay
     await pg_seed(make_machine("m1", pool="hot"))
     monkeypatch.setattr(pool_manager, "CREATE_DEADLINE_SECONDS", 1.5)
-    real = ops.claim_hot_machine
+    real = ops.insert_live_session
 
-    async def then_stall(db, **kwargs):
-        claimed = await real(db, **kwargs)
+    async def then_stall(db, *args, **kwargs):
+        inserted = await real(db, *args, **kwargs)
         relay.freeze()
-        return claimed
+        return inserted
 
-    monkeypatch.setattr(ops, "claim_hot_machine", then_stall)
+    monkeypatch.setattr(ops, "insert_live_session", then_stall)
 
     with pytest.raises(CreateTimedOut, match="no session was created"):
         await manager(sessions).create_session(ttl=600)
@@ -296,10 +298,10 @@ async def test_a_stall_after_the_claim_rolls_the_claim_back(
     relay.thaw()
     await drain()
 
-    async def hot_again():
-        return tuple(await machine_row(pg_sessions, "m1")) == (states.HOT, 0, None)
+    async def rolled_back():
+        return tuple(await machine_row(pg_sessions, "m1")) == (states.STARTING, 1, None)
 
-    assert await eventually(hot_again)
+    assert await eventually(rolled_back)
     assert await sessions_in(pg_sessions) == []
 
 
@@ -317,7 +319,8 @@ async def test_a_client_gone_before_the_commit_leaves_nothing(pg_sessions, pg_se
     await drain()
 
     assert await sessions_in(pg_sessions) == []
-    assert tuple(await machine_row(pg_sessions, "m1")) == (states.HOT, 0, None)
+    # Claimed (hot → starting) for its check, then returned (starting → hot).
+    assert tuple(await machine_row(pg_sessions, "m1")) == (states.HOT, 2, None)
 
 
 async def test_a_client_gone_during_the_commit_gets_its_session_released(

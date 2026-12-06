@@ -80,9 +80,10 @@ def test_the_deadline_is_built_from_the_phase_budgets():
         + phases._WAIT_CLIENT_SLACK_SECONDS
         + ops.LOCK_TIMEOUT_SECONDS
     )
+    one_hot_claim = ops.LOCK_TIMEOUT_SECONDS + pool_manager.HOT_CHECK_SECONDS
     assert pool_manager.CREATE_DEADLINE_SECONDS == (
-        ops.LOCK_TIMEOUT_SECONDS + one_cold_start + pool_manager.REGISTRATION_SECONDS
-    ) == 90
+        one_hot_claim + one_cold_start + pool_manager.REGISTRATION_SECONDS
+    ) == 95
     # A lock wait that runs out is still reported as one, not as a
     # statement timeout.
     assert int(pool_manager.CREATE_STATEMENT_TIMEOUT.rstrip("s")) > ops.LOCK_TIMEOUT_SECONDS
