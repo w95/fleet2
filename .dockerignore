@@ -10,3 +10,4 @@ frontend/node_modules
 frontend/dist
 .pytest_cache
 *.egg-info
+backend/static

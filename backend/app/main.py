@@ -13,9 +13,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
-from app.db.engine import dispose_within, engine
+from app.db.engine import async_session_factory, dispose_within, engine
 from app.models.api import HealthResponse
 from app.routers import analytics, internal, pool, sessions, ui
+from app.services.browser_image import warn_if_browser_image_unpinned
 from app.services.machine_service import MachineService
 from app.services.pool_manager import PoolManager
 from app.services.proxy_service import ProxyService
@@ -79,6 +80,16 @@ async def lifespan(app: FastAPI):
     app.state.worker_lease = lease
     workers: list[asyncio.Task] = []
     try:
+        # Advisory: warns when new machines would get an image that is not
+        # pinned by digest. In the background, so a slow database cannot delay
+        # startup; in the task list, so shutdown cancels it like the workers.
+        workers.append(
+            asyncio.create_task(
+                warn_if_browser_image_unpinned(async_session_factory),
+                name="browser_image_check",
+            )
+        )
+
         # The first attempt is made here (bounded, never raises), so a lone
         # instance leads from the start.
         await lease.start()
@@ -173,11 +184,13 @@ async def health():
     return HealthResponse(status="ok", version="1.0.0")
 
 
-# Serve frontend static files (SPA)
-_static_dir = Path(__file__).parent.parent / "static"
+# The dashboard bundle. The image builds it into /app/static. A checkout has
+# none: in development the Vite dev server serves the dashboard
+# (`make dev-frontend`) and this process serves the API only.
+STATIC_DIR = Path(__file__).parent.parent / "static"
 
 
-def _safe_static_path(path: str) -> Path | None:
+def _safe_static_path(static_dir: Path, path: str) -> Path | None:
     """Map a request path to a file inside the static directory.
 
     Returns None for anything that is not a regular file strictly inside
@@ -185,7 +198,7 @@ def _safe_static_path(path: str) -> Path | None:
     absolute paths and symlinks must never escape the static root.
     """
     try:
-        root = _static_dir.resolve()
+        root = static_dir.resolve()
         candidate = (root / path).resolve()
         if candidate.is_relative_to(root) and candidate.is_file():
             return candidate
@@ -195,13 +208,29 @@ def _safe_static_path(path: str) -> Path | None:
     return None
 
 
-if _static_dir.is_dir():
-    app.mount("/assets", StaticFiles(directory=_static_dir / "assets"), name="static")
+def mount_spa(app: FastAPI, static_dir: Path) -> bool:
+    """Serve the dashboard bundle in static_dir: /assets and the SPA routes.
+
+    Call it after every API router is included: the SPA route matches any
+    path. Files inside static_dir are served as they are; any other path
+    gets index.html, for client-side routing. Mounts nothing and returns
+    False when static_dir is not a directory.
+    """
+    if not static_dir.is_dir():
+        return False
+
+    app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="static")
 
     @app.get("/{path:path}")
     async def serve_spa(request: Request, path: str):
         """Serve the SPA index.html for all non-API routes."""
-        file_path = _safe_static_path(path)
+        file_path = _safe_static_path(static_dir, path)
         if file_path is not None:
             return FileResponse(file_path)
-        return FileResponse(_static_dir / "index.html")
+        return FileResponse(static_dir / "index.html")
+
+    return True
+
+
+if not mount_spa(app, STATIC_DIR):
+    logger.info("No dashboard bundle at %s: serving the API only", STATIC_DIR)

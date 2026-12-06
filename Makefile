@@ -20,11 +20,32 @@ TEST_DATABASE_URL := postgresql+asyncpg://fleet:fleet@localhost:$(FLEET_DB_PORT)
 # never selects the real-Fly tests, whatever the environment holds.
 UNIT_MARKERS := not integration and not postgres
 
-.PHONY: test test-pg test-integration pg-test-db migrate lint dev dev-frontend build-frontend db-up db-down db-logs install install-frontend
+# The backend runs on Python 3.11, as in the image. `python3` may be older.
+PYTHON_311 ?= python3.11
 
+# Locks are compiled with uv (https://docs.astral.sh/uv/): one resolution for
+# every platform, on Python 3.11, with hashes.
+UV ?= uv
+LOCK_FLAGS := --universal --python-version 3.11 --generate-hashes --custom-compile-command "make lock" --quiet
+
+.PHONY: test test-pg test-integration pg-test-db migrate lint dev dev-frontend build-frontend db-up db-down db-logs install install-frontend lock
+
+# Runtime and test locks, with hash checking. An existing venv on another
+# Python version is refused rather than half-upgraded.
 install:
-	python3 -m venv $(VENV)
-	$(PIP) install -r backend/requirements.txt -q
+	$(PYTHON_311) -m venv $(VENV)
+	@$(PYTHON) -c 'import sys; sys.exit(sys.version_info[:2] != (3, 11))' || { \
+		echo "backend/.venv is not Python 3.11: remove it and run make install again" >&2; exit 1; }
+	$(PIP) install --require-hashes -r backend/requirements.txt -r backend/requirements-test.txt -q
+
+# Regenerate both locks after editing backend/requirements*.in. uv keeps the
+# versions already locked; `make lock LOCK_ARGS=--upgrade` moves every package
+# to the newest version its range allows. The test lock is resolved first
+# because it holds every package; the runtime lock is then constrained to it,
+# so the image runs the versions the tests ran.
+lock:
+	cd backend && $(UV) pip compile $(LOCK_FLAGS) $(LOCK_ARGS) requirements-test.in -o requirements-test.txt
+	cd backend && $(UV) pip compile $(LOCK_FLAGS) requirements.in -c requirements-test.txt -o requirements.txt
 
 install-frontend:
 	$(NPM) install --prefix frontend

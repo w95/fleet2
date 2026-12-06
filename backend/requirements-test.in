@@ -1,0 +1,14 @@
+# Test dependencies: CI and local development install requirements.txt and
+# requirements-test.txt; the image installs requirements.txt only. Edit the
+# ranges here, then run `make lock`. Never edit the lock files by hand.
+#
+# The runtime inputs are included so that runtime and test packages are
+# resolved together: a package both need (httpx, which pytest-httpx pins to
+# a minor version) gets one version, and `make lock` then constrains
+# requirements.txt to it. The image therefore runs the versions the tests ran.
+-r requirements.in
+
+pytest>=7.4.0,<9.0.0
+pytest-asyncio>=0.23.0,<1.0.0
+aiosqlite>=0.19.0,<1.0.0
+pytest-httpx>=0.28.0,<1.0.0

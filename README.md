@@ -332,7 +332,10 @@ fleet2/
 │   ├── alembic/                   # Migrations: env.py and versions/ (0001 baseline, 0002, ...)
 │   ├── alembic.ini
 │   ├── Dockerfile                 # Production container (multi-stage, builds the dashboard)
-│   └── requirements.txt           # Python dependencies
+│   ├── requirements.in            # Runtime dependency ranges (edit these, then make lock)
+│   ├── requirements.txt           # Runtime lock with hashes: what the image installs
+│   ├── requirements-test.in       # Test dependency ranges
+│   └── requirements-test.txt      # Test lock with hashes (CI and local development)
 ├── frontend/                      # React admin dashboard
 │   ├── src/
 │   │   ├── main.tsx               # React entry point + router
@@ -571,7 +574,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `FLY_APP_NAME` | _(set by Fly)_ | Used to detect internal API URL |
 | `FLY_BROWSER_APP` | `fleet-browsers` | Fly app name for browser machines |
 | `FLY_ORG` | _(empty)_ | Fly organization slug |
-| `BROWSER_IMAGE` | `ghcr.io/steel-dev/steel-browser-api:latest` | Docker image for browsers |
+| `BROWSER_IMAGE` | `registry.fly.io/fleet/steel-browser:latest` | Image for new browser machines. The default is a tag, not a pinned image: deployments set a digest. `pool_config.browser_image` overrides it when set. See [Browser image](#browser-image). |
 | `WARM_POOL_MIN` | `5` | Machines kept running (hot) at all times |
 | `DESIRED_POOL_SIZE` | `20` | Total machines (hot + cold) to maintain |
 | `MAX_BURST_SIZE` | `5` | Max machines to create/start per cycle |
@@ -595,7 +598,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 ### Prerequisites
 - [Fly.io account](https://fly.io)
 - `flyctl` CLI installed
-- Steel Browser API image (`ghcr.io/steel-dev/steel-browser-api:latest`) accessible from Fly
+- Steel Browser API image (`ghcr.io/steel-dev/steel-browser-api`) accessible from Fly, and the digest of the version to run (see [Browser image](#browser-image))
 
 ### First-Time Setup
 
@@ -622,14 +625,14 @@ cd ..
 fly postgres create --name fleet-db --region iad --vm-size shared-cpu-2x
 fly postgres attach fleet-db --app fleet-control
 
-# 6. Set secrets
+# 6. Set secrets. BROWSER_IMAGE names a digest, never a tag: see "Browser image"
 fly secrets set --app fleet-control \
   FLY_API_TOKEN=$(fly tokens create deploy --app fleet-browsers) \
   FLY_BROWSER_APP=fleet-browsers \
   API_KEYS=your-api-key-here \
   ADMIN_TOKEN=your-admin-token \
   INTERNAL_API_TOKEN=<generate with: openssl rand -hex 32> \
-  BROWSER_IMAGE=ghcr.io/steel-dev/steel-browser-api:latest \
+  BROWSER_IMAGE=ghcr.io/steel-dev/steel-browser-api@sha256:<digest> \
   BROWSER_PROXY_DOMAIN=vibesite.app
 
 # 7. Deploy (the image builds the dashboard itself; the release command
@@ -651,6 +654,25 @@ The state-change rework (the guarded transitions, the dead watcher and destroy q
 **HTTPS on the control plane.** Every response carries `Strict-Transport-Security: max-age=31536000`. Fly's documentation says not to combine `force_https` with Flycast ("Flycast is HTTP-only"), so the proxy reaches the control plane over the private network: `BACKEND_URL = "http://fleet-control.internal:8080"` in `proxy/fly.toml`. That traffic goes machine to machine over Fly's WireGuard mesh, bypassing the Fly Proxy, and carries the internal token. The private network is IPv6 only, so the image runs `python -m app.serve`, which listens on one dual-stack socket (IPv6 and IPv4) on port 8080; uvicorn's own `--host` binds a single address family. `force_https` in `fly.toml` stays `false` until both apps run this version; turning it on is a separate change. Deploy the control plane first, then the proxy: the old proxy still reaches the new control plane over Flycast, while the new proxy could not reach the old one, which listens on IPv4 only. If `BACKEND_URL` is also set as a proxy secret, the secret wins: read it first (`fly secrets list --app fleet-proxy`), then set it to the control plane's real app name (`http://<control-app>.internal:8080`) or unset it.
 
 The worker lease goes out the same way, with no overlap: an instance of older code runs its workers without the lease. From that deploy on, a second control-plane instance is safe (see [Multiple Control-Plane Instances](#multiple-control-plane-instances)); after a deploy, check that `worker_leases` names a holder of the new version.
+
+### Browser image
+New browser machines are created from `pool_config.browser_image` when that column is set, and from `BROWSER_IMAGE` otherwise. Pin whichever one applies by digest (`name@sha256:...`). A tag such as `:latest` can be moved to a different image at any time, so machines created a minute apart could run different browsers; a digest always names the same image. The control plane logs a warning at startup when the image new machines would get is not pinned by digest. The default in `backend/app/config.py`, `registry.fly.io/fleet/steel-browser:latest`, is a tag and triggers that warning.
+
+```bash
+# The digest the tag points to now (the "Digest:" line)
+docker buildx imagetools inspect ghcr.io/steel-dev/steel-browser-api:latest
+
+fly secrets set --app fleet-control \
+  BROWSER_IMAGE=ghcr.io/steel-dev/steel-browser-api@sha256:<digest>
+```
+
+`pool_config.browser_image` is empty after the migrations and no endpoint sets it. If someone has set it, it overrides `BROWSER_IMAGE`, so it must be pinned too; set it to a digest, or to `''` to fall back to `BROWSER_IMAGE`:
+
+```sql
+UPDATE pool_config SET browser_image = 'ghcr.io/steel-dev/steel-browser-api@sha256:<digest>' WHERE id = 1;
+```
+
+A new image applies only to machines created after the change. **Existing machines keep the image they were created with**: starting and stopping a machine does not change its image, and nothing replaces running machines. They move to the new image only as they are destroyed and the replenisher creates replacements. The startup warning reflects the settings when the process started; a later change to the row is not checked until the next restart.
 
 ### Migrations
 The schema is managed by Alembic (`backend/alembic/`). `fly.toml` runs the migration runner as the release command (`[deploy] release_command = "python -m app.db.migrate"`): Fly runs it in a temporary machine with the app's secrets before the new version starts, and a non-zero exit stops the deploy with the running version untouched. Migrations must stay additive, because the previous release keeps serving while they run. The runner needs Postgres 12 or newer and refuses an older server.
@@ -739,17 +761,20 @@ DATABASE_URL=... alembic check
 # 1. Start PostgreSQL via Docker Compose
 make db-up
 
-# 2. Install Python + frontend dependencies (the backend needs Python 3.11)
+# 2. Install Python + frontend dependencies. make install creates
+#    backend/.venv with python3.11 (the version the image runs) and installs
+#    both hash-locked requirement files
 make install
 make install-frontend
 
 # 3. Create or upgrade the schema (DATABASE_URL from backend/.env); run again after pulling new migrations
 make migrate
 
-# 4. Start backend (http://localhost:8080)
+# 4. Start backend (http://localhost:8080): the API only
 make dev
 
-# 5. Start frontend dev server with HMR (http://localhost:5173)
+# 5. Start the dashboard: the Vite dev server with HMR (http://localhost:5173),
+#    which forwards API requests to the backend. Open the dashboard here.
 make dev-frontend
 
 # Run unit + stress tests (fast, no credentials, never touches Fly)
@@ -769,7 +794,10 @@ Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, 
 
 If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`).
 
-The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build.
+The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build. The image serves it from `/app/static`. A checkout has no bundle (`backend/static/` is ignored), so `make dev` serves the API only and the dashboard comes from the Vite dev server. Both images run as an unprivileged user (uid 10001) and write nothing to disk.
+
+#### Dependencies
+Python dependencies are locked with hashes. The ranges live in `backend/requirements.in` (runtime) and `backend/requirements-test.in` (tests); `make lock` compiles them with [uv](https://docs.astral.sh/uv/) into `backend/requirements.txt` and `backend/requirements-test.txt`. Never edit the lock files by hand. The image installs `requirements.txt` only, with `--require-hashes`, so it holds no test package and every build of a commit installs the same files; CI and `make install` install both. Runtime and test packages are resolved together, so a package both need gets one version and the image runs what the tests ran. `make lock` keeps the versions already locked; `make lock LOCK_ARGS=--upgrade` moves every package to the newest version its range allows. The base images in both Dockerfiles are pinned by digest too.
 
 ---
 
@@ -889,7 +917,7 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI
-`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). Deploys stay manual.
+`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite, the migrations from an empty database followed by `alembic check` (a model change without a migration fails the build), and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). The image checks run each image as built: both must run as a non-root user, the control-plane image must hold exactly the runtime lock and no test package, its release command must create the schema on a throwaway Postgres, and the server must then serve the dashboard from that database. Deploys stay manual.
 
 #### Integration Tests (4 tests — real Fly.io deployments)
 These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run. They run only with `make test-integration` (or `pytest -m integration`).
@@ -906,7 +934,7 @@ These tests create **real Fly machines**, deploy the Steel Browser image, and ex
 ### High Priority — Required for Production
 
 - [ ] **Successful Fly.io deployment** — `fly deploy` has been failing due to Depot remote builder connectivity issues. The app needs a clean deploy (try `fly deploy --local-only` or wait for Fly builder infra to stabilize).
-- [ ] **Steel Browser image on Fly** — The public image `ghcr.io/steel-dev/steel-browser-api:latest` is configured as the default. Verify it is accessible from your Fly org or push a copy to your Fly registry if needed.
+- [ ] **Steel Browser image on Fly** — The deploy instructions use the public image `ghcr.io/steel-dev/steel-browser-api`, pinned by digest (see [Browser image](#browser-image)). Verify it is accessible from your Fly org or push a copy to your Fly registry if needed.
 - [x] **Database migrations (Alembic)** — Baseline revision plus migration runner that adopts a database created by the old `create_all` startup. See [Migrations](#migrations).
 - [x] **~~End-to-end testing with real Fly Machines~~** — 4 integration tests validate the full flow (create machine → start → health check → Steel session → proxy → release → stop → destroy) against the real Fly Machines API. Run with `pytest -m integration -v`.
 - [ ] **Browser app setup** — The `fleet-browsers` Fly app needs to be created. The Steel Browser image (`ghcr.io/steel-dev/steel-browser-api:latest`) exposes a health check at `/v1/health` on port 3000.

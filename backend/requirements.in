@@ -1,0 +1,13 @@
+# Runtime dependencies of the control plane, the only packages the image
+# installs. Edit the ranges here, then run `make lock` to regenerate
+# requirements.txt (the lock, with hashes). Never edit the lock by hand.
+# Test-only packages go in requirements-test.in.
+fastapi>=0.109.0,<1.0.0
+uvicorn[standard]>=0.27.0,<1.0.0
+sqlalchemy[asyncio]>=2.0.25,<3.0.0
+asyncpg>=0.29.0,<1.0.0
+alembic>=1.13.0,<2.0.0
+httpx>=0.26.0,<1.0.0
+pydantic>=2.5.0,<3.0.0
+pydantic-settings>=2.1.0,<3.0.0
+python-multipart>=0.0.6
