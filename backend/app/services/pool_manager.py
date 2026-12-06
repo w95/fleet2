@@ -39,6 +39,7 @@ from app.services.machine_flows import (
     release_deadline,
     start_claimed,
     stop_claimed,
+    stop_confirmed,
 )
 from app.services.machine_service import MachineService
 from app.services.proxy_service import ProxyService
@@ -161,10 +162,16 @@ class ReleaseStart:
 @dataclass(frozen=True)
 class ReleaseResult:
     outcome: str
-    # COLD, STOPPING or TAKEN_OVER (machine_flows) when a stop ran; None when
-    # no machine was claimed.
+    # COLD, STOPPING, TAKEN_OVER or UNCONFIRMED (machine_flows) when a stop
+    # ran; None when no machine was claimed.
     machine: str | None = None
     status: str | None = None
+
+    @property
+    def stop_confirmed(self) -> bool | None:
+        """Whether Fly reported the machine stopped (``machine_flows.
+        stop_confirmed``); None when no stop ran."""
+        return stop_confirmed(self.machine)
 
 
 async def _rollback_on_lock_timeout(coro, message: str | None = None):
@@ -557,10 +564,11 @@ class PoolManager:
         *,
         is_leader: LeaderCheck | None = None,
     ) -> str:
-        """Phases 2 and 3 of a release: cordon, stop, poll, ``stopping →
-        cold``, all within ``deadline`` (``RELEASE_LIMIT_SECONDS`` from now
-        by default). Returns a ``machine_flows`` stop outcome; never raises
-        an ``Exception``.
+        """Phases 2 and 3 of a release: cordon, stop, poll (the stop retried
+        until Fly reports the machine stopped), ``stopping → cold``, all
+        within ``deadline`` (``RELEASE_LIMIT_SECONDS`` from now by default).
+        Returns a ``machine_flows`` stop outcome; never raises an
+        ``Exception``.
 
         ``is_leader`` is passed only by the TTL enforcer, a worker: its stops
         are sent only while this process leads (``stop_claimed``). A request
@@ -579,10 +587,11 @@ class PoolManager:
     ) -> ReleaseResult:
         """Release a session synchronously: returns once its machine is
         confirmed stopped and ``cold``, or once ``RELEASE_LIMIT_SECONDS``
-        have passed since phase 1 committed (the machine then stays
-        ``stopping`` for the dead watcher). Either way the session ended at
-        phase 1, and nothing after phase 1 raises: the result reports it
-        released."""
+        have passed since phase 1 committed, the stop having been retried
+        until then (the machine then stays ``stopping`` for the dead
+        watcher, and ``ReleaseResult.stop_confirmed`` is False). Either way
+        the session ended at phase 1, and nothing after phase 1 raises: the
+        result reports it released."""
         start = await self.begin_release(session_id, reason)
         if start.outcome != RELEASED:
             return ReleaseResult(start.outcome, status=start.status)

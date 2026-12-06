@@ -844,7 +844,7 @@ async def test_a_non_leader_creates_extends_and_releases_a_session(
     await ok(api.patch(f"/sessions/{created['id']}/extend", json={"extend_by": 60}, headers=KEY))
     released = await ok(api.delete(f"/sessions/{created['id']}", headers=KEY))
 
-    assert released == {"status": "released"}
+    assert released == {"status": "released", "stop_confirmed": True}
     assert await states_of(pg_sessions) == {"m1": "cold"}
     start = ["start_machine", "wait_for_state"] if path == "cold" else []
     assert api.rec.names == start + [

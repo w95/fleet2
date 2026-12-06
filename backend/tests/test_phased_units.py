@@ -353,16 +353,27 @@ async def test_the_start_is_not_sent_when_the_claim_was_taken_over(factory):
 # ---------------------------------------------------------------------------
 
 
+# The release limit under ``short_poll``: a stop that never confirms is
+# retried until then.
+SHORT_RELEASE_LIMIT = 2.5
+
+
 @pytest.fixture
 def short_poll(monkeypatch):
     """A 0.4s poll bound with 50ms between reads, for the stop poll of every
-    release (the bound is a default argument, so the poll is wrapped)."""
+    release (the bound is a default argument, so the poll is wrapped); a
+    release limit of ``SHORT_RELEASE_LIMIT`` with 0.5s of it kept for phase
+    3, and pauses of 50 to 200ms between failed stops."""
     original = phases.poll_until_stopped
 
     async def short(machine_svc, machine_id, seconds, **kwargs):
-        return await original(machine_svc, machine_id, 0.4, interval=0.05)
+        return await original(machine_svc, machine_id, min(seconds, 0.4), interval=0.05)
 
     monkeypatch.setattr(machine_flows, "poll_until_stopped", short)
+    monkeypatch.setattr(machine_flows, "RELEASE_LIMIT_SECONDS", SHORT_RELEASE_LIMIT)
+    monkeypatch.setattr(machine_flows, "_PHASE3_RESERVE_SECONDS", 0.5)
+    monkeypatch.setattr(machine_flows, "STOP_RETRY_PAUSE_SECONDS", 0.05)
+    monkeypatch.setattr(machine_flows, "STOP_RETRY_PAUSE_MAX_SECONDS", 0.2)
 
 
 async def assigned(factory, expires_in=600):
@@ -394,14 +405,22 @@ async def test_release_waits_for_stopped_then_marks_cold(factory, short_poll):
 
 
 async def test_release_at_the_poll_bound_leaves_the_machine_stopping(factory, short_poll):
-    """The session is released either way; the machine stays stopping for the
-    dead watcher, and is never written cold on a guess."""
+    """A stop Fly accepts but never carries out is sent again after each
+    poll, until the release's limit. The session is released either way;
+    the machine stays stopping for the dead watcher, and is never written
+    cold on a guess."""
     await assigned(factory)
     svc = flow_service(state="stopping")
+    loop = asyncio.get_running_loop()
+    began = loop.time()
 
     result = await make_pm(svc, factory).release_session("s1", "user_release")
 
+    assert loop.time() - began < SHORT_RELEASE_LIMIT + 0.5
     assert (result.outcome, result.machine) == (RELEASED, machine_flows.STOPPING)
+    assert result.stop_confirmed is False
+    # 0.4s polls in a 2s phase 2: the stop went out again after each.
+    assert svc.stop_machine.await_count >= 3
     machine_row = await row(factory, "m1")
     assert (machine_row.pool, machine_row.session_id) == (states.STOPPING, None)
     assert (await session_row(factory, "s1")).status == "released"
@@ -480,18 +499,187 @@ async def test_a_failed_cordon_still_stops_the_machine(factory, short_poll):
     assert result.machine == machine_flows.COLD
 
 
-async def test_a_failed_stop_leaves_the_machine_stopping_and_polls_nothing(
+async def test_a_stop_that_keeps_failing_is_retried_until_the_limit(factory, short_poll):
+    """Every attempt fails: the stop is sent again after a pause in which
+    the machine is only read, until the release's limit; the answer comes
+    within it, not confirmed, and the machine stays stopping."""
+    await assigned(factory)
+    svc = flow_service(state="started")
+    svc.stop_machine.side_effect = RuntimeError("stop failed")
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert loop.time() - began < SHORT_RELEASE_LIMIT + 0.5
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.STOPPING)
+    assert result.stop_confirmed is False
+    assert svc.stop_machine.await_count >= 5
+    assert svc.find_machine.await_count >= svc.stop_machine.await_count - 1
+    svc.cordon.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+def machine_that_stops(*, fail_first: int = 0, hang_first: int = 0) -> MagicMock:
+    """A Fly whose machine reads ``started`` until a stop succeeds, then
+    ``stopped``. The first ``hang_first`` stops hang, the next
+    ``fail_first`` fail."""
+    svc = flow_service()
+    state = "started"
+
+    async def stop(machine_id):
+        nonlocal state
+        attempt = svc.stop_machine.await_count
+        if attempt <= hang_first:
+            await asyncio.sleep(10)
+        if attempt <= hang_first + fail_first:
+            raise RuntimeError("stop failed")
+        state = "stopped"
+
+    async def find(machine_id):
+        return {"id": machine_id, "state": state}
+
+    svc.stop_machine.side_effect = stop
+    svc.find_machine.side_effect = find
+    return svc
+
+
+async def test_a_stop_that_fails_once_is_retried_and_confirmed(factory, short_poll):
+    await assigned(factory)
+    svc = machine_that_stops(fail_first=1)
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.COLD)
+    assert result.stop_confirmed is True
+    assert svc.stop_machine.await_count == 2
+    assert (await row(factory, "m1")).pool == states.COLD
+
+
+async def test_a_failed_stop_that_stopped_the_machine_anyway_is_not_sent_again(
     factory, short_poll
 ):
+    """The read during the pause sees the machine stopped: nothing more is
+    sent, and the stop is confirmed."""
     await assigned(factory)
-    svc = flow_service()
+    svc = flow_service(state="stopped")
+    svc.stop_machine.side_effect = RuntimeError("timed out after Fly took it")
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.COLD
+    svc.stop_machine.assert_awaited_once_with("m1")
+
+
+async def test_a_takeover_between_stop_attempts_ends_the_retries(factory, short_poll):
+    """The dead watcher (or pool stop) takes the row over after the first
+    attempt failed: the next attempt's re-check refuses, nothing more is
+    sent, and the row is left as the taker left it."""
+    await assigned(factory)
+    svc = flow_service(state="started")
+
+    async def fail_then_taken_over(machine_id):
+        await set_pool(factory, machine_id, states.DESTROY_QUEUE)
+        raise RuntimeError("stop failed")
+
+    svc.stop_machine.side_effect = fail_then_taken_over
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.TAKEN_OVER)
+    assert result.stop_confirmed is False
+    svc.stop_machine.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == states.DESTROY_QUEUE
+
+
+async def test_a_stop_that_hangs_is_cut_and_sent_again(factory, short_poll, monkeypatch):
+    """One stop request gets ``STOP_REQUEST_SECONDS``: a hung one is cut
+    off and another sent within the limit."""
+    monkeypatch.setattr(machine_flows, "STOP_REQUEST_SECONDS", 0.3)
+    await assigned(factory)
+    svc = machine_that_stops(hang_first=1)
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.COLD
+    assert svc.stop_machine.await_count == 2
+
+
+async def test_a_claim_too_old_for_another_attempt_is_not_reported_taken_over(
+    factory, short_poll, monkeypatch
+):
+    await assigned(factory)
+    svc = flow_service(state="started")
     svc.stop_machine.side_effect = RuntimeError("stop failed")
+    original = phases.claim_window
+    windows = 0
+
+    async def second_has_no_time(*args, **kwargs):
+        nonlocal windows
+        windows += 1
+        # The cordon's and the first stop's windows, then none: as for a
+        # claim past its deadline.
+        return await original(*args, **kwargs) if windows <= 2 else None
+
+    monkeypatch.setattr(phases, "claim_window", second_has_no_time)
 
     result = await make_pm(svc, factory).release_session("s1", "user_release")
 
     assert result.machine == machine_flows.STOPPING
-    svc.find_machine.assert_not_called()
+    svc.stop_machine.assert_awaited_once_with("m1")
     assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+async def test_the_enforcer_retries_a_failed_stop_while_it_leads(factory, short_poll):
+    """The TTL enforcer's stops are the same flow: a failed stop is sent
+    again, each attempt gated on leadership."""
+    await commit(
+        factory,
+        machine("m1", "assigned", session_id="s1"),
+        live_session("s1", "m1", expires_in=-5),
+    )
+    svc = machine_that_stops(fail_first=1)
+
+    ended = await ttl_enforcer.run_once(make_pm(svc, factory), factory, is_leader=lambda: True)
+
+    assert ended == ["s1"]
+    assert svc.stop_machine.await_count == 2
+    assert (await row(factory, "m1")).pool == states.COLD
+
+
+async def test_the_enforcer_stops_retrying_once_it_no_longer_leads(factory, short_poll):
+    await commit(
+        factory,
+        machine("m1", "assigned", session_id="s1"),
+        live_session("s1", "m1", expires_in=-5),
+    )
+    svc = machine_that_stops(fail_first=100)
+    leading = True
+    failing = svc.stop_machine.side_effect
+
+    async def fail_and_lose_the_lease(machine_id):
+        nonlocal leading
+        leading = False
+        await failing(machine_id)
+
+    svc.stop_machine.side_effect = fail_and_lose_the_lease
+
+    await ttl_enforcer.run_once(make_pm(svc, factory), factory, is_leader=lambda: leading)
+
+    svc.stop_machine.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+def test_the_pause_between_failed_stops_doubles_to_its_cap():
+    assert [machine_flows.stop_retry_pause(n) for n in range(1, 7)] == [0.5, 1, 2, 4, 4, 4]
+
+
+def test_stop_confirmed_follows_the_stop_outcome():
+    assert machine_flows.stop_confirmed(machine_flows.COLD) is True
+    assert machine_flows.stop_confirmed(machine_flows.UNCONFIRMED) is True
+    assert machine_flows.stop_confirmed(machine_flows.STOPPING) is False
+    assert machine_flows.stop_confirmed(machine_flows.TAKEN_OVER) is False
+    assert machine_flows.stop_confirmed(None) is None
 
 
 async def test_a_release_whose_machine_is_bound_to_another_session_sends_nothing(
@@ -628,7 +816,8 @@ async def test_delete_releases_synchronously_and_a_repeat_reports_already_ended(
     first = await api.delete("/sessions/s1", headers=KEY)
     again = await api.delete("/sessions/s1", headers=KEY)
 
-    assert first.status_code == 200 and first.json() == {"status": "released"}
+    assert first.status_code == 200
+    assert first.json() == {"status": "released", "stop_confirmed": True}
     # Already cold by the time it answered: the response waited for the stop.
     assert (await row(factory, "m1")).pool == states.COLD
     assert again.status_code == 200
@@ -643,8 +832,41 @@ async def test_delete_reports_released_when_the_poll_bound_is_reached(api, facto
 
     response = await api.delete("/sessions/s1", headers=KEY)
 
-    assert response.json() == {"status": "released"}
+    assert response.json() == {"status": "released", "stop_confirmed": False}
     assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+async def test_delete_whose_stop_keeps_failing_answers_within_the_limit_unconfirmed(
+    api, factory
+):
+    await assigned(factory)
+    api.svc.stop_machine.side_effect = RuntimeError("Fly 500")
+    api.svc.find_machine.side_effect = None
+    api.svc.find_machine.return_value = {"id": "m1", "state": "started"}
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+
+    response = await api.delete("/sessions/s1", headers=KEY)
+
+    assert loop.time() - began < SHORT_RELEASE_LIMIT + 0.5
+    assert response.status_code == 200
+    assert response.json() == {"status": "released", "stop_confirmed": False}
+    assert api.svc.stop_machine.await_count > 1
+    assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+async def test_delete_of_a_session_whose_machine_moved_on_reports_no_stop(api, factory):
+    await commit(
+        factory,
+        machine("m1", "assigned", session_id="s_other"),
+        live_session("s1", "m1"),
+        live_session("s_other", "m1", api_key="other"),
+    )
+
+    response = await api.delete("/sessions/s1", headers=KEY)
+
+    assert response.json() == {"status": "released", "stop_confirmed": None}
+    api.svc.stop_machine.assert_not_called()
 
 
 async def test_admin_delete_releases_with_the_admin_reason(api, factory):
@@ -652,7 +874,7 @@ async def test_admin_delete_releases_with_the_admin_reason(api, factory):
 
     response = await api.delete("/api/ui/sessions/s1", headers=ADMIN)
 
-    assert response.json() == {"status": "released"}
+    assert response.json() == {"status": "released", "stop_confirmed": True}
     assert (await session_row(factory, "s1")).release_reason == "admin_release"
 
 

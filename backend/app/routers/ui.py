@@ -187,8 +187,9 @@ def _admin_errors(e: Exception) -> ApiError:
 _ADMIN_REFUSALS = (MachineNotFound, WrongState, StartFailed, LockBusy, PoolPaused)
 
 # What an admin stop reports: confirmed stopped (now cold), still stopping
-# when the poll bound was reached or the stop failed (the dead watcher
-# finishes it), or taken over by another actor before a Fly call was sent.
+# when the release limit was reached with the stop, retried until then,
+# still failing or unconfirmed (the dead watcher finishes it), or taken over
+# by another actor before a Fly call was sent.
 _STOP_STATUS = {
     STOPPED_COLD: "stopped",
     STOPPING: "stopping",

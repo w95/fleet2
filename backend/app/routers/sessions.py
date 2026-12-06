@@ -98,10 +98,17 @@ def create_session_error(e: Exception) -> ApiError:
 
 def release_response(result: ReleaseResult) -> dict:
     """The answer to a release. The session is reported released whether
-    or not its machine's stop was confirmed within the poll bound."""
+    or not its machine's stop was confirmed within the release's limit;
+    ``stop_confirmed`` says which: true once Fly reported the machine
+    stopped (every connection to it is closed), false when the limit was
+    reached first or the machine was taken over (the dead watcher finishes
+    the stop; the proxy closes open connections at its next re-check), null
+    when the session's machine was no longer bound to it, so no stop was
+    sent. Added after ``status``: clients that read only ``status`` see no
+    change."""
     if result.outcome == ALREADY_ENDED:
         return {"status": "already_ended", "session_status": result.status}
-    return {"status": "released"}
+    return {"status": "released", "stop_confirmed": result.stop_confirmed}
 
 
 @router.post("", response_model=dict)
@@ -125,9 +132,10 @@ async def release_session(
     db: AsyncSession = Depends(get_db),
 ):
     """Release a session synchronously: returns once its machine is
-    confirmed stopped, or after the stop poll's bound (the machine then
-    stays ``stopping`` for the dead watcher). Takes roughly 10 to 15
-    seconds, and up to about 40."""
+    confirmed stopped, the stop retried if it fails or is not confirmed, or
+    when the release's limit is reached (``stop_confirmed`` false; the
+    machine then stays ``stopping`` for the dead watcher). Takes roughly 5
+    to 15 seconds, and never more than 45 after the session is ended."""
     pm = get_pool_manager()
     await get_owned_session(db, session_id, api_key)
     # End the read's transaction: no connection is held during the release.
