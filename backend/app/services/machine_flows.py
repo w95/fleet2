@@ -31,6 +31,12 @@ Rules they follow (see also ``app.workers.phases``):
 * A request Fly has already accepted cannot be recalled. A call sent just
   before a takeover still takes effect; the window is the gap between the
   re-check and Fly acting on the request.
+
+``start_claimed`` and ``stop_claimed`` serve API requests and workers alike.
+They take an optional ``is_leader`` check that only worker code passes
+(the replenisher's warm-up, the TTL enforcer's stops); requests pass
+nothing and the flows behave exactly as without it. See
+``app.workers.phases`` for what it does.
 """
 
 import asyncio
@@ -57,6 +63,8 @@ from app.workers.phases import (
     UNKNOWN,
     Claim,
     FlyCallFailed,
+    LeaderCheck,
+    NotLeader,
     SessionFactory,
     claim_status,
     claimed_call,
@@ -95,6 +103,7 @@ async def start_claimed(
     reason: str,
     session_id: str | None | Any = KEEP,
     write_with: Callable[[AsyncSession, TransitionResult], Awaitable[Any]] | None = None,
+    is_leader: LeaderCheck | None = None,
 ) -> Started | None:
     """Start a machine the caller claimed (``cold → starting``, committed)
     and move it to ``to_state``.
@@ -112,9 +121,11 @@ async def start_claimed(
     Raises ``FlyCallFailed`` when the start or the wait failed: the machine
     stays ``starting``. Raises ``PoolPaused`` when the pool was paused by
     phase 3 (pool stop has then queued the machine). A refused move is
-    returned, not raised: the claim was taken over.
+    returned, not raised: the claim was taken over. Raises ``NotLeader``,
+    with the machine left ``starting``, when ``is_leader`` (workers only)
+    answers False before the start or the wait.
     """
-    if not await start_and_wait(session_factory, machine_svc, claim):
+    if not await start_and_wait(session_factory, machine_svc, claim, is_leader=is_leader):
         return None
     async with session_factory() as db:
         await set_lock_timeout(db)
@@ -173,6 +184,7 @@ async def stop_claimed(
     reason: str,
     poll_seconds: float | None = None,
     deadline: float | None = None,
+    is_leader: LeaderCheck | None = None,
 ) -> str:
     """Phases 2 and 3 of a release or an admin stop, for a claim in
     ``stopping``.
@@ -204,6 +216,11 @@ async def stop_claimed(
     session is ended), so a database error in a re-check or in phase 3 is
     logged and the row is left ``stopping``. A re-check that cannot be made
     sends nothing.
+
+    ``is_leader`` is given only by a worker (the TTL enforcer), never by a
+    request. When it answers False before a cordon, a stop or a poll read,
+    nothing more is sent or read, phase 3 is not run, and the outcome is
+    ``STOPPING``: the row stays ``stopping`` for whoever leads next.
     """
     if poll_seconds is None:
         # Read at call time, not at import, so it can be patched.
@@ -212,8 +229,15 @@ async def stop_claimed(
         deadline = release_deadline()
     try:
         return await _stop_claimed(
-            session_factory, machine_svc, claim, reason, poll_seconds, deadline
+            session_factory, machine_svc, claim, reason, poll_seconds, deadline, is_leader
         )
+    except NotLeader:
+        logger.info(
+            f"Machine {claim.machine_id}: not the worker leader; nothing more "
+            f"sent, and it stays stopping until the leader's dead watcher "
+            f"reconciles it"
+        )
+        return STOPPING
     except Exception as e:
         logger.error(
             f"Stopping machine {claim.machine_id} failed: {e!r}; it stays "
@@ -223,13 +247,15 @@ async def stop_claimed(
 
 
 async def _stop_claimed(
-    session_factory, machine_svc, claim, reason, poll_seconds, deadline
+    session_factory, machine_svc, claim, reason, poll_seconds, deadline, is_leader
 ) -> str:
     machine_id = claim.machine_id
     loop = asyncio.get_running_loop()
     try:
         async with asyncio.timeout_at(deadline - _PHASE3_RESERVE_SECONDS):
-            seen = await _stop_phase_two(session_factory, machine_svc, claim, poll_seconds)
+            seen = await _stop_phase_two(
+                session_factory, machine_svc, claim, poll_seconds, is_leader
+            )
     except TimeoutError:
         logger.warning(
             f"Machine {machine_id}: the release's {RELEASE_LIMIT_SECONDS}s limit "
@@ -291,13 +317,20 @@ async def _mark_cold(session_factory, claim, reason, left) -> str:
     return COLD
 
 
-async def _stop_phase_two(session_factory, machine_svc, claim, poll_seconds) -> str:
+async def _stop_phase_two(
+    session_factory, machine_svc, claim, poll_seconds, is_leader
+) -> str:
     """Cordon, stop, poll. Returns ``STOPPED`` (the poll's outcome) when Fly
-    reported the machine stopped, else ``STOPPING`` or ``TAKEN_OVER``."""
+    reported the machine stopped, else ``STOPPING`` or ``TAKEN_OVER``.
+    ``NotLeader`` propagates: it is not a failed cordon, so no stop
+    follows it."""
     machine_id = claim.machine_id
     try:
         if not await claimed_call(
-            session_factory, claim, lambda: machine_svc.cordon(machine_id)
+            session_factory,
+            claim,
+            lambda: machine_svc.cordon(machine_id),
+            is_leader=is_leader,
         ):
             logger.warning(f"Machine {machine_id} was taken over before the cordon; nothing sent")
             return TAKEN_OVER
@@ -307,7 +340,10 @@ async def _stop_phase_two(session_factory, machine_svc, claim, poll_seconds) -> 
 
     try:
         if not await claimed_call(
-            session_factory, claim, lambda: machine_svc.stop_machine(machine_id)
+            session_factory,
+            claim,
+            lambda: machine_svc.stop_machine(machine_id),
+            is_leader=is_leader,
         ):
             logger.warning(f"Machine {machine_id} was taken over before the stop; not stopping it")
             return TAKEN_OVER
@@ -318,7 +354,9 @@ async def _stop_phase_two(session_factory, machine_svc, claim, poll_seconds) -> 
         )
         return STOPPING
 
-    seen = await poll_until_stopped(machine_svc, machine_id, poll_seconds)
+    seen = await poll_until_stopped(
+        machine_svc, machine_id, poll_seconds, is_leader=is_leader
+    )
     if seen.outcome != STOPPED:
         # Not confirmed in time, or gone from Fly: either way not a stop.
         logger.warning(

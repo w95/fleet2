@@ -39,6 +39,18 @@ queues it for destroy past its deadline.
 Warming a machine (``warm_up``): ``cold → starting`` under the shared lock,
 committed; then ``machine_flows.start_claimed`` with ``hot`` as the target,
 the helper session cold starts use too.
+
+Leadership (``app.workers.leader``): the loop runs a cycle only while this
+process leads, with a check bound to the epoch the cycle began in, so a cycle
+that outlives a lapse stops even if leadership is regained: the pool it
+counted may since have been filled by another process. Within a cycle,
+``is_leader`` is asked before each machine is
+created or claimed for warm-up, and immediately before every Fly call: the
+create, the boot wait, the stop, each poll read, the ``DOMAIN`` update, the
+start and the wait after it. When it answers False the cycle stops with
+``NotLeader`` and leaves rows as they are: a machine being set up stays
+``provisioning``, one being warmed stays ``starting``, for the leader's dead
+watcher past the deadline.
 """
 
 import asyncio
@@ -68,11 +80,15 @@ from app.workers.phases import (
     STOPPED,
     Claim,
     FlyCallFailed,
+    LeaderCheck,
+    Leadership,
+    NotLeader,
     SessionFactory,
     bounded_fly,
     claim_window,
     claimed_call,
     poll_until_stopped,
+    require_leader,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,6 +120,8 @@ async def create_machine(
     machine_svc: MachineService,
     region: str,
     image: str,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> str:
     """Create, register and set up one machine. See the module docstring.
 
@@ -113,10 +131,13 @@ async def create_machine(
     queues the machine for destroy.
 
     The Fly create raising propagates (the caller stops creating this
-    cycle). A database error propagates too.
+    cycle). A database error propagates too. ``NotLeader`` propagates when
+    ``is_leader`` answers False before a Fly call: before the create nothing
+    has happened; after it the row stays ``provisioning``.
     """
     if await _paused(session_factory):
         return PAUSED
+    require_leader(is_leader)
     result = await machine_svc.create_machine(
         region=region, image=image, name=f"browser-{uuid.uuid4().hex[:8]}"
     )
@@ -164,7 +185,14 @@ async def create_machine(
 
     claim = Claim(fly_id, states.PROVISIONING, 0)
     try:
-        done = await _set_up(session_factory, machine_svc, claim, result)
+        done = await _set_up(session_factory, machine_svc, claim, result, is_leader)
+    except NotLeader:
+        logger.warning(
+            f"Setting up machine {fly_id} stopped: not the worker leader; it "
+            f"stays provisioning until the leader's dead watcher queues it "
+            f"for destroy"
+        )
+        raise
     except FlyCallFailed as e:
         logger.error(
             f"Setting up machine {fly_id} failed: {e}; it stays provisioning "
@@ -201,40 +229,54 @@ async def _set_up(
     machine_svc: MachineService,
     claim: Claim,
     created: dict,
+    is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Phase 2 of a creation. True once the machine is stopped, has its
     DOMAIN and Fly has reported it stopped after the last mutation. False
     when the claim was taken over or the stop was not confirmed. A failed
-    Fly mutation raises ``FlyCallFailed``."""
+    Fly mutation raises ``FlyCallFailed``; ``is_leader`` answering False
+    before any Fly call raises ``NotLeader`` (the boot wait's handler does
+    not catch it, so no stop follows)."""
     fly_id = claim.machine_id
     loop = get_running_loop()
 
     # Advisory, deliberately: one of the two best-effort steps (the other is
     # a release's cordon). A read, whose outcome is not trusted: the stop is
     # sent either way, and a failure here leaves nothing to recover.
-    end = await claim_window(session_factory, claim, BOOT_WAIT_SECONDS + 5)
+    end = await claim_window(
+        session_factory, claim, BOOT_WAIT_SECONDS + 5, is_leader=is_leader
+    )
     if end is None:
         return _taken_over(fly_id, "before the stop")
     wait = min(BOOT_WAIT_SECONDS, int(end - loop.time()) - 5)
     if wait >= 1:
         try:
             await bounded_fly(
-                end, lambda: machine_svc.wait_for_state(fly_id, "started", timeout=wait)
+                end,
+                lambda: machine_svc.wait_for_state(fly_id, "started", timeout=wait),
+                is_leader=is_leader,
             )
         except FlyCallFailed as e:
             logger.info(f"Machine {fly_id}: boot not confirmed ({e}); stopping it anyway")
 
     if not await claimed_call(
-        session_factory, claim, lambda: machine_svc.stop_machine(fly_id)
+        session_factory,
+        claim,
+        lambda: machine_svc.stop_machine(fly_id),
+        is_leader=is_leader,
     ):
         return _taken_over(fly_id, "before the stop")
 
     # Between two mutations: the poll ends with the claim's window, since
     # the update after it could not be sent any later.
-    end = await claim_window(session_factory, claim, STOP_POLL_SECONDS)
+    end = await claim_window(
+        session_factory, claim, STOP_POLL_SECONDS, is_leader=is_leader
+    )
     if end is None:
         return _taken_over(fly_id, "after the stop")
-    seen = await poll_until_stopped(machine_svc, fly_id, end - loop.time())
+    seen = await poll_until_stopped(
+        machine_svc, fly_id, end - loop.time(), is_leader=is_leader
+    )
     if seen.outcome != STOPPED:
         logger.warning(
             f"Machine {fly_id}: stop not confirmed ({seen.outcome}, Fly last "
@@ -251,15 +293,20 @@ async def _set_up(
             session_factory,
             claim,
             lambda: machine_svc.update_machine(fly_id, config, skip_launch=True),
+            is_leader=is_leader,
         ):
             return _taken_over(fly_id, "before the DOMAIN update")
 
     # cold means confirmed stopped after the last mutation: the update is
     # sent with skip_launch, and this read checks Fly kept it stopped.
-    end = await claim_window(session_factory, claim, CONFIRM_STOPPED_SECONDS)
+    end = await claim_window(
+        session_factory, claim, CONFIRM_STOPPED_SECONDS, is_leader=is_leader
+    )
     if end is None:
         return _taken_over(fly_id, "before its stop was confirmed")
-    seen = await poll_until_stopped(machine_svc, fly_id, end - loop.time())
+    seen = await poll_until_stopped(
+        machine_svc, fly_id, end - loop.time(), is_leader=is_leader
+    )
     if seen.outcome != STOPPED:
         logger.warning(
             f"Machine {fly_id} is not stopped after its set-up: Fly said "
@@ -275,10 +322,18 @@ def _taken_over(machine_id: str, when: str) -> bool:
     return False
 
 
-async def warm_up(session_factory: SessionFactory, machine_svc: MachineService) -> str:
+async def warm_up(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> str:
     """Claim one cold machine and make it hot. A failed start raises
     ``FlyCallFailed`` and leaves the machine ``starting``; a database error
-    propagates."""
+    propagates. ``is_leader`` is asked before the claim, and before the
+    start and the wait; answering False raises ``NotLeader``, with nothing
+    claimed, or with the claimed machine left ``starting``."""
+    require_leader(is_leader)
     async with session_factory() as db:
         await set_lock_timeout(db)
         if await allocation_paused(db):
@@ -298,9 +353,17 @@ async def warm_up(session_factory: SessionFactory, machine_svc: MachineService) 
             claim,
             states.HOT,
             reason="replenisher_warm",
+            is_leader=is_leader,
         )
     except PoolPaused:
         return PAUSED
+    except NotLeader:
+        logger.warning(
+            f"Warming machine {claim.machine_id} stopped: not the worker "
+            f"leader; it stays starting until the leader's dead watcher "
+            f"reconciles it"
+        )
+        raise
     if started is None or not started.result.applied:
         logger.warning(f"Machine {claim.machine_id} was taken over while warming")
         return INCOMPLETE
@@ -337,10 +400,17 @@ async def _warm_counts(session_factory: SessionFactory) -> tuple[int, int]:
 
 
 async def run_once(
-    machine_svc: MachineService, session_factory: SessionFactory | None = None
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> None:
     """One cycle: create machines up to the desired size, then warm cold
-    machines up to the warm minimum, one at a time."""
+    machines up to the warm minimum, one at a time.
+
+    ``is_leader`` (the loop passes it) is asked before every step that
+    leads to a Fly call and before every Fly call; when it answers False
+    the cycle stops at once and ``NotLeader`` propagates."""
     session_factory = session_factory or async_session_factory
 
     # Plain values only: a rollback expires the ORM objects it loaded.
@@ -364,7 +434,11 @@ async def run_once(
     machines_needed = desired_size - total
     for _ in range(min(machines_needed, max_burst)):
         try:
-            outcome = await create_machine(session_factory, machine_svc, region, image)
+            outcome = await create_machine(
+                session_factory, machine_svc, region, image, is_leader=is_leader
+            )
+        except NotLeader:
+            raise
         except Exception as e:
             logger.error(f"Failed to create machine: {e!r}")
             break
@@ -383,7 +457,9 @@ async def run_once(
         if warm >= warm_min or cold == 0:
             break
         try:
-            outcome = await warm_up(session_factory, machine_svc)
+            outcome = await warm_up(session_factory, machine_svc, is_leader=is_leader)
+        except NotLeader:
+            raise
         except FlyCallFailed as e:
             logger.error(
                 f"Failed to start cold machine: {e}; it stays starting for the dead watcher"
@@ -398,18 +474,28 @@ async def run_once(
 
 
 async def replenisher_loop(
-    machine_svc: MachineService, session_factory: SessionFactory | None = None
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    leadership: Leadership,
 ) -> None:
-    """Background loop: one cycle every ``INTERVAL_SECONDS``.
+    """Background loop: one cycle every ``INTERVAL_SECONDS``, run only when
+    ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
+    The cycle asks that check before every Fly call; it fails from the first
+    lapse in leadership on, so a cycle never resumes after one.
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each cycle.
     """
     while True:
-        try:
-            await run_once(machine_svc, session_factory)
-        except Exception as e:
-            logger.error(f"Replenisher error: {e!r}")
+        is_leader = leadership.begin_cycle()
+        if is_leader is not None:
+            try:
+                await run_once(machine_svc, session_factory, is_leader=is_leader)
+            except NotLeader:
+                logger.info("Replenisher cycle stopped: not the worker leader")
+            except Exception as e:
+                logger.error(f"Replenisher error: {e!r}")
 
         await asyncio.sleep(INTERVAL_SECONDS)
 

@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from app.db.engine import dispose_within, track_connections
 from app.db.migrate import migrate
 from app.db.models import Base, PoolConfig
 from tests.pg.safety import (
@@ -99,11 +100,14 @@ async def _reset_database(engine: AsyncEngine, url: URL) -> None:
 async def pg_engine(pg_url: URL) -> AsyncIterator[AsyncEngine]:
     """Engine on a freshly emptied test database, pooled like the app's."""
     engine = create_async_engine(pg_url, echo=False, pool_size=10, max_overflow=20)
+    track_connections(engine)
     try:
         await _reset_database(engine, pg_url)
         yield engine
     finally:
-        await engine.dispose()
+        # Bounded, so a connection whose server side has gone but whose
+        # socket never closes cannot hold the run (see dispose_within).
+        await dispose_within(engine)
 
 
 @pytest.fixture

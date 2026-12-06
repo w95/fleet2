@@ -50,6 +50,7 @@ from tests.worker_support import (
     sessions_for,
     transitions,
 )
+from tests.leader_support import AlwaysLeads
 
 NOW = datetime(2026, 1, 1, 12, 0, 0)
 
@@ -582,7 +583,7 @@ async def test_the_loop_runs_passes_with_the_factory_it_is_given(factory, monkey
     monkeypatch.setattr(dead_watcher, "asyncio", SimpleNamespace(sleep=sleep))
 
     with pytest.raises(_BreakLoop):
-        await dead_watcher.dead_watcher_loop(fly_service([]), factory)
+        await dead_watcher.dead_watcher_loop(fly_service([]), factory, leadership=AlwaysLeads())
 
     assert sleeps == [dead_watcher.INTERVAL_SECONDS]
     assert (await row(factory, "m1")).pool == "destroyed"

@@ -20,6 +20,11 @@ its deadline the dead watcher requeues it with a fresh timestamp, which puts
 it at the back of the queue, so one machine that cannot be deleted never
 holds up the rest. Every lock wait is bounded; a step that runs out is
 skipped for this pass.
+
+Leadership (``app.workers.leader``): the loop runs a step only while this
+process leads, with a check bound to the epoch the step began in; the step asks ``is_leader`` again before the pop and
+immediately before the delete. A delete not sent for that reason leaves the
+row ``destroying`` for the leader's dead watcher.
 """
 
 import asyncio
@@ -40,7 +45,14 @@ from app.db.operations import (
     update_session_status,
 )
 from app.services.machine_service import MachineService
-from app.workers.phases import SessionFactory, fly_phase
+from app.workers.phases import (
+    LeaderCheck,
+    Leadership,
+    NotLeader,
+    SessionFactory,
+    fly_phase,
+    require_leader,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,11 +116,20 @@ async def _finalise(
 
 
 async def process_one(
-    machine_svc: MachineService, session_factory: SessionFactory | None = None
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> str | None:
     """Destroy the machine at the head of the queue. Returns its ID, or None
-    when the queue is empty."""
+    when the queue is empty.
+
+    With ``is_leader`` given (the loop passes it), ``NotLeader`` is raised
+    before the pop, with nothing claimed, when it answers False. If it
+    answers False after the pop, immediately before the delete, nothing is
+    sent and the machine's ID is returned, the row left ``destroying``."""
     session_factory = session_factory or async_session_factory
+    require_leader(is_leader)
 
     # Phase 1: claim. The pop skips locked rows, so it never waits.
     async with session_factory() as db:
@@ -128,7 +149,15 @@ async def process_one(
             states.DESTROYING,
             generation,
             lambda: machine_svc.destroy_machine(machine_id),
+            is_leader=is_leader,
         )
+    except NotLeader:
+        logger.warning(
+            f"Machine {machine_id}: not the worker leader, so the delete was "
+            f"not sent; it stays destroying until the leader's dead watcher "
+            f"requeues it"
+        )
+        return machine_id
     except Exception as e:
         logger.error(
             f"Failed to destroy machine {machine_id} via API: {e!r}; "
@@ -159,17 +188,27 @@ async def process_one(
 
 
 async def destroy_processor_loop(
-    machine_svc: MachineService, session_factory: SessionFactory | None = None
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    leadership: Leadership,
 ) -> None:
-    """Background loop: one machine every ``INTERVAL_SECONDS``.
+    """Background loop: one machine every ``INTERVAL_SECONDS``, only when
+    ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at the top
+    of the step; the step asks that check again before the pop and the
+    delete.
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each step.
     """
     while True:
-        try:
-            await process_one(machine_svc, session_factory)
-        except Exception as e:
-            logger.error(f"Destroy processor error: {e}")
+        is_leader = leadership.begin_cycle()
+        if is_leader is not None:
+            try:
+                await process_one(machine_svc, session_factory, is_leader=is_leader)
+            except NotLeader:
+                logger.info("Destroy processor step skipped: not the worker leader")
+            except Exception as e:
+                logger.error(f"Destroy processor error: {e}")
 
         await asyncio.sleep(INTERVAL_SECONDS)

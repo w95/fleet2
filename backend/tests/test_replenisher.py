@@ -18,6 +18,7 @@ from app.db.operations import (
     list_machines,
     upsert_pool_config,
 )
+from tests.leader_support import AlwaysLeads
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +98,7 @@ async def _run_replenisher_once(session_factory, machine_svc):
     with patch("app.workers.replenisher.async_session_factory", session_factory):
         with patch("app.workers.replenisher.asyncio.sleep", side_effect=_mock_sleep):
             try:
-                await replenisher_loop(machine_svc)
+                await replenisher_loop(machine_svc, leadership=AlwaysLeads())
             except _BreakLoop:
                 pass
 

@@ -54,6 +54,16 @@ Rules every repair follows:
   state; the next pass past the deadline decides from what Fly reports.
   ``stopping`` is bounded in total: after ``STOPPING_LIMIT_SECONDS`` without
   a confirmed stop the machine is queued for destroy.
+
+Leadership (``app.workers.leader``): the loop runs a pass only while this
+process leads, with a check bound to the epoch the pass began in. Within a
+pass the check is asked before each step (each unbound session ended, the
+snapshot, each queued job before its first read) and immediately before
+every Fly call (the list, each read by ID, each stop), and before each
+repair and each adoption is written; once it fails, after any lapse, the
+pass sends nothing more and writes no new repair. A stop repair whose claim
+committed just before leadership ended leaves the row ``stopping`` for the
+leader's dead watcher.
 """
 
 import asyncio
@@ -87,9 +97,13 @@ from app.db.operations import (
 from app.services.machine_service import MachineService
 from app.workers.phases import (
     DEADLINE_SECONDS,
+    LeaderCheck,
+    Leadership,
+    NotLeader,
     SessionFactory,
     confirm,
     fly_phase,
+    require_leader,
     run_bounded,
 )
 
@@ -406,11 +420,18 @@ async def apply_repair(
     machine_svc: MachineService,
     snapshot: MachineSnapshot,
     repair: Repair,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Claim and commit the repair in its own transaction; then, for a stop,
     run the Fly phase with no transaction open. Returns whether the claim
     applied.
+
+    ``is_leader`` is asked before the repair is written (``NotLeader``,
+    nothing written) and, for a stop, again immediately before the Fly call
+    (nothing sent; the row stays ``stopping`` and True is returned).
     """
+    require_leader(is_leader)
     try:
         async with session_factory() as db:
             await set_lock_timeout(db)
@@ -447,6 +468,13 @@ async def apply_repair(
                 states.STOPPING,
                 generation,
                 lambda: machine_svc.stop_machine(snapshot.id),
+                is_leader=is_leader,
+            )
+        except NotLeader:
+            logger.warning(
+                f"Machine {snapshot.id}: not the worker leader, so the stop was "
+                f"not sent; it stays stopping until the leader's dead watcher "
+                f"reconciles it"
             )
         except Exception as e:
             # The row stays stopping; a later pass decides from Fly.
@@ -483,17 +511,22 @@ async def reconcile(
     snapshot: MachineSnapshot,
     listed: dict | None,
     now: datetime,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Repair one row if the list nominates it and a fresh read by ID
     confirms it. Returns whether a repair was applied.
 
     Only a 404 means gone. A read that fails, runs out of time or returns
     something that is not this machine skips the row for this pass.
+    ``NotLeader`` propagates: the read was not made.
     """
     if not nominated(snapshot, listed, now):
         return False
     try:
-        fresh = await confirm(machine_svc, snapshot.id)
+        fresh = await confirm(machine_svc, snapshot.id, is_leader=is_leader)
+    except NotLeader:
+        raise
     except Exception as e:
         logger.warning(
             f"Could not read machine {snapshot.id} from Fly ({e!r}); "
@@ -508,7 +541,9 @@ async def reconcile(
             f"read {(fresh or {}).get('state', 'missing')}); nothing to do"
         )
         return False
-    return await apply_repair(session_factory, machine_svc, snapshot, repair)
+    return await apply_repair(
+        session_factory, machine_svc, snapshot, repair, is_leader=is_leader
+    )
 
 
 # --- Orphans ---
@@ -652,12 +687,19 @@ async def adopt_if_confirmed(
     listed: dict,
     known_ids: set[str],
     now: datetime,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> str | None:
     """Adopt an orphan the list nominated, if a fresh read by ID confirms
     it: Fly must return a live machine that is still an orphan candidate. A
     404, a failed or unusable read, or a machine now going away means skip.
-    Reads only; never asks Fly to change anything."""
+    Reads only; never asks Fly to change anything. ``is_leader`` is asked
+    before the database pre-read, before the read by ID and before the
+    adoption is written; ``NotLeader`` propagates, with nothing adopted."""
     machine_id = listed["id"]
+    # A queued job that has not started does not start once leadership is
+    # gone, not even its database read.
+    require_leader(is_leader)
     # What the database holds before the read: a tombstone may be revived
     # only if it is still the one this read was made against, so a delete
     # that completes after the read is not undone.
@@ -667,7 +709,9 @@ async def adopt_if_confirmed(
     if before is not None and before[0] != states.DESTROYED:
         return None  # it has a live row now: not an orphan
     try:
-        fresh = await confirm(machine_svc, machine_id)
+        fresh = await confirm(machine_svc, machine_id, is_leader=is_leader)
+    except NotLeader:
+        raise
     except Exception as e:
         logger.warning(
             f"Could not read orphan {machine_id} from Fly ({e!r}); skipped this pass"
@@ -676,6 +720,7 @@ async def adopt_if_confirmed(
     if fresh is None or not orphan_candidate(fresh, known_ids, now):
         logger.info(f"Orphan {machine_id} not confirmed by a fresh read; skipped")
         return None
+    require_leader(is_leader)
     try:
         outcome = await adopt_orphan(
             session_factory,
@@ -740,15 +785,21 @@ async def end_unbound_session(session_factory: SessionFactory, session_id: str) 
     return True
 
 
-async def sweep_unbound_sessions(session_factory: SessionFactory) -> list[str]:
+async def sweep_unbound_sessions(
+    session_factory: SessionFactory, *, is_leader: LeaderCheck | None = None
+) -> list[str]:
     """End every live session whose machine is not bound to it exactly.
     Returns the IDs ended. A session whose row another transaction holds is
-    skipped for this pass, without waiting."""
+    skipped for this pass, without waiting. ``is_leader`` is asked before the
+    candidates are read and before each session is ended; ``NotLeader``
+    propagates, with the sessions not yet reached left as they are."""
+    require_leader(is_leader)
     async with session_factory() as db:
         candidates = await unbound_live_session_ids(db)
         await db.rollback()
     ended = []
     for session_id in candidates:
+        require_leader(is_leader)
         try:
             if await end_unbound_session(session_factory, session_id):
                 ended.append(session_id)
@@ -788,20 +839,31 @@ async def take_snapshot(
 
 
 async def run_once(
-    machine_svc: MachineService, session_factory: SessionFactory | None = None
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    is_leader: LeaderCheck | None = None,
 ) -> None:
     """One reconciliation pass. No transaction is open during a Fly call, and
-    nothing is changed on the strength of the list alone."""
+    nothing is changed on the strength of the list alone.
+
+    With ``is_leader`` given (the loop passes it), ``NotLeader`` is raised
+    instead of listing when it answers False, and every later Fly call of
+    the pass is gated on it too."""
     session_factory = session_factory or async_session_factory
 
     try:
-        await sweep_unbound_sessions(session_factory)
+        await sweep_unbound_sessions(session_factory, is_leader=is_leader)
+    except NotLeader:
+        raise
     except Exception as e:
         # The sweep never holds up the machine repairs.
         logger.error(f"Sweep of unbound live sessions failed: {e!r}")
 
+    require_leader(is_leader)
     snapshots, now = await take_snapshot(session_factory)
 
+    require_leader(is_leader)
     try:
         fly_machines = await machine_svc.list_machines()
     except Exception as e:
@@ -824,13 +886,32 @@ async def run_once(
         if m["id"] not in orphans and orphan_candidate(m, known_ids, wall_now):
             orphans[m["id"]] = m
     jobs = [
-        (machine_id, _bind(adopt_if_confirmed, session_factory, machine_svc, m, known_ids, wall_now))
+        (
+            machine_id,
+            _bind(
+                adopt_if_confirmed,
+                session_factory,
+                machine_svc,
+                m,
+                known_ids,
+                wall_now,
+                is_leader=is_leader,
+            ),
+        )
         for machine_id, m in orphans.items()
     ]
     jobs += [
         (
             snapshot.id,
-            _bind(reconcile, session_factory, machine_svc, snapshot, listed.get(snapshot.id), now),
+            _bind(
+                reconcile,
+                session_factory,
+                machine_svc,
+                snapshot,
+                listed.get(snapshot.id),
+                now,
+                is_leader=is_leader,
+            ),
         )
         # reconcile returns at once, with no read, for rows the list does
         # not nominate.
@@ -839,23 +920,33 @@ async def run_once(
     await run_bounded(jobs)
 
 
-def _bind(fn, *args):
-    """A job for ``run_bounded``: ``fn(*args)`` when awaited."""
-    return lambda: fn(*args)
+def _bind(fn, *args, **kwargs):
+    """A job for ``run_bounded``: ``fn(*args, **kwargs)`` when awaited."""
+    return lambda: fn(*args, **kwargs)
 
 
 async def dead_watcher_loop(
-    machine_svc: MachineService, session_factory: SessionFactory | None = None
+    machine_svc: MachineService,
+    session_factory: SessionFactory | None = None,
+    *,
+    leadership: Leadership,
 ) -> None:
-    """Background loop: one pass every ``INTERVAL_SECONDS``.
+    """Background loop: one pass every ``INTERVAL_SECONDS``, run only when
+    ``leadership.begin_cycle()`` (``LeaderLease``) gives a check at its top.
+    The pass asks that check before every step and every Fly call; it fails
+    from the first lapse in leadership on.
 
     ``session_factory`` defaults to the application's
     ``async_session_factory``, looked up at each pass.
     """
     while True:
-        try:
-            await run_once(machine_svc, session_factory)
-        except Exception as e:
-            logger.error(f"Dead watcher error: {e}")
+        is_leader = leadership.begin_cycle()
+        if is_leader is not None:
+            try:
+                await run_once(machine_svc, session_factory, is_leader=is_leader)
+            except NotLeader:
+                logger.info("Dead watcher pass stopped: not the worker leader")
+            except Exception as e:
+                logger.error(f"Dead watcher error: {e}")
 
         await asyncio.sleep(INTERVAL_SECONDS)

@@ -32,6 +32,7 @@ from tests.pg.helpers import (
     make_machine,
     wait_until_blocked,
 )
+from tests.leader_support import AlwaysLeads
 
 ADMIN = {"Authorization": "Bearer admin-secret"}
 
@@ -168,7 +169,7 @@ async def test_dead_watcher_and_pool_stop_do_not_deadlock(
     async def watch() -> None:
         with pytest.raises(_BreakLoop):
             await dead_watcher.dead_watcher_loop(
-                svc, _recording_factory(pg_sessions, watcher_pids)
+                svc, _recording_factory(pg_sessions, watcher_pids), leadership=AlwaysLeads()
             )
 
     caplog.set_level(logging.ERROR)

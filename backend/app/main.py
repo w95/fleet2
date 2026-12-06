@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
-from app.db.engine import engine
+from app.db.engine import dispose_within, engine
 from app.models.api import HealthResponse
 from app.routers import analytics, internal, pool, sessions, ui
 from app.services.machine_service import MachineService
@@ -22,6 +22,7 @@ from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
 from app.workers.dead_watcher import dead_watcher_loop
 from app.workers.destroy_processor import destroy_processor_loop
+from app.workers.leader import LeaderLease
 from app.workers.replenisher import replenisher_loop
 from app.workers.ttl_enforcer import ttl_enforcer_loop
 
@@ -31,13 +32,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Background task references
-_background_tasks: list[asyncio.Task] = []
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan: startup and shutdown."""
+    """Application lifespan: startup and shutdown.
+
+    Shutdown runs in ``finally``, so it also runs when startup fails part-way
+    or an exception is thrown through the lifespan: worker cycles stop being
+    admitted, the workers are cancelled and joined, and the lease is released
+    if this process still holds it.
+    """
     logger.info("Starting Fleet control plane...")
 
     if not settings.session_routing_configured:
@@ -69,38 +73,61 @@ async def lifespan(app: FastAPI):
     app.state.proxy_svc = proxy_svc
     app.state.pool_mgr = pool_mgr
 
-    # Start background workers
-    _background_tasks.extend(
-        [
+    # Worker leadership: only the process holding the lease runs worker
+    # cycles; every instance serves the API.
+    lease = LeaderLease()
+    app.state.worker_lease = lease
+    workers: list[asyncio.Task] = []
+    try:
+        # The first attempt is made here (bounded, never raises), so a lone
+        # instance leads from the start.
+        await lease.start()
+
+        # Each worker idles while this process does not lead. Each task is
+        # added to the list as soon as it exists, so shutdown cancels it
+        # whatever happens next.
+        workers.append(
             asyncio.create_task(
-                ttl_enforcer_loop(machine_svc, session_svc, proxy_svc),
+                ttl_enforcer_loop(machine_svc, session_svc, proxy_svc, leadership=lease),
                 name="ttl_enforcer",
-            ),
+            )
+        )
+        workers.append(
             asyncio.create_task(
-                replenisher_loop(machine_svc), name="replenisher"
-            ),
+                replenisher_loop(machine_svc, leadership=lease), name="replenisher"
+            )
+        )
+        workers.append(
             asyncio.create_task(
-                destroy_processor_loop(machine_svc), name="destroy_processor"
-            ),
+                destroy_processor_loop(machine_svc, leadership=lease),
+                name="destroy_processor",
+            )
+        )
+        workers.append(
             asyncio.create_task(
-                dead_watcher_loop(machine_svc), name="dead_watcher"
-            ),
-        ]
-    )
-    logger.info("Background workers started")
+                dead_watcher_loop(machine_svc, leadership=lease), name="dead_watcher"
+            )
+        )
+        logger.info(
+            f"Background workers started (worker lease holder ID {lease.holder})"
+        )
 
-    yield
+        yield
+    finally:
+        # Stop admitting worker cycles, cancel and join the workers, then
+        # release the lease if this process still holds it.
+        logger.info("Shutting down Fleet control plane...")
+        lease.stop_admitting()
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await lease.stop()
 
-    # Shutdown
-    logger.info("Shutting down Fleet control plane...")
-    for task in _background_tasks:
-        task.cancel()
-    await asyncio.gather(*_background_tasks, return_exceptions=True)
-    _background_tasks.clear()
-
-    await http_client.aclose()
-    await engine.dispose()
-    logger.info("Shutdown complete")
+        await http_client.aclose()
+        # Bounded: a pooled connection whose server is gone but whose socket
+        # never closes would otherwise hold shutdown for ever.
+        await dispose_within(engine)
+        logger.info("Shutdown complete")
 
 
 app = FastAPI(

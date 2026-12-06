@@ -34,7 +34,7 @@ from datetime import datetime, timedelta
 from math import ceil
 from typing import Any, NamedTuple
 
-from sqlalchemy import DateTime, case, func, or_, select, text, update
+from sqlalchemy import DateTime, case, delete, func, literal, or_, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,6 +52,7 @@ from app.db.models import (
     PoolEvent,
     Session,
     SessionExtension,
+    WorkerLease,
 )
 
 
@@ -86,6 +87,34 @@ def _utc_now_postgresql(element, compiler, **kw):
 def _utc_now_sqlite(element, compiler, **kw):
     # %f gives milliseconds; pad to the six digits SQLAlchemy writes.
     return "(strftime('%Y-%m-%d %H:%M:%f', 'now') || '000')"
+
+
+class utc_now_plus(FunctionElement):
+    """``utc_now()`` plus a whole number of seconds, on the database clock, in
+    the same form as ``utc_now`` so the two compare directly. Takes one
+    argument, the seconds, as a SQL expression (``literal(30)``): a bound
+    value, so the compiled statement can be cached for any number.
+    """
+
+    type = DateTime()
+    inherit_cache = True
+    name = "utc_now_plus"
+
+
+@compiles(utc_now_plus, "postgresql")
+def _utc_now_plus_postgresql(element, compiler, **kw):
+    seconds = compiler.process(element.clauses, **kw)
+    return f"(timezone('UTC', clock_timestamp()) + ({seconds}) * interval '1 second')"
+
+
+@compiles(utc_now_plus, "sqlite")
+def _utc_now_plus_sqlite(element, compiler, **kw):
+    seconds = compiler.process(element.clauses, **kw)
+    # A modifier such as '+30 seconds' (or '-5 seconds').
+    return (
+        "(strftime('%Y-%m-%d %H:%M:%f', 'now', "
+        f"printf('%+d seconds', CAST(({seconds}) AS INTEGER))) || '000')"
+    )
 
 
 async def db_utc_now(db: AsyncSession) -> datetime:
@@ -123,6 +152,17 @@ async def set_lock_timeout(db: AsyncSession, timeout: str = LOCK_TIMEOUT) -> Non
     """
     if _dialect(db) == "postgresql":
         await db.execute(text(f"SET LOCAL lock_timeout = '{timeout}'"))
+
+
+async def set_idle_in_transaction_timeout(db: AsyncSession, timeout: str) -> None:
+    """End the session on the server if the current transaction sits idle
+    for ``timeout`` (``SET LOCAL``), on Postgres; nothing on SQLite. A client
+    that disappears between a statement and its commit then cannot keep the
+    rows it locked: the server rolls the transaction back."""
+    if _dialect(db) == "postgresql":
+        await db.execute(
+            text(f"SET LOCAL idle_in_transaction_session_timeout = '{timeout}'")
+        )
 
 
 def is_lock_timeout(exc: BaseException) -> bool:
@@ -1130,3 +1170,72 @@ async def upsert_pool_config(db: AsyncSession, **kwargs) -> PoolConfig:
             setattr(config, k, v)
     await db.flush()
     return config
+
+
+# --- Worker leases ---
+#
+# A lease row never takes part in a transaction that touches ``pool_config``,
+# a session or a machine: the statements below run in short transactions of
+# their own (``app.workers.leader``), so they add nothing to the lock order.
+
+
+async def acquire_lease(
+    db: AsyncSession, name: str, holder: str, seconds: int
+) -> bool:
+    """Take or renew the lease ``name`` for ``holder`` in one statement, and
+    return whether ``holder`` holds it once the statement has run.
+
+    The row is inserted if absent, or updated if it has expired or is
+    already ``holder``'s; either way it then expires ``seconds`` from now.
+    Every comparison and the new expiry use the database clock. A row
+    another holder has and that has not expired is left alone, and the
+    statement returns no row: that is the answer "not held", read from the
+    statement itself.
+
+    On Postgres a concurrent contender waits for this transaction (bounded
+    by ``set_lock_timeout``) and then sees its committed row, so at most one
+    of them holds the lease. The caller must commit for a renewal to count:
+    until then the row is unchanged for everyone else.
+    """
+    dialect_insert = (
+        postgresql.insert if _dialect(db) == "postgresql" else sqlite.insert
+    )
+    stmt = dialect_insert(WorkerLease).values(
+        name=name, holder=holder, expires_at=utc_now_plus(literal(int(seconds)))
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[WorkerLease.name],
+        set_={"holder": stmt.excluded.holder, "expires_at": stmt.excluded.expires_at},
+        where=or_(
+            WorkerLease.expires_at <= utc_now(),
+            WorkerLease.holder == stmt.excluded.holder,
+        ),
+    ).returning(WorkerLease.holder)
+    return (await db.execute(stmt)).scalar_one_or_none() == holder
+
+
+async def release_lease(db: AsyncSession, name: str, holder: str) -> bool:
+    """Delete the lease row ``name`` only if ``holder`` holds it. Returns
+    whether a row was deleted. A process that has already lost the lease
+    deletes nothing, so it cannot release another holder's. The caller must
+    commit."""
+    result = await db.execute(
+        delete(WorkerLease).where(
+            WorkerLease.name == name, WorkerLease.holder == holder
+        )
+    )
+    return result.rowcount == 1
+
+
+async def read_lease(db: AsyncSession, name: str) -> tuple[str, datetime] | None:
+    """The lease row ``name`` as committed: its holder and ``expires_at``
+    (database clock), or None when there is no row. Expired rows are
+    returned as they are."""
+    row = (
+        await db.execute(
+            select(WorkerLease.holder, WorkerLease.expires_at).where(
+                WorkerLease.name == name
+            )
+        )
+    ).one_or_none()
+    return (row.holder, row.expires_at) if row else None
