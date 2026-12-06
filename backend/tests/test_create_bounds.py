@@ -72,7 +72,7 @@ async def sessions_in(session_factory) -> list[Session]:
 # --- The deadline's budget ---
 
 
-def test_the_deadline_is_built_from_the_phase_budgets():
+async def test_the_deadline_is_built_from_the_phase_budgets():
     one_cold_start = (
         ops.LOCK_TIMEOUT_SECONDS
         + phases.START_REQUEST_SECONDS
@@ -80,10 +80,26 @@ def test_the_deadline_is_built_from_the_phase_budgets():
         + phases._WAIT_CLIENT_SLACK_SECONDS
         + ops.LOCK_TIMEOUT_SECONDS
     )
-    one_hot_claim = ops.LOCK_TIMEOUT_SECONDS + pool_manager.HOT_CHECK_SECONDS
+    one_hot_attempt = (
+        ops.LOCK_TIMEOUT_SECONDS + pool_manager.HOT_CHECK_SECONDS + ops.LOCK_TIMEOUT_SECONDS
+    )
+    assert pool_manager.HOT_ATTEMPT_SECONDS == one_hot_attempt == 15
+    assert pool_manager.COLD_ATTEMPT_SECONDS == one_cold_start == 75
     assert pool_manager.CREATE_DEADLINE_SECONDS == (
-        one_hot_claim + one_cold_start + pool_manager.REGISTRATION_SECONDS
-    ) == 95
+        2 * one_hot_attempt + one_cold_start + pool_manager.REGISTRATION_SECONDS
+    ) == 115
+    # The worst legitimate path: a first hot attempt that takes all of its
+    # budget still leaves room for a second one, which also takes all of
+    # it; that leaves exactly a cold start and registration, and no third
+    # hot attempt begins.
+    creation = pool_manager._Creation("s", 600, None)
+    loop = asyncio.get_running_loop()
+    both = pool_manager.HOT_ATTEMPT_SECONDS + pool_manager.COLD_ATTEMPT_SECONDS
+    creation.ends_at = loop.time() + 0.5 + pool_manager.CREATE_DEADLINE_SECONDS - one_hot_attempt
+    assert pool_manager._room_for(creation, both)
+    creation.ends_at -= one_hot_attempt
+    assert pool_manager._room_for(creation, pool_manager.COLD_ATTEMPT_SECONDS)
+    assert not pool_manager._room_for(creation, both)
     # A lock wait that runs out is still reported as one, not as a
     # statement timeout.
     assert int(pool_manager.CREATE_STATEMENT_TIMEOUT.rstrip("s")) > ops.LOCK_TIMEOUT_SECONDS

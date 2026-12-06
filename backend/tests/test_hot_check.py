@@ -181,11 +181,38 @@ async def test_hot_claims_stop_at_the_attempt_limit_then_the_cold_path(
     mock_machine_svc.start_machine.assert_called_once_with(view["machine_id"])
 
 
-async def test_no_machine_when_every_hot_read_fails_and_nothing_is_cold(
+@pytest.mark.parametrize(
+    "answer", [RuntimeError("Fly answered 500"), "hang", "stopping"],
+    ids=["error", "timeout", "other-state"],
+)
+async def test_an_answer_that_is_not_definite_ends_the_hot_path(
+    db_session, session_factory, mock_machine_svc, mock_session_svc, mock_proxy_svc,
+    monkeypatch, answer,
+):
+    """A failed or timed out read (or a state that leaves the machine to the
+    dead watcher) claims no more hot machines: the cold path follows at
+    once, and the other hot machine is not stranded too."""
+    await seed(db_session, ("h1", "hot"), ("h2", "hot"), ("c1", "cold"))
+    monkeypatch.setattr(pool_manager, "HOT_CHECK_SECONDS", 0.1)
+    read = fly_says(mock_machine_svc, {"h1": answer, "h2": answer})
+    pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
+
+    view = await pm.create_session(ttl=600)
+
+    assert len(read) == 1
+    stranded = read[0]
+    other = "h2" if stranded == "h1" else "h1"
+    assert view["machine_id"] == "c1"
+    async with session_factory() as db:
+        pools = dict((await db.execute(select(Machine.id, Machine.pool))).all())
+    assert (pools[stranded], pools[other]) == (states.STARTING, states.HOT)
+
+
+async def test_no_machine_when_the_hot_read_fails_and_nothing_is_cold(
     db_session, session_factory, mock_machine_svc, mock_session_svc, mock_proxy_svc,
 ):
-    await seed(db_session, ("h1", "hot"), ("h2", "hot"))
-    fly_says(mock_machine_svc, {"h1": RuntimeError("down"), "h2": RuntimeError("down")})
+    await seed(db_session, ("h1", "hot"))
+    fly_says(mock_machine_svc, {"h1": RuntimeError("down")})
     pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
 
     with pytest.raises(NoMachines):
@@ -195,7 +222,66 @@ async def test_no_machine_when_every_hot_read_fails_and_nothing_is_cold(
         pools = dict((await db.execute(select(Machine.id, Machine.pool))).all())
         assert (await db.execute(select(Session.id))).first() is None
     # Left in flight for the dead watcher, as after a failed start.
-    assert pools == {"h1": states.STARTING, "h2": states.STARTING}
+    assert pools == {"h1": states.STARTING}
+
+
+async def test_no_further_hot_machine_without_room_for_a_cold_start_after_it(
+    db_session, session_factory, mock_machine_svc, mock_session_svc, mock_proxy_svc,
+    monkeypatch,
+):
+    """The deadline in small: a first hot attempt slow enough that another
+    one would not leave a full cold start's time goes straight on to the
+    cold path, and the cold start runs whole."""
+    for name, value in (
+        ("HOT_ATTEMPT_SECONDS", 0.3), ("COLD_ATTEMPT_SECONDS", 0.5),
+        ("REGISTRATION_SECONDS", 0.1), ("CREATE_DEADLINE_SECONDS", 0.9),
+    ):
+        monkeypatch.setattr(pool_manager, name, value)
+    await seed(db_session, ("h1", "hot"), ("h2", "hot"))
+    read = []
+
+    async def slow_stopped(machine_id):
+        read.append(machine_id)
+        await asyncio.sleep(0.15)
+        return {"id": machine_id, "state": "stopped"}
+
+    mock_machine_svc.find_machine.side_effect = slow_stopped
+    pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
+
+    view = await pm.create_session(ttl=600)
+
+    assert len(read) == 1  # the definite "stopped" alone would allow another
+    [first] = read
+    assert view["machine_id"] == first  # cold-started once it was cold
+    mock_machine_svc.start_machine.assert_called_once_with(first)
+    async with session_factory() as db:
+        other = "h2" if first == "h1" else "h1"
+        assert (await get_machine(db, other)).pool == states.HOT
+
+
+async def test_no_further_cold_start_without_room_for_it(
+    db_session, session_factory, mock_machine_svc, mock_session_svc, mock_proxy_svc,
+    monkeypatch,
+):
+    for name, value in (
+        ("COLD_ATTEMPT_SECONDS", 0.5), ("REGISTRATION_SECONDS", 0.1),
+        ("CREATE_DEADLINE_SECONDS", 1.0),
+    ):
+        monkeypatch.setattr(pool_manager, name, value)
+    await seed(db_session, ("c1", "cold"), ("c2", "cold"))
+
+    async def slow_failure(machine_id):
+        await asyncio.sleep(0.5)
+        raise RuntimeError("Fly answered 500")
+
+    mock_machine_svc.start_machine.side_effect = slow_failure
+    pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
+
+    # Answered before the deadline, without beginning a start it could not
+    # finish.
+    with pytest.raises(NoMachines, match="cold exhausted"):
+        await pm.create_session(ttl=600)
+    assert mock_machine_svc.start_machine.await_count == 1
 
 
 async def test_a_pool_paused_during_the_check_allocates_nothing(

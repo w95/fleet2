@@ -430,7 +430,9 @@ async def test_past_the_deadline_a_commit_that_never_arrives_leaves_nothing(
     await drain()
 
     assert await sessions_in(pg_sessions) == []
-    assert tuple(await machine_row(pg_sessions, "m1")) == (states.HOT, 0, None)
+    # The hot claim was committed on its own before the check: the machine
+    # stays starting, for the dead watcher, as after any interrupted flow.
+    assert tuple(await machine_row(pg_sessions, "m1")) == (states.STARTING, 1, None)
 
 
 async def test_bounded_sessions_bound_every_transaction_even_one_already_begun(pg_sessions):

@@ -48,7 +48,7 @@ def stall(request):
 
 
 def test_requests_during_the_stall_do_not_answer(stall):
-    # The server's own bound (pool_manager.CREATE_DEADLINE_SECONDS, 95s) is
+    # The server's own bound (pool_manager.CREATE_DEADLINE_SECONDS, 115s) is
     # longer than this client's: the client's timeout ends the request.
     assert stall["create"] == "client timed out"
     assert stall["create_seconds"] >= CLIENT_TIMEOUT - 1

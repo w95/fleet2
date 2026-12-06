@@ -154,23 +154,34 @@ class NoMachines(RuntimeError):
 #
 # A creation request is bounded as a whole, so that a database or a Fly API
 # that stops answering cannot hold it, and so that it cannot complete long
-# after its client gave up. The deadline is what one allocation that goes
-# all the way may legitimately take, phase by phase: a hot claim (its lock
-# wait, and the read of the machine from Fly); then one cold start (its
-# claim's lock wait, Fly's start request, the wait for "started" as the HTTP
-# client bounds it, the outcome's lock wait); then the uncordon and metadata
-# writes of a normal registration.
-REGISTRATION_SECONDS = 10
-CREATE_DEADLINE_SECONDS = (
-    ops.LOCK_TIMEOUT_SECONDS  # a hot claim
-    + HOT_CHECK_SECONDS  # its read from Fly
-    + ops.LOCK_TIMEOUT_SECONDS  # a cold claim
+# after its client gave up. The deadline is built from the phase budgets of
+# an allocation that goes all the way: two hot attempts (a hot machine Fly
+# reports stopped or gone, then another), then one cold start, then the
+# uncordon and metadata writes of a normal registration.
+#
+# Any attempt after the first of its kind (another hot machine, another cold
+# start) begins only while what is left of the deadline still holds its
+# whole budget and everything after it (``_room_for``). So every path the
+# code takes fits the deadline, whatever each phase takes within its
+# budget: a slow attempt never leaves a cold start to be cut off part-way,
+# stranding a started machine in ``starting``. In the normal case attempts
+# take milliseconds, and every one the attempt limits allow fits.
+HOT_ATTEMPT_SECONDS = (
+    ops.LOCK_TIMEOUT_SECONDS  # the claim
+    + HOT_CHECK_SECONDS  # the read from Fly
+    + ops.LOCK_TIMEOUT_SECONDS  # the outcome, or the skip's write
+)  # 15 seconds
+COLD_ATTEMPT_SECONDS = (
+    ops.LOCK_TIMEOUT_SECONDS  # the claim
     + phases.START_REQUEST_SECONDS
     + phases.START_WAIT_SECONDS
-    + phases._WAIT_CLIENT_SLACK_SECONDS
-    + ops.LOCK_TIMEOUT_SECONDS  # the cold start's outcome
-    + REGISTRATION_SECONDS
-)  # 95 seconds
+    + phases._WAIT_CLIENT_SLACK_SECONDS  # the wait, as the HTTP client bounds it
+    + ops.LOCK_TIMEOUT_SECONDS  # the outcome
+)  # 75 seconds
+REGISTRATION_SECONDS = 10
+CREATE_DEADLINE_SECONDS = (
+    2 * HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS + REGISTRATION_SECONDS
+)  # 115 seconds
 
 # The database's side of the same bound, on every transaction a creation
 # opens (``ops.bounded_sessions``), besides the lock timeout. The statement
@@ -245,6 +256,11 @@ class _Creation:
     stage: str = _NOTHING
     machine_id: str | None = None
     deadline_passed: bool = False
+    # When the deadline passes, on the event loop's clock.
+    ends_at: float = float("inf")
+
+    def time_left(self) -> float:
+        return self.ends_at - asyncio.get_running_loop().time()
 
     async def client_gone(self) -> bool:
         """Whether the client has disconnected. A check that fails counts as
@@ -388,6 +404,12 @@ class ReleaseResult:
     status: str | None = None
 
 
+def _room_for(creation: "_Creation", seconds: float) -> bool:
+    """Whether what is left of the creation's deadline still holds an
+    attempt taking ``seconds`` and the registration after it."""
+    return creation.time_left() >= seconds + REGISTRATION_SECONDS
+
+
 async def _rollback_on_lock_timeout(coro, message: str | None = None):
     """Await ``coro``; a lock wait that ran out becomes ``LockBusy`` (with
     ``message`` when earlier phases have committed something). The
@@ -465,8 +487,14 @@ class PoolManager:
            ``stopped`` goes to ``cold``, one gone (404, ``destroyed``) to
            ``destroyed``, each by a guarded write; one whose read failed or
            that Fly reports in another state stays ``starting`` for the dead
-           watcher, as a failed start does. Each skip is logged, and the
-           next hot machine is tried, up to ``HOT_CLAIM_ATTEMPTS``.
+           watcher, as a failed start does. Each skip is logged. After a
+           definite answer (``stopped``, gone) the next hot machine is
+           tried, up to ``HOT_CLAIM_ATTEMPTS`` and while the deadline has
+           room for it (``_room_for``); after any other (a failed or timed
+           out read, another state) the hot path ends at once and the cold
+           path begins, so a Fly API that does not answer does not strand
+           one hot machine after another in ``starting``. A database error
+           in a skip's write aborts the request, as anywhere else.
         2. Otherwise the cold path: up to ``COLD_START_ATTEMPTS`` cold
            machines, never the same one twice. Each is claimed (``cold →
            starting``) and committed, started and waited for within the
@@ -519,6 +547,7 @@ class PoolManager:
         session_id = secrets.token_hex(16)
         creation = _Creation(session_id, ttl, is_disconnected)
         seconds = CREATE_DEADLINE_SECONDS  # read at call time, so it can be patched
+        creation.ends_at = asyncio.get_running_loop().time() + seconds
         task = asyncio.create_task(
             self._create(creation, api_key, ttl), name=f"create session {session_id}"
         )
@@ -876,7 +905,15 @@ class PoolManager:
         gets nothing: the session is rolled back, and the machine returned
         to ``hot``."""
         session_id = creation.session_id
-        for _attempt in range(HOT_CLAIM_ATTEMPTS):
+        for attempt in range(HOT_CLAIM_ATTEMPTS):
+            if attempt and not _room_for(
+                creation, HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS
+            ):
+                logger.warning(
+                    f"Session {session_id}: no time left for another hot machine "
+                    f"before a cold start; going on to the cold path"
+                )
+                return None
             claim = await _rollback_on_lock_timeout(
                 self._claim_hot(tried), _CLAIMED_THEN_BUSY if tried else None
             )
@@ -890,6 +927,10 @@ class PoolManager:
                 await _rollback_on_lock_timeout(
                     self._skip_hot(claim, seen, state), _CLAIMED_THEN_BUSY
                 )
+                if seen not in (_HOT_STOPPED, _HOT_GONE):
+                    # Fly's answer was not definite (a failed or timed out
+                    # read, often one of a burst): no more hot claims.
+                    return None
                 continue
 
             async def write(db, result, machine_id=claim.machine_id):
@@ -1062,7 +1103,14 @@ class PoolManager:
         session_id = creation.session_id
         tried: list[str] = []
         last_error: str | None = None
-        for _attempt in range(COLD_START_ATTEMPTS):
+        for attempt in range(COLD_START_ATTEMPTS):
+            if attempt and not _room_for(creation, COLD_ATTEMPT_SECONDS):
+                last_error = (
+                    f"no time left for another cold start after {tried} "
+                    f"(last: {last_error})"
+                )
+                logger.warning(f"Session {session_id}: {last_error}")
+                break
             # Nothing has changed until a first machine is claimed (here, or
             # by the hot path before).
             claimed = await _rollback_on_lock_timeout(

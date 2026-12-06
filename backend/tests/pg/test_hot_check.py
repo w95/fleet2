@@ -159,6 +159,74 @@ async def test_the_outcome_is_guarded_on_the_claim(pg_sessions, pg_seed, fly):
     assert not [c for c in fly.calls if c[1] == "h1" and c[0] != "find_machine"]
 
 
+async def show_timeouts(db) -> tuple:
+    from sqlalchemy import text
+
+    return tuple(
+        [
+            (await db.execute(text(f"SHOW {name}"))).scalar()
+            for name in (
+                "statement_timeout", "idle_in_transaction_session_timeout", "lock_timeout",
+            )
+        ]
+    )
+
+
+BOUNDED = ("10s", "10s", "5s")
+
+
+@pytest.mark.parametrize("answer", ["stopped", None], ids=["stopped", "404"])
+async def test_a_skips_write_carries_the_timeouts(
+    pg_sessions, pg_seed, fly, monkeypatch, answer
+):
+    await pg_seed(make_machine("h1", pool="hot"), make_machine("c1", pool="cold"))
+    fly.answers["h1"] = answer
+    seen = []
+    real_move, real_finalize = ops.transition_machine, ops.finalize_destroyed
+
+    async def move_spy(db, *args, **kwargs):
+        if kwargs.get("reason") == "hot_check_stopped":
+            seen.append(await show_timeouts(db))
+        return await real_move(db, *args, **kwargs)
+
+    async def finalize_spy(db, *args, **kwargs):
+        seen.append(await show_timeouts(db))
+        return await real_finalize(db, *args, **kwargs)
+
+    monkeypatch.setattr(ops, "transition_machine", move_spy)
+    monkeypatch.setattr(ops, "finalize_destroyed", finalize_spy)
+
+    await manager(fly, pg_sessions).create_session(ttl=600)
+
+    assert seen == [BOUNDED]
+
+
+async def test_returning_a_checked_machine_to_hot_carries_the_timeouts(
+    pg_sessions, pg_seed, fly, monkeypatch
+):
+    await pg_seed(make_machine("h1", pool="hot"))
+    seen = []
+    real_move = ops.transition_machine
+
+    async def move_spy(db, *args, **kwargs):
+        if kwargs.get("reason") == pool_manager.CLIENT_GONE:
+            seen.append(await show_timeouts(db))
+        return await real_move(db, *args, **kwargs)
+
+    monkeypatch.setattr(ops, "transition_machine", move_spy)
+
+    async def gone() -> bool:
+        return True
+
+    with pytest.raises(pool_manager.ClientGone):
+        await manager(fly, pg_sessions).create_session(ttl=600, is_disconnected=gone)
+    for task in pool_manager.background_tasks():
+        await asyncio.wait_for(task, 10)
+
+    assert seen == [BOUNDED]
+    assert (await machines(pg_sessions))["h1"] == (states.HOT, None)
+
+
 @pytest.mark.parametrize("hot, requests", [(2, 2), (4, 8)])
 async def test_concurrent_allocations_never_assign_one_machine(
     pg_sessions, pg_seed, fly, hot, requests
