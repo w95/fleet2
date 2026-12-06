@@ -171,9 +171,10 @@ def _log_error(
         return
     # The cause's text is the detail the client no longer sees, so it is
     # always logged. A 4xx or a 503 is a refusal the code anticipated (a
-    # wrong state, a paused pool, a lock wait that ran out): one line. Any
-    # other 5xx is a failure: with its traceback.
-    failure = status >= 500 and status != 503
+    # wrong state, a paused pool, a lock wait that ran out), and a 504 a
+    # deadline that ran out: one line. Any other 5xx is a failure: with its
+    # traceback.
+    failure = status >= 500 and status not in (503, 504)
     logger.log(
         logging.ERROR if failure else level,
         "%s answered %d %s: %s",

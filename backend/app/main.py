@@ -26,7 +26,7 @@ from app.models.api import HealthResponse
 from app.routers import analytics, internal, pool, ready, sessions, ui
 from app.services.browser_image import warn_if_browser_image_unpinned
 from app.services.machine_service import MachineService
-from app.services.pool_manager import PoolManager
+from app.services.pool_manager import PoolManager, drain_background
 from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
 from app.workers.dead_watcher import dead_watcher_loop
@@ -48,6 +48,16 @@ logger = logging.getLogger(__name__)
 # How long shutdown waits for cancelled workers to finish. Counted in
 # fly.toml's kill_timeout (tests/test_shutdown.py checks the sum).
 WORKER_JOIN_SECONDS = 10.0
+
+# At shutdown, how long the lifespan waits for session creation's
+# background clean-ups (``pool_manager.drain_background``) before it closes
+# the HTTP client and the engine they use, cancelling any still running: in
+# all, about one attempt to end a session committed for nobody
+# (``pool_manager.ORPHAN_ATTEMPT_SECONDS``). A machine stop cut off then is
+# recovered by the dead watcher; a session not ended stays live until its
+# TTL. Runs alongside the workers' join, so the shutdown takes the longer of
+# the two (tests/test_shutdown.py checks fly.toml's kill_timeout).
+CREATION_CLEANUP_SECONDS = 15.0
 
 
 async def cancel_and_join(tasks: list[asyncio.Task], timeout: float) -> None:
@@ -163,7 +173,14 @@ async def lifespan(app: FastAPI):
         # release the lease if this process still holds it.
         logger.info("Shutting down Fleet control plane...")
         lease.stop_admitting()
+        # The creations' clean-ups (a request the drain cut off may just have
+        # started one) finish, or are cancelled, while the workers are
+        # joined, and before the HTTP client and the engine are closed.
+        # The workers are cancelled at once (cancel_and_join cancels before
+        # its first wait), so none begins a step after shutdown started.
+        draining = asyncio.ensure_future(drain_background(CREATION_CLEANUP_SECONDS))
         await cancel_and_join(workers, WORKER_JOIN_SECONDS)
+        await draining
         await lease.stop()
 
         await http_client.aclose()
@@ -187,10 +204,37 @@ app = FastAPI(
 HSTS_HEADER = "max-age=31536000"
 
 
-async def strict_transport_security(request: Request, call_next):
-    response = await call_next(request)
-    response.headers.setdefault("Strict-Transport-Security", HSTS_HEADER)
-    return response
+class StrictTransportSecurityMiddleware:
+    """Adds ``Strict-Transport-Security`` to every HTTP response that has
+    none.
+
+    A plain ASGI middleware, not ``app.middleware("http")``: Starlette's
+    ``BaseHTTPMiddleware`` wraps the request's ``receive`` in a task group,
+    which makes ``request.is_disconnected()`` answer False for ever
+    (its non-blocking check is cancelled at the task group's first
+    checkpoint), and session creation relies on that check to leave no
+    session for a client that has gone."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # Encoded before the request reaches the app, so a value that cannot
+        # be sent fails here, outside the unhandled-error middleware.
+        value = HSTS_HEADER.encode("latin-1")
+
+        async def send_with_hsts(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                if not any(k.lower() == b"strict-transport-security" for k, _ in headers):
+                    headers.append((b"strict-transport-security", value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_hsts)
 
 
 # What a cross-origin page needs to call the API: its methods, the bearer
@@ -229,7 +273,7 @@ def install_cors(app: FastAPI, origins: list[str]) -> bool:
 install_error_handlers(app)
 app.add_middleware(UnhandledErrorMiddleware)
 install_cors(app, settings.cors_origin_list)
-app.middleware("http")(strict_transport_security)
+app.add_middleware(StrictTransportSecurityMiddleware)
 app.add_middleware(RequestIdMiddleware)
 
 # Routes

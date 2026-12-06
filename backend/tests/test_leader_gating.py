@@ -158,6 +158,10 @@ async def test_the_helpers_call_fly_with_no_check_or_while_leading(factory, chec
     claim = await claimed(factory)
     call = AsyncMock()
     svc = flow_service()
+    # The poll and the confirmation read a stopped machine, though no stop
+    # was sent through this mock.
+    svc.find_machine.side_effect = None
+    svc.find_machine.return_value = {"id": "m1", "state": "stopped"}
     kwargs = {"is_leader": check}
 
     assert await phases.claimed_call(factory, claim, call, **kwargs)

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -281,11 +281,14 @@ async def get_sessions(
 
 @router.post("/sessions/create", response_model=dict)
 async def admin_create_session(
+    request: Request,
     admin: str = Depends(verify_admin_token),
 ):
     pm = _require_pool_manager()
     try:
-        return await pm.create_session(api_key="admin")
+        return await pm.create_session(
+            api_key="admin", is_disconnected=request.is_disconnected
+        )
     except Exception as e:
         raise create_session_error(e) from e
 
