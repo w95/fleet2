@@ -233,5 +233,9 @@ async def test_an_error_that_is_not_a_lock_timeout_is_not_a_503(
 
     monkeypatch.setattr(ui, "end_live_sessions", broken)
 
-    with pytest.raises(RuntimeError, match="boom"):
-        await client.post("/api/ui/pool/stop", headers=ADMIN)
+    response = await client.post("/api/ui/pool/stop", headers=ADMIN)
+
+    # Not reported as a lock wait: an internal error, its text not sent.
+    assert response.status_code == 500
+    assert response.json()["code"] == "internal_error"
+    assert "boom" not in response.text
