@@ -187,10 +187,37 @@ app = FastAPI(
 HSTS_HEADER = "max-age=31536000"
 
 
-async def strict_transport_security(request: Request, call_next):
-    response = await call_next(request)
-    response.headers.setdefault("Strict-Transport-Security", HSTS_HEADER)
-    return response
+class StrictTransportSecurityMiddleware:
+    """Adds ``Strict-Transport-Security`` to every HTTP response that has
+    none.
+
+    A plain ASGI middleware, not ``app.middleware("http")``: Starlette's
+    ``BaseHTTPMiddleware`` wraps the request's ``receive`` in a task group,
+    which makes ``request.is_disconnected()`` answer False for ever
+    (its non-blocking check is cancelled at the task group's first
+    checkpoint), and session creation relies on that check to leave no
+    session for a client that has gone."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # Encoded before the request reaches the app, so a value that cannot
+        # be sent fails here, outside the unhandled-error middleware.
+        value = HSTS_HEADER.encode("latin-1")
+
+        async def send_with_hsts(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                if not any(k.lower() == b"strict-transport-security" for k, _ in headers):
+                    headers.append((b"strict-transport-security", value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_hsts)
 
 
 # What a cross-origin page needs to call the API: its methods, the bearer
@@ -229,7 +256,7 @@ def install_cors(app: FastAPI, origins: list[str]) -> bool:
 install_error_handlers(app)
 app.add_middleware(UnhandledErrorMiddleware)
 install_cors(app, settings.cors_origin_list)
-app.middleware("http")(strict_transport_security)
+app.add_middleware(StrictTransportSecurityMiddleware)
 app.add_middleware(RequestIdMiddleware)
 
 # Routes

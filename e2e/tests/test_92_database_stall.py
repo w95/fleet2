@@ -48,7 +48,8 @@ def stall(request):
 
 
 def test_requests_during_the_stall_do_not_answer(stall):
-    # No server-side bound: the client's own timeout ends the request.
+    # The server's own bound (pool_manager.CREATE_DEADLINE_SECONDS, 90s) is
+    # longer than this client's: the client's timeout ends the request.
     assert stall["create"] == "client timed out"
     assert stall["create_seconds"] >= CLIENT_TIMEOUT - 1
 
@@ -59,14 +60,21 @@ def test_the_stack_recovers_after_the_stall(stall, control, db, fly):
     assert control.release(s["id"]).json() == {"status": "released"}
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "F1: a POST /sessions whose client gave up during a database stall "
-    "completes when the database answers again: a live session nobody "
-    "received holds a machine until its TTL (no statement or connection "
-    "timeout on the request path; pool_manager.create_session)"))
-def test_no_session_is_created_for_a_client_that_gave_up(stall):
+def test_no_session_is_created_for_a_client_that_gave_up(stall, db, fly):
+    """F1, fixed: the stalled request checks that its client is still
+    connected before the commit that would make its session live, finds it
+    gone, and commits nothing (or, had the commit landed during the stall,
+    ends the session at once, reason client_gone)."""
     orphans = [s for s in stall["new_sessions"] if s["status"] == "live"]
     assert orphans == [], [(s["id"], s["created_at"]) for s in orphans]
+    for s in stall["new_sessions"]:
+        assert s["release_reason"] in ("client_gone", "create_deadline"), s
+    # Nothing holds a machine for that request: once the recovery probe's
+    # session is released (after the previous test), the pool settles with
+    # every machine hot or cold and none assigned.
+    assert not [m for m in db.machines() if m["pool"] == "assigned"
+                and m["session_id"] in {s["id"] for s in stall["new_sessions"]}]
+    wait_settled(db, fly)
 
 
 # --- /ready during a stall ---
