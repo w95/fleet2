@@ -317,6 +317,128 @@ async def test_ending_retries_a_busy_database(
         assert (session.status, session.release_reason) == ("released", CLIENT_GONE)
 
 
+async def test_ending_finishes_the_stop_an_attempt_cut_off_after_its_commit_left(
+    db_session, session_factory, seed_machines, seed_sessions, mock_machine_svc,
+    mock_session_svc, mock_proxy_svc, monkeypatch,
+):
+    """The first attempt's phase 1 commits (session released, machine
+    claimed stopping) and is then cut off before any stop. The retry finds
+    the session already ended with its own reason, and its own claim on the
+    machine, and stops the machine."""
+    await db_session.commit()
+    monkeypatch.setattr(pool_manager, "ORPHAN_PAUSE_SECONDS", 0.01)
+    pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
+    real = pm.begin_release
+    calls = []
+
+    async def committed_then_cut_off(*args, **kwargs):
+        calls.append(1)
+        start = await real(*args, **kwargs)
+        if len(calls) == 1:
+            raise TimeoutError("cut off after the commit")
+        return start
+
+    monkeypatch.setattr(pm, "begin_release", committed_then_cut_off)
+
+    outcome = await pm._end_orphan(
+        "sess_test1", "m_assigned", CLIENT_GONE, commit_unknown=False, ttl=600
+    )
+
+    assert outcome == pool_manager.RELEASED and len(calls) == 2
+    mock_machine_svc.stop_machine.assert_called_once_with("m_assigned")
+    async with session_factory() as db:
+        machine = await get_machine(db, "m_assigned")
+        assert (machine.pool, machine.session_id) == (states.COLD, None)
+
+
+async def test_ending_leaves_a_session_ended_by_someone_else_alone(
+    db_session, session_factory, seed_machines, seed_sessions, mock_machine_svc,
+    mock_session_svc, mock_proxy_svc, caplog,
+):
+    await db_session.commit()
+    pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
+    await pm.release_session("sess_test1", reason="user_release")
+    mock_machine_svc.stop_machine.reset_mock()
+    caplog.set_level(logging.INFO, logger="app.services.pool_manager")
+
+    outcome = await pm._end_orphan(
+        "sess_test1", "m_assigned", CLIENT_GONE, commit_unknown=False, ttl=600
+    )
+
+    assert outcome == pool_manager.ALREADY_ENDED
+    mock_machine_svc.stop_machine.assert_not_called()
+    assert "no longer live (released, reason user_release)" in caplog.text
+
+
+async def test_shutdown_waits_for_creation_clean_ups_before_closing_the_client(
+    tmp_path, monkeypatch
+):
+    """The lifespan's shutdown waits for the clean-ups a creation left
+    running (bounded), cancels what is still running at the bound, and only
+    then closes the HTTP client and disposes of the engine."""
+    from types import SimpleNamespace
+
+    from app import main
+    from app.workers.leader import LeaderLease
+    from tests.leader_support import FakeClock
+    from tests.worker_support import file_engine, sessions_for
+
+    monkeypatch.setattr(main, "CREATION_CLEANUP_SECONDS", 0.6)
+    database = await file_engine(tmp_path / "shutdown.db")
+    lease = LeaderLease(sessions_for(database), holder="a", clock=FakeClock())
+    seen = {}
+
+    class Engine:
+        async def dispose(self):
+            seen["disposed"] = True
+
+    async def idle(*args, leadership):
+        await asyncio.Event().wait()
+
+    for name in (
+        "ttl_enforcer_loop", "replenisher_loop",
+        "destroy_processor_loop", "dead_watcher_loop",
+    ):
+        monkeypatch.setattr(main, name, idle)
+    monkeypatch.setattr(main, "LeaderLease", lambda: lease)
+    monkeypatch.setattr(main, "engine", Engine())
+    monkeypatch.setattr(main.sessions, "set_pool_manager", lambda pm: None)
+    monkeypatch.setattr(main.ui, "set_services", lambda *a: None)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    async def quick_clean_up():
+        await asyncio.sleep(0.2)
+        seen["client closed when the clean-up ended"] = app.state.http_client.is_closed
+        seen["disposed when the clean-up ended"] = seen.get("disposed", False)
+
+    async def stuck_clean_up():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            seen["stuck one cancelled; client closed then"] = app.state.http_client.is_closed
+            raise
+
+    loop = asyncio.get_running_loop()
+    try:
+        async with main.lifespan(app):
+            pool_manager._spawn(quick_clean_up(), name="quick")
+            pool_manager._spawn(stuck_clean_up(), name="stuck")
+            began = loop.time()
+        took = loop.time() - began
+    finally:
+        await database.dispose()
+
+    assert seen == {
+        "client closed when the clean-up ended": False,
+        "disposed when the clean-up ended": False,
+        "stuck one cancelled; client closed then": False,
+        "disposed": True,
+    }
+    assert app.state.http_client.is_closed
+    assert 0.25 <= took < 0.6 + 0.5
+    assert pool_manager.background_tasks() == set()
+
+
 async def test_ending_gives_up_after_the_ttl(
     session_factory, mock_machine_svc, mock_session_svc, mock_proxy_svc, monkeypatch,
     caplog,
@@ -381,7 +503,9 @@ async def test_the_route_passes_its_disconnect_check(monkeypatch):
     class Recorder:
         async def create_session(self, **kwargs):
             seen.update(kwargs)
-            seen["answer"] = await kwargs["is_disconnected"]()
+            # Asked from a task of its own, as the creation task that
+            # PoolManager.create_session starts asks it.
+            seen["answer"] = await asyncio.create_task(kwargs["is_disconnected"]())
             raise CreateTimedOut(90, "nothing")
 
     monkeypatch.setattr(sessions_router, "_pool_manager", Recorder())
@@ -415,7 +539,8 @@ async def test_the_real_app_tells_the_route_when_its_client_has_gone(monkeypatch
         async def create_session(self, **kwargs):
             check = kwargs["is_disconnected"]
             for _ in range(200):
-                answer = await check()
+                # From a task of its own, as the creation task asks it.
+                answer = await asyncio.create_task(check())
                 asked.append(answer)
                 if answer:
                     gone.set()

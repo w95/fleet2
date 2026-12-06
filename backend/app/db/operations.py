@@ -716,6 +716,26 @@ async def wait_for_machine_writers(db: AsyncSession, machine_id: str) -> None:
     )
 
 
+async def last_transition(
+    db: AsyncSession, machine_id: str
+) -> tuple[str, str, str | None] | None:
+    """The machine's latest logged state change, as ``(from_state,
+    to_state, reason)``, or None when none is logged."""
+    row = (
+        await db.execute(
+            select(
+                MachineStateTransition.from_state,
+                MachineStateTransition.to_state,
+                MachineStateTransition.reason,
+            )
+            .where(MachineStateTransition.machine_id == machine_id)
+            .order_by(MachineStateTransition.id.desc())
+            .limit(1)
+        )
+    ).one_or_none()
+    return (row.from_state, row.to_state, row.reason) if row else None
+
+
 class MachineBinding(NamedTuple):
     """A machine's committed state, generation and session link."""
 

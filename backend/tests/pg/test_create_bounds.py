@@ -47,6 +47,8 @@ class Relay:
         self.down.set()
         self.tasks: set[asyncio.Task] = set()
         self.writers: list = []
+        # One flag per connection: set by ``cut`` for those open then.
+        self.connections: list[dict] = []
 
     async def start(self) -> int:
         self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
@@ -55,11 +57,15 @@ class Relay:
     async def _serve(self, client_reader, client_writer) -> None:
         server_reader, server_writer = await asyncio.open_connection(self.host, self.port)
         self.writers += [client_writer, server_writer]
+        connection = {"cut": False}
+        self.connections.append(connection)
 
         async def pump(reader, writer, flowing: asyncio.Event) -> None:
             with contextlib.suppress(OSError):
                 while data := await reader.read(65536):
                     await flowing.wait()
+                    if connection["cut"]:
+                        break  # held bytes are dropped, never delivered
                     writer.write(data)
                     await writer.drain()
             await flowing.wait()
@@ -80,6 +86,14 @@ class Relay:
     def thaw(self) -> None:
         self.up.set()
         self.down.set()
+
+    def cut(self) -> None:
+        """End the stall by cutting every connection open now: what they
+        held is dropped, and each side sees its peer close. Later
+        connections pass as usual."""
+        for connection in self.connections:
+            connection["cut"] = True
+        self.thaw()
 
     async def close(self) -> None:
         self.thaw()
@@ -199,6 +213,40 @@ async def test_the_cold_start_outcome_transaction_carries_the_timeouts(
 
     assert view["machine_id"] == "m1"
     assert seen == [("10s", "10s", "5s")]  # starting → assigned, with the session
+
+
+async def test_the_session_insert_and_the_return_of_a_machine_carry_the_timeouts(
+    pg_sessions, pg_seed, monkeypatch
+):
+    """The transaction that inserts the session, and the one that returns a
+    started cold machine for a client that left, are creation transactions
+    too."""
+    await pg_seed(make_machine("m1", pool="cold"))
+    seen = {}
+    real_insert, real_move = ops.insert_live_session, ops.transition_machine
+
+    async def insert_spy(db, *args, **kwargs):
+        seen["insert"] = await show_timeouts(db)
+        return await real_insert(db, *args, **kwargs)
+
+    async def move_spy(db, *args, **kwargs):
+        if kwargs.get("reason") == CLIENT_GONE:
+            seen["return"] = await show_timeouts(db)
+        return await real_move(db, *args, **kwargs)
+
+    monkeypatch.setattr(ops, "insert_live_session", insert_spy)
+    monkeypatch.setattr(ops, "transition_machine", move_spy)
+
+    async def gone() -> bool:
+        return True
+
+    with pytest.raises(ClientGone):
+        await manager(pg_sessions).create_session(ttl=600, is_disconnected=gone)
+    await drain()
+
+    assert seen == {"insert": ("10s", "10s", "5s"), "return": ("10s", "10s", "5s")}
+    pool, _, link = await machine_row(pg_sessions, "m1")
+    assert (pool, link) == (states.COLD, None)
 
 
 # --- A database that stops answering ---
@@ -328,12 +376,12 @@ async def test_past_the_deadline_during_the_commit_a_landed_commit_is_ended(
     assert (pool, link) == (states.COLD, None)
 
 
-async def test_past_the_deadline_with_the_commit_unsent_no_session_stays_live(
+async def test_past_the_deadline_a_commit_delivered_after_the_stall_is_ended(
     relay, pg_sessions, pg_seed, monkeypatch
 ):
-    """Both directions held from just before the commit: the commit is
-    delivered only once the stall ends, after the request gave up. Whether
-    it lands or not, no live session is left and the machine is not held."""
+    """Both directions held from just before the commit: the commit reaches
+    the server only once the stall ends, after the request gave up, and
+    lands then. The clean-up waits for it and ends the session."""
     relay, sessions = relay
     await pg_seed(make_machine("m1", pool="hot"))
     monkeypatch.setattr(pool_manager, "CREATE_DEADLINE_SECONDS", 1.0)
@@ -342,21 +390,44 @@ async def test_past_the_deadline_with_the_commit_unsent_no_session_stays_live(
         relay.freeze()
         return False
 
-    with pytest.raises(CreateTimedOut):
+    with pytest.raises(CreateTimedOut) as e:
         await manager(sessions).create_session(ttl=600, is_disconnected=is_disconnected)
+    assert e.value.stage == "committing"
 
     await asyncio.sleep(0.5)
     relay.thaw()
     await drain()
 
-    async def settled():
-        found = await sessions_in(pg_sessions)
-        pool, _, link = await machine_row(pg_sessions, "m1")
-        return all(s.status != "live" for s in found) and link is None and pool in (
-            states.HOT, states.COLD
-        )
+    [session] = await sessions_in(pg_sessions)
+    assert (session.status, session.release_reason) == ("released", CREATE_DEADLINE)
+    pool, _, link = await machine_row(pg_sessions, "m1")
+    assert (pool, link) == (states.COLD, None)
 
-    assert await eventually(settled)
+
+async def test_past_the_deadline_a_commit_that_never_arrives_leaves_nothing(
+    relay, pg_sessions, pg_seed, monkeypatch
+):
+    """Both directions held from just before the commit, then the connection
+    cut: the server never receives the commit and rolls the transaction
+    back. The clean-up waits for that, finds no session, and ends nothing;
+    the claim is rolled back with it."""
+    relay, sessions = relay
+    await pg_seed(make_machine("m1", pool="hot"))
+    monkeypatch.setattr(pool_manager, "CREATE_DEADLINE_SECONDS", 1.0)
+
+    async def is_disconnected() -> bool:
+        relay.freeze()
+        return False
+
+    with pytest.raises(CreateTimedOut) as e:
+        await manager(sessions).create_session(ttl=600, is_disconnected=is_disconnected)
+    assert e.value.stage == "committing"
+
+    relay.cut()
+    await drain()
+
+    assert await sessions_in(pg_sessions) == []
+    assert tuple(await machine_row(pg_sessions, "m1")) == (states.HOT, 0, None)
 
 
 async def test_bounded_sessions_bound_every_transaction_even_one_already_begun(pg_sessions):

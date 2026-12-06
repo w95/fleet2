@@ -263,6 +263,37 @@ def background_tasks() -> set[asyncio.Task]:
     return set(_background)
 
 
+# The last part of ``drain_background``'s time, kept for cancelled tasks to
+# unwind.
+_CANCEL_GRACE_SECONDS = 1.0
+
+
+async def drain_background(seconds: float) -> int:
+    """At shutdown: wait for the creations' background tasks (the clean-ups
+    of sessions committed for nobody, machines being returned), then cancel
+    any still running, so none runs on after the HTTP client and the
+    database engine are closed. Returns within ``seconds`` in all, the last
+    ``_CANCEL_GRACE_SECONDS`` of it for cancelled tasks to unwind. Returns
+    how many were cancelled. Never raises an ``Exception``."""
+    pending = background_tasks()
+    if not pending:
+        return 0
+    grace = min(_CANCEL_GRACE_SECONDS, seconds / 2)
+    logger.info(f"Waiting up to {seconds:g}s for {len(pending)} creation clean-up(s)")
+    _, left = await asyncio.wait(pending, timeout=seconds - grace)
+    for task in left:
+        task.cancel()
+    if left:
+        logger.warning(
+            f"{len(left)} creation clean-up(s) still running after {seconds:g}s "
+            f"were cancelled: {sorted(t.get_name() for t in left)}; a session "
+            f"they had not ended stays live until its TTL, and a machine left "
+            f"in flight is recovered by the dead watcher"
+        )
+        await asyncio.wait(left, timeout=grace)
+    return len(left)
+
+
 class MachineNotFound(LookupError):
     pass
 
@@ -592,7 +623,18 @@ class PoolManager:
         if start.outcome == NOT_FOUND:
             logger.info(f"Session {session_id} was never committed; nothing to end")
         elif start.outcome == ALREADY_ENDED:
-            logger.info(f"Session {session_id} had already ended ({start.status})")
+            claim, found = await self._own_stop_left(session_id, machine_id, reason)
+            if claim is None:
+                logger.info(f"Session {session_id} was no longer live ({found})")
+                return start.outcome
+            # An earlier attempt of this clean-up ended the session and
+            # claimed its machine, then was cut off before it could stop it.
+            machine = await self.finish_release(claim, reason)
+            logger.warning(
+                f"Session {session_id} ended ({reason}) by an earlier attempt that "
+                f"was cut off before its stop; machine {machine_id}: {machine}"
+            )
+            return RELEASED
         else:
             machine = None
             if start.claim is not None:
@@ -602,6 +644,38 @@ class PoolManager:
                 f"out; machine {machine_id}: {machine or 'not stopped by this release'}"
             )
         return start.outcome
+
+    async def _own_stop_left(
+        self, session_id: str, machine_id: str | None, reason: str
+    ) -> tuple[Claim | None, str]:
+        """For a session found no longer live: the machine claim an earlier
+        attempt of this clean-up left, if any. That is the case when the
+        session was released with this clean-up's ``reason`` and its machine
+        is ``stopping``, moved there last by that release (its phase 1
+        writes ``session_released: <reason>``), so the machine's generation
+        is the one that move produced. Returns the claim (or None) and a
+        description of what was found, for the log."""
+        async with self.creation_sessions() as db:
+            session = await ops.get_session(db, session_id)
+            found = (
+                f"{session.status}, reason {session.release_reason}"
+                if session is not None
+                else "missing"
+            )
+            if session is None or session.release_reason != reason or machine_id is None:
+                await db.rollback()
+                return None, found
+            state = await ops.read_machine_state(db, machine_id)
+            last = await ops.last_transition(db, machine_id)
+            await db.rollback()
+        if (
+            state is None
+            or state[0] != states.STOPPING
+            or last is None
+            or last[1:] != (states.STOPPING, f"session_released: {reason}")
+        ):
+            return None, found
+        return Claim(machine_id, states.STOPPING, state[1]), found
 
     async def _wait_for_machine_writers(self, machine_id: str) -> None:
         async with self.creation_sessions() as db:
