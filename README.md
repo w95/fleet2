@@ -145,7 +145,7 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
 4. **Proxy Service** uncordons the machine (allows Fly Proxy traffic routing)
 5. **Response** returns `session_id`, `websocket_url`, `viewer_url`, `proxy_url` — all URLs use `{session_id}.{proxy_domain}` subdomains (machine IDs are not exposed)
 6. Consumer connects via WebSocket/CDP to the browser through the proxy
-7. **Proxy** validates session on each new connection — resolves `session_id` → `machine_id` via the control plane's internal API, caches the result, and rejects requests for released/expired sessions with HTTP 410
+7. **Proxy** validates session on each new connection — resolves `session_id` → `machine_id` via the control plane's internal API on every request (live mappings are never cached, because machines are reused across sessions), and rejects requests for released/expired sessions with HTTP 410
 8. Session expires (TTL) or consumer calls `DELETE /sessions/{id}`
 9. Machine is stopped and returned to the cold pool for reuse
 
@@ -225,7 +225,7 @@ fleet2/
 │   │   │   ├── pool.py           # Pool status endpoint (API key auth)
 │   │   │   ├── ui.py             # Admin dashboard API (admin token auth)
 │   │   │   ├── analytics.py      # Cost + session analytics (admin token auth)
-│   │   │   └── internal.py       # Internal API for proxy (session resolve, no auth)
+│   │   │   └── internal.py       # Internal API for proxy (session resolve, internal token auth)
 │   │   ├── services/
 │   │   │   ├── machine_service.py  # Fly Machines API client
 │   │   │   ├── pool_manager.py     # Core: session claiming, machine lifecycle
@@ -293,7 +293,7 @@ fleet2/
 
 ### Public API (API Key Auth)
 
-All public endpoints require `Authorization: Bearer <API_KEY>` header.
+All public endpoints require `Authorization: Bearer <API_KEY>` header. A key can only read, extend or release sessions it created; any other session ID returns 404.
 
 #### Create Session
 ```
@@ -308,12 +308,12 @@ Authorization: Bearer <API_KEY>
 
 Response 200:
 {
-  "id": "sess_a1b2c3d4e5f6",
+  "id": "9f2c4e1ab7d05c3e8a6f10b2d4c7e951",
   "status": "live",
   "machine_id": "d8901234abcd",
-  "websocket_url": "wss://sess_a1b2c3d4e5f6.vibesite.app/...",
-  "viewer_url": "https://sess_a1b2c3d4e5f6.vibesite.app/...",
-  "proxy_url": "https://sess_a1b2c3d4e5f6.vibesite.app",
+  "websocket_url": "wss://9f2c4e1ab7d05c3e8a6f10b2d4c7e951.vibesite.app/...",
+  "viewer_url": "https://9f2c4e1ab7d05c3e8a6f10b2d4c7e951.vibesite.app/...",
+  "proxy_url": "https://9f2c4e1ab7d05c3e8a6f10b2d4c7e951.vibesite.app",
   "ttl": 600,
   "created_at": "2026-02-22T10:00:00Z",
   "expires_at": "2026-02-22T10:10:00Z"
@@ -393,13 +393,17 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | GET | `/api/ui/analytics/sessions` | Session analytics (`?days=30`) |
 | GET | `/health` | Health check (no auth) |
 
-### Internal API (No Auth — Fly Internal Network Only)
+### Internal API (Internal Token Auth)
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/internal/resolve/{session_id}` | Resolve session to machine_id (used by Go proxy) |
 
-The resolve endpoint returns `{"machine_id": "...", "status": "live"}` for active sessions, or 404 for unknown/inactive sessions. It is only reachable on Fly's private network.
+All internal endpoints require `Authorization: Bearer <INTERNAL_API_TOKEN>`. They are served by the same public app as the rest of the API, so the network is not treated as a trust boundary; with no token configured they return 503.
+
+The resolve endpoint returns `{"machine_id": "...", "status": "live"}` only while the session is live **and** its machine is still assigned to that session. Otherwise it returns 404 with an error code: `session_not_found`, `session_not_active` (final) or `session_machine_unbound`.
+
+The proxy also accepts `{machine_id}.{proxy_domain}` for control-plane-to-machine calls, but only when the request carries the same token in an `X-Fleet-Internal-Token` header. The header is stripped before the request reaches the machine.
 
 ---
 
@@ -467,6 +471,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `FLY_API_TOKEN` | Fly API token for Machines API | `fly_...` |
 | `API_KEYS` | Comma-separated consumer API keys | `key1,key2,key3` |
 | `ADMIN_TOKEN` | Admin dashboard authentication token | `secret-admin-token` |
+| `INTERNAL_API_TOKEN` | Shared secret between the control plane and the proxy. Guards `/internal/*` and the proxy's direct machine-ID route. Must be set to the same value on `fleet-control` and `fleet-proxy`; the internal API refuses all requests while it is unset. | `openssl rand -hex 32` |
 
 ### Optional (with defaults)
 | Variable | Default | Description |
@@ -485,7 +490,7 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `MAX_SESSION_TTL` | `3600` | Maximum session TTL (1 hour) |
 | `STEEL_PORT` | `3000` | Port Steel Browser listens on |
 | `API_PORT` | `8080` | Control plane listen port |
-| `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. |
+| `BROWSER_PROXY_DOMAIN` | _(empty)_ | Proxy domain for session URLs (e.g., `vibesite.app`). When set, URLs use `{session_id}.{domain}` subdomains routed through the Go proxy. **Required on Fly:** without it there is no per-session URL, so session creation returns 503. Leaving it empty is allowed for local development only, where every session shares the browser app's public URL. |
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
 
 ---
@@ -513,7 +518,8 @@ fly secrets set --app fleet-proxy \
   PROXY_DOMAIN=vibesite.app \
   FLY_BROWSER_APP=fleet-browsers \
   FLYCAST_ADDR="[fdaa:...]:80" \
-  BACKEND_URL=http://fleet-control.internal:8080
+  BACKEND_URL=http://fleet-control.internal:8080 \
+  INTERNAL_API_TOKEN=<same value as on fleet-control>
 fly deploy --app fleet-proxy
 cd ..
 
@@ -527,6 +533,7 @@ fly secrets set --app fleet-control \
   FLY_BROWSER_APP=fleet-browsers \
   API_KEYS=your-api-key-here \
   ADMIN_TOKEN=your-admin-token \
+  INTERNAL_API_TOKEN=<generate with: openssl rand -hex 32> \
   BROWSER_IMAGE=ghcr.io/steel-dev/steel-browser-api:latest \
   BROWSER_PROXY_DOMAIN=vibesite.app
 
@@ -570,7 +577,7 @@ cd backend && pytest -m integration -v
 make db-down
 ```
 
-Copy `backend/.env` and fill in your `FLY_API_TOKEN` before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance.
+Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, matching the proxy's) before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance.
 
 ---
 
@@ -584,7 +591,7 @@ Copy `backend/.env` and fill in your `FLY_API_TOKEN` before starting the backend
 - [x] **Pool Manager** — Atomic machine claiming with `FOR UPDATE SKIP LOCKED`, cold machine fallback start, Steel session creation, proxy registration, session recording (`pool_manager.py`)
 - [x] **Session Service** — Steel Browser session create/delete/get via HTTP (`session_service.py`)
 - [x] **Proxy Service** — Traffic routing via Fly cordon/uncordon + metadata tagging. Session-based URLs (`{session_id}.{domain}`) hide machine IDs from consumers (`proxy_service.py`)
-- [x] **Internal API router** — `GET /internal/resolve/{session_id}` for proxy→backend session validation (no auth, Fly internal network) (`routers/internal.py`)
+- [x] **Internal API router** — `GET /internal/resolve/{session_id}` for proxy→backend session validation (internal token auth; only resolves a session while its machine is still assigned to it) (`routers/internal.py`)
 - [x] **Public API router** — `POST /sessions`, `DELETE /sessions/{id}`, `PATCH /sessions/{id}/extend`, `GET /sessions/{id}` (`routers/sessions.py`)
 - [x] **Pool status router** — `GET /pool/status` (`routers/pool.py`)
 - [x] **Admin UI router** — Full dashboard API: machines CRUD, sessions CRUD, metrics, events, pool pause/resume (`routers/ui.py`)
@@ -616,7 +623,7 @@ Copy `backend/.env` and fill in your `FLY_API_TOKEN` before starting the backend
 ### Proxy — Complete
 - [x] **Go reverse proxy** — Lightweight HTTP proxy deployed as `fleet-proxy` on Fly.io (`proxy/main.go`)
 - [x] **Session-based routing** — URLs use `{session_id}.{proxy_domain}` subdomains. The proxy validates sessions against the control plane's `/internal/resolve` endpoint before forwarding to the target machine via Flycast.
-- [x] **In-memory caching** — Resolved sessions cached for 60s (positive) / 30s (negative) to minimize backend calls. No external dependencies (stdlib only).
+- [x] **Negative caching only** — Ended sessions are cached for 30s (bounded, in-memory). Live session → machine mappings are never cached: machines are reused, so a cached mapping could route a released session's URL to the next session on that machine. No external dependencies (stdlib only).
 - [x] **Stale URL protection** — Requests for released/expired sessions return HTTP 410 Gone, preventing Fly.io from auto-starting stopped machines.
 
 ### Infrastructure — Complete

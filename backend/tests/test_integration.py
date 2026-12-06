@@ -88,7 +88,11 @@ async def _wait_for_health(session_svc, machine_ip, machine_id, timeout=90):
     while asyncio.get_event_loop().time() < deadline:
         try:
             base = session_svc._base_url(machine_ip, machine_id)
-            resp = await session_svc.client.get(f"{base}/v1/health", timeout=10.0)
+            resp = await session_svc.client.get(
+                f"{base}/v1/health",
+                headers=session_svc._headers(machine_id),
+                timeout=10.0,
+            )
             if resp.status_code == 200:
                 return True
         except Exception:

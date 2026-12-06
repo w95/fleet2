@@ -19,6 +19,18 @@ def event_loop():
     loop.close()
 
 
+@pytest.fixture(autouse=True)
+def _not_on_fly(request, monkeypatch):
+    """Unit tests run as a local deployment unless they opt in to Fly.
+
+    FLY_APP_NAME changes behaviour (session creation requires a proxy domain
+    on Fly), so an inherited value must not leak into the unit tests.
+    Integration tests keep the real environment.
+    """
+    if "integration" not in request.keywords:
+        monkeypatch.delenv("FLY_APP_NAME", raising=False)
+
+
 @pytest_asyncio.fixture
 async def db_engine():
     """Create an in-memory SQLite async engine for testing."""

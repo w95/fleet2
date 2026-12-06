@@ -1,7 +1,7 @@
 """Pool manager — handles session claiming and machine lifecycle."""
 
 import logging
-import uuid
+import secrets
 from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +13,11 @@ from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
 
 logger = logging.getLogger(__name__)
+
+SESSION_ROUTING_NOT_CONFIGURED = (
+    "Session routing is not configured: BROWSER_PROXY_DOMAIN must be set "
+    "when running on Fly"
+)
 
 
 class PoolManager:
@@ -43,8 +48,15 @@ class PoolManager:
         4. Uncordon for traffic
         5. Return connection URLs
         """
+        # Refuse before claiming anything: without a proxy domain there is no
+        # per-session URL to hand out (see Settings.session_routing_configured).
+        if not settings.session_routing_configured:
+            raise RuntimeError(SESSION_ROUTING_NOT_CONFIGURED)
+
         ttl = ttl or settings.default_session_ttl
-        session_id = uuid.uuid4().hex[:12]
+        # The session ID is the only credential the proxy checks, so it must
+        # be unguessable. Lowercase hex keeps it a valid DNS label.
+        session_id = secrets.token_hex(16)
 
         # Step 1: Try hot machine
         machine = await ops.claim_hot_machine(db)
