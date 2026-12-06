@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -179,28 +180,33 @@ const (
 	// Fly's kill_timeout: how long after the signal Fly sends SIGKILL.
 	// proxy/fly.toml does not set it, so this is Fly's default.
 	defaultKillTimeout = 5 * time.Second
+	// How often a request that stays open (a WebSocket, a streamed
+	// response) has its session resolved again. See watchSession.
+	defaultSessionRecheckInterval = 30 * time.Second
 )
 
 // limits holds the server and transport limits in effect.
 type limits struct {
-	ReadHeaderTimeout     time.Duration
-	IdleTimeout           time.Duration
-	MaxHeaderBytes        int
-	BodyIdleTimeout       time.Duration
-	UpstreamHeaderTimeout time.Duration
-	ShutdownTimeout       time.Duration
-	KillTimeout           time.Duration
+	ReadHeaderTimeout      time.Duration
+	IdleTimeout            time.Duration
+	MaxHeaderBytes         int
+	BodyIdleTimeout        time.Duration
+	UpstreamHeaderTimeout  time.Duration
+	ShutdownTimeout        time.Duration
+	KillTimeout            time.Duration
+	SessionRecheckInterval time.Duration
 }
 
 func defaultLimits() limits {
 	return limits{
-		ReadHeaderTimeout:     defaultReadHeaderTimeout,
-		IdleTimeout:           defaultIdleTimeout,
-		MaxHeaderBytes:        defaultMaxHeaderBytes,
-		BodyIdleTimeout:       defaultBodyIdleTimeout,
-		UpstreamHeaderTimeout: defaultUpstreamHeaderTimeout,
-		ShutdownTimeout:       defaultShutdownTimeout,
-		KillTimeout:           defaultKillTimeout,
+		ReadHeaderTimeout:      defaultReadHeaderTimeout,
+		IdleTimeout:            defaultIdleTimeout,
+		MaxHeaderBytes:         defaultMaxHeaderBytes,
+		BodyIdleTimeout:        defaultBodyIdleTimeout,
+		UpstreamHeaderTimeout:  defaultUpstreamHeaderTimeout,
+		ShutdownTimeout:        defaultShutdownTimeout,
+		KillTimeout:            defaultKillTimeout,
+		SessionRecheckInterval: defaultSessionRecheckInterval,
 	}
 }
 
@@ -250,6 +256,7 @@ func loadLimits(getenv func(string) string) (limits, error) {
 	byteCount("PROXY_MAX_HEADER_BYTES", &l.MaxHeaderBytes, 4<<10, 1<<20)
 	duration("PROXY_BODY_IDLE_TIMEOUT", &l.BodyIdleTimeout, time.Second, 10*time.Minute)
 	duration("PROXY_UPSTREAM_HEADER_TIMEOUT", &l.UpstreamHeaderTimeout, time.Second, 10*time.Minute)
+	duration("PROXY_SESSION_RECHECK_INTERVAL", &l.SessionRecheckInterval, time.Second, 10*time.Minute)
 	drainOK := duration("PROXY_SHUTDOWN_TIMEOUT", &l.ShutdownTimeout, 0, 5*time.Minute)
 	killOK := duration("PROXY_KILL_TIMEOUT", &l.KillTimeout, time.Second, 5*time.Minute)
 	if drainOK && killOK && l.ShutdownTimeout >= l.KillTimeout {
@@ -438,6 +445,12 @@ type resolveResult struct {
 	errMsg    string
 	errStatus int
 	final     bool // the session can never become routable again; safe to cache
+	// The control plane gave one of its own answers: the session is live on
+	// machineID, or it is not live (not found, ended, not attached). False
+	// for a network error, a timeout, a 5xx (503 session_busy included), a
+	// 401/403 or an answer that is not the control plane's: those say
+	// nothing about the session.
+	definite bool
 }
 
 func backendError(msg string) resolveResult {
@@ -447,9 +460,15 @@ func backendError(msg string) resolveResult {
 // resolveSession asks the control plane whether a session is live and which
 // machine currently serves it.
 func resolveSession(sessionID string) resolveResult {
+	return resolveSessionCtx(context.Background(), sessionID)
+}
+
+// resolveSessionCtx is resolveSession, abandoned when ctx is done (then
+// quietly: the request it was for has ended).
+func resolveSessionCtx(ctx context.Context, sessionID string) resolveResult {
 	reqURL := fmt.Sprintf("%s/internal/resolve/%s", backendURL, url.PathEscape(sessionID))
 
-	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		log.Printf("Backend resolve request error for %s: %v", sessionID, err)
 		return backendError("backend unreachable")
@@ -458,7 +477,9 @@ func resolveSession(sessionID string) resolveResult {
 
 	resp, err := resolveClient.Do(req)
 	if err != nil {
-		log.Printf("Backend resolve error for %s: %v", sessionID, err)
+		if ctx.Err() == nil {
+			log.Printf("Backend resolve error for %s: %v", sessionID, err)
+		}
 		return backendError("backend unreachable")
 	}
 	defer resp.Body.Close()
@@ -472,7 +493,7 @@ func resolveSession(sessionID string) resolveResult {
 			log.Printf("Invalid resolve response for %s: %v", sessionID, err)
 			return backendError("invalid backend response")
 		}
-		return resolveResult{machineID: result.MachineID}
+		return resolveResult{machineID: result.MachineID, definite: true}
 
 	case http.StatusNotFound:
 		// FastAPI HTTPException format: {"detail": {"error": "...", "status": "..."}}
@@ -482,15 +503,16 @@ func resolveSession(sessionID string) resolveResult {
 		switch errResp.Detail.Error {
 		case "session_not_found":
 			// Not cached: an ID that is unknown now may be created later.
-			return resolveResult{errMsg: "session not found", errStatus: http.StatusNotFound}
+			return resolveResult{errMsg: "session not found", errStatus: http.StatusNotFound, definite: true}
 		case "session_not_active":
 			return resolveResult{
 				errMsg:    fmt.Sprintf("session ended (status: %s)", errResp.Detail.Status),
 				errStatus: http.StatusGone,
 				final:     true,
+				definite:  true,
 			}
 		case "session_machine_unbound":
-			return resolveResult{errMsg: "session is not attached to a machine", errStatus: http.StatusGone}
+			return resolveResult{errMsg: "session is not attached to a machine", errStatus: http.StatusGone, definite: true}
 		}
 		// A 404 that is not one of ours (wrong BACKEND_URL, route missing).
 		log.Printf("Unexpected resolve 404 for %s: %.200s", sessionID, body)
@@ -501,6 +523,86 @@ func resolveSession(sessionID string) resolveResult {
 		// Never treat these as "session ended", and never cache them.
 		log.Printf("Backend resolve for %s returned HTTP %d", sessionID, resp.StatusCode)
 		return backendError("backend error")
+	}
+}
+
+// --- Session re-check ---
+//
+// A session is resolved when a request for it arrives, and a request that
+// stays open (a WebSocket, a streamed response) would otherwise outlive the
+// session: only the machine's stop closes it, and a stop that keeps failing
+// is resent by the dead watcher about 90 seconds after the release. So
+// while a public request is open, its session is resolved again every
+// sessionRecheckInterval, and the request is cancelled when a definite
+// answer says the session is no longer live, or no longer on the machine the
+// request went to. Cancelling the request's context closes both sides:
+// httputil.ReverseProxy closes the machine's connection when the context of
+// an upgraded request is done and then the client's (Go 1.22,
+// handleUpgradeResponse), and a streamed response's body read fails, which
+// aborts the response.
+//
+// Only a definite answer closes a connection (resolveResult.definite): a
+// control plane that cannot be reached, answers 5xx (503 session_busy
+// included) or answers something that is not its own leaves it open, so an
+// outage of the control plane never cuts live sessions.
+//
+// Each re-check asks the control plane: there is no positive cache to bypass,
+// and the negative cache is not consulted. Load: one resolve per open public
+// request per interval. The first comes after a random delay of half to one
+// interval, so requests that began together do not re-check together; each
+// later one an interval after the previous answer.
+
+// sessionRecheckInterval is how often an open public request re-resolves its
+// session. main sets it from the limits.
+var sessionRecheckInterval = defaultSessionRecheckInterval
+
+// rechecks counts the watchers running, so tests can wait for them to stop.
+var rechecks sync.WaitGroup
+
+// firstRecheckDelay is uniform in [interval/2, interval].
+func firstRecheckDelay(interval time.Duration) time.Duration {
+	half := interval / 2
+	return half + time.Duration(rand.Int63n(int64(interval-half)+1))
+}
+
+// recheckVerdict says whether a re-check's answer closes a connection to
+// machineID, and why.
+func recheckVerdict(res resolveResult, machineID string) (closeIt bool, why string) {
+	switch {
+	case !res.definite:
+		return false, ""
+	case res.machineID == "":
+		return true, res.errMsg
+	case res.machineID != machineID:
+		return true, "session is now on machine " + res.machineID
+	}
+	return false, ""
+}
+
+// watchSession re-resolves sessionID until ctx is done, and calls cut (once,
+// then returns) when an answer closes the connection to machineID.
+func watchSession(ctx context.Context, sessionID, machineID string, interval time.Duration, cut func(why string)) {
+	timer := time.NewTimer(firstRecheckDelay(interval))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		res := resolveSessionCtx(ctx, sessionID)
+		if ctx.Err() != nil {
+			return
+		}
+		if closeIt, why := recheckVerdict(res, machineID); closeIt {
+			cut(why)
+			return
+		}
+		if !res.definite {
+			log.Printf("Re-check of session %s, machine %s got no answer (%s); the connection stays open",
+				sessionID, machineID, res.errMsg)
+		}
+		timer.Reset(interval)
 	}
 }
 
@@ -537,7 +639,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var machineID string
-	var route string // who the request was for, for log lines only
+	var sessionID string // set on the public route only
+	var route string     // who the request was for, for log lines only
 	if token := r.Header.Get(internalTokenHeader); token != "" {
 		// Direct machine-ID route, for control-plane-to-machine calls only.
 		// A machine ID is not a secret (the API returns it), so this route
@@ -567,6 +670,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		machineID = result.machineID
+		sessionID = subdomain
 		route = "session " + subdomain + ", machine " + machineID
 	}
 
@@ -597,6 +701,30 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		// req.Header.Set("X-Forwarded-Host", subdomain+"."+proxyDomain)
 	}
 
+	// On the public route, re-check the session while the request is open
+	// (see watchSession). The watcher has stopped by the time the handler
+	// returns.
+	var recheckCut atomic.Bool
+	if sessionID != "" {
+		ctx, cancel := context.WithCancel(r.Context())
+		watched := make(chan struct{})
+		rechecks.Add(1)
+		go func() {
+			defer rechecks.Done()
+			defer close(watched)
+			watchSession(ctx, sessionID, machineID, sessionRecheckInterval, func(why string) {
+				recheckCut.Store(true)
+				log.Printf("Closing the connection for session %s, machine %s: %s", sessionID, machineID, why)
+				cancel()
+			})
+		}()
+		defer func() {
+			cancel()
+			<-watched
+		}()
+		r = r.WithContext(ctx)
+	}
+
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		// The client stopped sending its request body. Checked first: the
 		// stalled read also cancels the request's context.
@@ -604,6 +732,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			log.Printf("Request body stalled for %s: nothing for %s (%v)", route, bodyIdleTimeout, err)
 			w.Header().Set("Connection", "close")
 			writeErrorCodeJSON(w, "request_timeout", "request body timed out", http.StatusRequestTimeout)
+			return
+		}
+		// A re-check found the session over before the machine answered.
+		if recheckCut.Load() {
+			writeErrorJSON(w, "session ended", http.StatusGone)
 			return
 		}
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
@@ -715,6 +848,7 @@ func main() {
 	}
 	proxyTransport = newProxyTransport(lim.UpstreamHeaderTimeout)
 	bodyIdleTimeout = lim.BodyIdleTimeout
+	sessionRecheckInterval = lim.SessionRecheckInterval
 
 	go sweepCacheLoop()
 
@@ -734,9 +868,9 @@ func main() {
 	log.Printf("Fleet proxy starting on :%s — routing *.%s via Flycast (%s), backend=%s",
 		port, proxyDomain, flycastAddr, backendURL)
 	log.Printf("Limits: read header %s, idle %s, max header %d bytes, body idle %s, upstream response header %s, "+
-		"shutdown drain %s (kill timeout %s)",
+		"shutdown drain %s (kill timeout %s), session re-check every %s",
 		lim.ReadHeaderTimeout, lim.IdleTimeout, lim.MaxHeaderBytes, lim.BodyIdleTimeout, lim.UpstreamHeaderTimeout,
-		lim.ShutdownTimeout, lim.KillTimeout)
+		lim.ShutdownTimeout, lim.KillTimeout, lim.SessionRecheckInterval)
 	if err := serve(ctx, srv, ln, lim.ShutdownTimeout); err != nil {
 		log.Fatal(err)
 	}

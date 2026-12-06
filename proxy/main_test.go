@@ -64,6 +64,10 @@ func (b *fakeBackend) hitCount() int {
 	return b.hits
 }
 
+// dropConnection is a reply that closes the connection without answering:
+// a network error for the proxy.
+var dropConnection = backendReply{status: -1}
+
 func (b *fakeBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -73,6 +77,12 @@ func (b *fakeBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reply, ok := b.sessions[strings.TrimPrefix(r.URL.Path, "/internal/resolve/")]
 	if !ok {
 		reply = unknown
+	}
+	if reply.status < 0 {
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			conn.Close()
+		}
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(reply.status)
@@ -540,8 +550,11 @@ func TestDefaultLimits(t *testing.T) {
 	if l.ReadHeaderTimeout != 10*time.Second || l.IdleTimeout != 120*time.Second ||
 		l.MaxHeaderBytes != 64<<10 || l.BodyIdleTimeout != 30*time.Second ||
 		l.UpstreamHeaderTimeout != 60*time.Second || l.ShutdownTimeout != 4*time.Second ||
-		l.KillTimeout != 5*time.Second {
+		l.KillTimeout != 5*time.Second || l.SessionRecheckInterval != 30*time.Second {
 		t.Errorf("defaults changed: %+v", l)
+	}
+	if sessionRecheckInterval != defaultSessionRecheckInterval {
+		t.Errorf("default session re-check interval = %s", sessionRecheckInterval)
 	}
 	// Fly's default kill_timeout is 5s; the drain must end before SIGKILL.
 	if l.ShutdownTimeout >= l.KillTimeout {
@@ -562,26 +575,28 @@ func TestDefaultLimits(t *testing.T) {
 
 func TestLimitsFromEnvironment(t *testing.T) {
 	env := map[string]string{
-		"PROXY_READ_HEADER_TIMEOUT":     "5s",
-		"PROXY_IDLE_TIMEOUT":            "2m30s",
-		"PROXY_MAX_HEADER_BYTES":        "32768",
-		"PROXY_BODY_IDLE_TIMEOUT":       "45s",
-		"PROXY_UPSTREAM_HEADER_TIMEOUT": " 90s ",
-		"PROXY_SHUTDOWN_TIMEOUT":        "0", // the one bare number accepted: no drain
-		"PROXY_KILL_TIMEOUT":            "30s",
+		"PROXY_READ_HEADER_TIMEOUT":      "5s",
+		"PROXY_IDLE_TIMEOUT":             "2m30s",
+		"PROXY_MAX_HEADER_BYTES":         "32768",
+		"PROXY_BODY_IDLE_TIMEOUT":        "45s",
+		"PROXY_UPSTREAM_HEADER_TIMEOUT":  " 90s ",
+		"PROXY_SHUTDOWN_TIMEOUT":         "0", // the one bare number accepted: no drain
+		"PROXY_KILL_TIMEOUT":             "30s",
+		"PROXY_SESSION_RECHECK_INTERVAL": "1m",
 	}
 	l, err := loadLimits(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := limits{
-		ReadHeaderTimeout:     5 * time.Second,
-		IdleTimeout:           150 * time.Second,
-		MaxHeaderBytes:        32768,
-		BodyIdleTimeout:       45 * time.Second,
-		UpstreamHeaderTimeout: 90 * time.Second,
-		ShutdownTimeout:       0,
-		KillTimeout:           30 * time.Second,
+		ReadHeaderTimeout:      5 * time.Second,
+		IdleTimeout:            150 * time.Second,
+		MaxHeaderBytes:         32768,
+		BodyIdleTimeout:        45 * time.Second,
+		UpstreamHeaderTimeout:  90 * time.Second,
+		ShutdownTimeout:        0,
+		KillTimeout:            30 * time.Second,
+		SessionRecheckInterval: time.Minute,
 	}
 	if l != want {
 		t.Errorf("limits = %+v, want %+v", l, want)
@@ -631,6 +646,10 @@ func TestInvalidLimitsAreRejected(t *testing.T) {
 		"body idle long":   {"PROXY_BODY_IDLE_TIMEOUT", "11m", "out of range"},
 		"kill no unit":     {"PROXY_KILL_TIMEOUT", "5", "is not a duration"},
 		"kill too long":    {"PROXY_KILL_TIMEOUT", "6m", "out of range"},
+		"recheck no unit":  {"PROXY_SESSION_RECHECK_INTERVAL", "30", "is not a duration"},
+		"recheck zero":     {"PROXY_SESSION_RECHECK_INTERVAL", "0", "out of range"},
+		"recheck short":    {"PROXY_SESSION_RECHECK_INTERVAL", "500ms", "out of range"},
+		"recheck long":     {"PROXY_SESSION_RECHECK_INTERVAL", "11m", "out of range"},
 	}
 	for label, tc := range cases {
 		t.Run(label, func(t *testing.T) {
@@ -652,7 +671,8 @@ func TestInvalidLimitsAreRejected(t *testing.T) {
 	// Every bad variable is reported at once, not one per restart.
 	_, err := loadLimits(func(k string) string { return "nope" })
 	for _, name := range []string{"PROXY_READ_HEADER_TIMEOUT", "PROXY_IDLE_TIMEOUT", "PROXY_MAX_HEADER_BYTES",
-		"PROXY_BODY_IDLE_TIMEOUT", "PROXY_UPSTREAM_HEADER_TIMEOUT", "PROXY_SHUTDOWN_TIMEOUT", "PROXY_KILL_TIMEOUT"} {
+		"PROXY_BODY_IDLE_TIMEOUT", "PROXY_UPSTREAM_HEADER_TIMEOUT", "PROXY_SHUTDOWN_TIMEOUT", "PROXY_KILL_TIMEOUT",
+		"PROXY_SESSION_RECHECK_INTERVAL"} {
 		if err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("error %v does not report %s", err, name)
 		}
