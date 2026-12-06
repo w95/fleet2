@@ -10,8 +10,9 @@ and the generation that move produced. No ORM object crosses a phase.
   ``commit_started``, is also the outcome of a session's hot claim, once Fly
   reports the claimed machine started.
 * ``stop_claimed``: a claimed ``stopping`` machine is cordoned, stopped with
-  the kill timeout and polled until Fly reports it stopped, then moved to
-  ``cold``. Release (user, TTL, admin) and admin stop use it.
+  the kill timeout and polled until Fly reports it stopped, the stop retried
+  within the release's limit, then moved to ``cold``. Release (user, TTL,
+  admin) and admin stop use it.
 * ``register_traffic``: uncordon (required, retried) and session metadata
   (best effort) for a machine just assigned to a session.
 
@@ -60,6 +61,8 @@ from app.services.machine_service import MachineService
 from app.services.proxy_service import ProxyService
 from app.workers import phases
 from app.workers.phases import (
+    GONE,
+    NOT_CONFIRMED,
     STOPPED,
     LOST,
     UNKNOWN,
@@ -190,14 +193,59 @@ TAKEN_OVER = "taken_over"  # the claim no longer held; nothing more was sent
 # Fly reported the machine stopped, but phase 3 was cut off or failed, and
 # may or may not have committed: the row is cold or still stopping.
 UNCONFIRMED = "unconfirmed"
+# Fly reported the machine stopped, but phase 3 found the row taken over
+# meanwhile, so it was not marked cold by this flow.
+STOPPED_TAKEN_OVER = "stopped_taken_over"
 
 # The whole of a release after its phase 1 commit (phases 2 and 3) ends
-# within this many seconds. Cordon (up to 10s at the HTTP client), stop (up
-# to 30s) and the 30-second poll would otherwise add up past it.
+# within this many seconds. The cordon (up to 10s at the HTTP client) and the
+# stop's attempts and polls, retried until Fly reports the machine stopped,
+# would otherwise go on past it.
 RELEASE_LIMIT_SECONDS = 45
 
 # Kept at the end of the limit for phase 3's write.
 _PHASE3_RESERVE_SECONDS = 2.0
+
+# The stop is retried within the limit. A machine keeps every connection to
+# it until it stops, so a stop that failed, or that Fly accepted but has not
+# carried out, is sent again rather than left to the dead watcher, which
+# resends it only once the claim is 90 seconds old.
+#
+# After a stop Fly accepted, the machine is read for at most this long before
+# the stop is sent again: the 10-second kill timeout the stop carries, plus
+# margin. When Fly accepts the stops and ignores them, two full attempts and
+# part of a third fit in the limit.
+STOP_ATTEMPT_POLL_SECONDS = 15
+# One stop request is given at most this long (the HTTP client allows 30),
+# so a hung stop leaves time for another.
+STOP_REQUEST_SECONDS = 15
+# After a stop that failed, the machine is read during a pause before the
+# next attempt (a failed answer may still have stopped it, and a stop sent
+# again to a machine already stopping may be refused). The pause doubles from
+# the first value to the second: 0.5, 1, 2, 4, 4, ... seconds, so about a
+# dozen attempts at most fit in the limit against a Fly that fails at once.
+STOP_RETRY_PAUSE_SECONDS = 0.5
+STOP_RETRY_PAUSE_MAX_SECONDS = 4.0
+
+
+def stop_retry_pause(failures: int) -> float:
+    """The pause after the ``failures``-th failed stop in a row (from 1)."""
+    return min(STOP_RETRY_PAUSE_MAX_SECONDS, STOP_RETRY_PAUSE_SECONDS * 2 ** (failures - 1))
+
+
+# The stop outcomes reached only after a poll saw Fly report ``stopped``.
+FLY_REPORTED_STOPPED = frozenset({COLD, UNCONFIRMED, STOPPED_TAKEN_OVER})
+
+
+def stop_confirmed(outcome: str | None) -> bool | None:
+    """Whether a poll saw Fly report the machine stopped during a stop that
+    ended in ``outcome``: True for ``COLD``, ``UNCONFIRMED`` and
+    ``STOPPED_TAKEN_OVER`` (stopped on Fly, whatever became of the row),
+    False for ``STOPPING`` and ``TAKEN_OVER``, None when no stop ran
+    (``outcome`` None)."""
+    if outcome is None:
+        return None
+    return outcome in FLY_REPORTED_STOPPED
 
 
 def release_deadline() -> float:
@@ -215,19 +263,34 @@ async def stop_claimed(
     poll_seconds: float | None = None,
     deadline: float | None = None,
     is_leader: LeaderCheck | None = None,
+    max_attempts: int | None = None,
 ) -> str:
     """Phases 2 and 3 of a release or an admin stop, for a claim in
     ``stopping``.
 
     Phase 2: cordon, then stop with the kill timeout, each re-checked
     immediately before it is sent. Then read the machine until Fly reports
-    it stopped, for at most ``poll_seconds`` (``phases.STOP_POLL_SECONDS`` by
-    default). The mutations are sent while the claim is young; the poll is a
-    read and may outlast the claim's deadline.
+    it stopped, for at most ``poll_seconds`` (``STOP_ATTEMPT_POLL_SECONDS``
+    by default). The mutations are sent while the claim is young; the poll
+    is a read and may outlast the claim's deadline.
+
+    The stop is retried until Fly reports the machine stopped or the limit
+    below is reached: after a stop that failed (an error, an unusable
+    answer, or no answer within ``STOP_REQUEST_SECONDS``) the machine is
+    read during a pause (``stop_retry_pause``) and the stop sent again;
+    after a stop whose poll did not confirm it, the stop is sent again at
+    once. Every attempt goes through the one re-check (``claimed_call``), so
+    a takeover ends the retries with nothing more sent (``TAKEN_OVER``), and
+    so does a claim too old to send under (``STOPPING``). A machine Fly
+    reports gone ends them too (``STOPPING``, for the dead watcher), and so
+    does a re-check that cannot be made (a database error or its own
+    timeout: nothing is sent, ``STOPPING``). ``max_attempts`` caps the
+    stops sent (None, the default: until the limit); the TTL enforcer and
+    a failed allocation's clean-up pass one. The cordon is sent once.
 
     Phase 3: ``stopping → cold``, guarded on the claim's generation, only when
     Fly reported ``stopped``. If the dead watcher took the row over meanwhile
-    the move is refused; that is a normal outcome.
+    the move is refused; that is a normal outcome (``STOPPED_TAKEN_OVER``).
 
     ``deadline`` (event-loop clock; ``release_deadline()`` by default) bounds
     phases 2 and 3 together: phase 2 is cut off ``_PHASE3_RESERVE_SECONDS``
@@ -237,10 +300,12 @@ async def stop_claimed(
 
     Best effort, deliberately: a failed cordon is logged and the stop is
     still sent. The session has already ended, the proxy no longer resolves
-    it, and the stop is what severs every connection. This is one of the two
+    it for new connections (and closes open ones at its next re-check), and
+    the stop is what severs every connection. This is one of the two
     exceptions to "any failure in the Fly phase leaves the row in flight"
-    (the other is creation's advisory wait for ``started``). A failed or
-    unconfirmed stop leaves the row ``stopping`` for the dead watcher.
+    (the other is creation's advisory wait for ``started``). A stop still
+    failed or unconfirmed when the limit is reached leaves the row
+    ``stopping`` for the dead watcher.
 
     Never raises an ``Exception``: phase 1 has already committed (the
     session is ended), so a database error in a re-check or in phase 3 is
@@ -254,12 +319,13 @@ async def stop_claimed(
     """
     if poll_seconds is None:
         # Read at call time, not at import, so it can be patched.
-        poll_seconds = phases.STOP_POLL_SECONDS
+        poll_seconds = STOP_ATTEMPT_POLL_SECONDS
     if deadline is None:
         deadline = release_deadline()
     try:
         return await _stop_claimed(
-            session_factory, machine_svc, claim, reason, poll_seconds, deadline, is_leader
+            session_factory, machine_svc, claim, reason, poll_seconds, deadline,
+            is_leader, max_attempts,
         )
     except NotLeader:
         logger.info(
@@ -277,20 +343,31 @@ async def stop_claimed(
 
 
 async def _stop_claimed(
-    session_factory, machine_svc, claim, reason, poll_seconds, deadline, is_leader
+    session_factory, machine_svc, claim, reason, poll_seconds, deadline, is_leader,
+    max_attempts,
 ) -> str:
     machine_id = claim.machine_id
     loop = asyncio.get_running_loop()
+    limit = asyncio.timeout_at(deadline - _PHASE3_RESERVE_SECONDS)
     try:
-        async with asyncio.timeout_at(deadline - _PHASE3_RESERVE_SECONDS):
+        async with limit:
             seen = await _stop_phase_two(
-                session_factory, machine_svc, claim, poll_seconds, is_leader
+                session_factory, machine_svc, claim, poll_seconds, is_leader, max_attempts
             )
     except TimeoutError:
-        logger.warning(
-            f"Machine {machine_id}: the release's {RELEASE_LIMIT_SECONDS}s limit "
-            f"was reached; it stays stopping until the dead watcher reconciles it"
-        )
+        if limit.expired():
+            logger.warning(
+                f"Machine {machine_id}: the release's {RELEASE_LIMIT_SECONDS}s "
+                f"limit was reached; it stays stopping until the dead watcher "
+                f"reconciles it"
+            )
+        else:
+            # A re-check ran out of its own time (FLY_PHASE_SECONDS).
+            logger.warning(
+                f"Machine {machine_id}: a claim re-check could not be made in "
+                f"time; nothing more sent, and it stays stopping until the "
+                f"dead watcher reconciles it"
+            )
         return STOPPING
     if seen != STOPPED:
         return seen
@@ -342,18 +419,20 @@ async def _mark_cold(session_factory, claim, reason, left) -> str:
                 f"Machine {machine_id} stopped, but was taken over meanwhile "
                 f"(now {result.from_state}); not marked cold"
             )
-            return TAKEN_OVER
+            return STOPPED_TAKEN_OVER
         await db.commit()
     return COLD
 
 
 async def _stop_phase_two(
-    session_factory, machine_svc, claim, poll_seconds, is_leader
+    session_factory, machine_svc, claim, poll_seconds, is_leader, max_attempts
 ) -> str:
-    """Cordon, stop, poll. Returns ``STOPPED`` (the poll's outcome) when Fly
-    reported the machine stopped, else ``STOPPING`` or ``TAKEN_OVER``.
-    ``NotLeader`` propagates: it is not a failed cordon, so no stop
-    follows it."""
+    """Cordon, then stop and poll, the stop retried (see ``stop_claimed``).
+    Returns ``STOPPED`` (the poll's outcome) when Fly reported the machine
+    stopped, else ``STOPPING`` or ``TAKEN_OVER``; until then it goes on
+    until ``max_attempts`` stops have been sent (None: no cap) or the
+    caller's limit cancels it. ``NotLeader`` propagates: it is not a failed
+    cordon or stop, so nothing follows it."""
     machine_id = claim.machine_id
     try:
         if not await claimed_call(
@@ -362,40 +441,90 @@ async def _stop_phase_two(
             lambda: machine_svc.cordon(machine_id),
             is_leader=is_leader,
         ):
-            logger.warning(f"Machine {machine_id} was taken over before the cordon; nothing sent")
-            return TAKEN_OVER
+            return _stop_refused(claim, "the cordon")
     except FlyCallFailed as e:
         # Best effort (see stop_claimed): the stop still follows.
         logger.warning(f"Failed to cordon machine {machine_id}: {e}; stopping it anyway")
 
-    try:
-        if not await claimed_call(
-            session_factory,
-            claim,
-            lambda: machine_svc.stop_machine(machine_id),
-            is_leader=is_leader,
-        ):
-            logger.warning(f"Machine {machine_id} was taken over before the stop; not stopping it")
-            return TAKEN_OVER
-    except FlyCallFailed as e:
-        logger.error(
-            f"Failed to stop machine {machine_id}: {e}; it stays stopping "
-            f"until the dead watcher reconciles it"
-        )
-        return STOPPING
+    failures = 0  # failed stops in a row, for the pause
+    attempt = 0
+    while True:
+        attempt += 1
+        last = max_attempts is not None and attempt >= max_attempts
+        try:
+            sent = await claimed_call(
+                session_factory,
+                claim,
+                lambda: machine_svc.stop_machine(machine_id),
+                limit=STOP_REQUEST_SECONDS,
+                is_leader=is_leader,
+            )
+        except FlyCallFailed as e:
+            if last:
+                logger.warning(
+                    f"Failed to stop machine {machine_id} (attempt {attempt} of "
+                    f"{max_attempts}): {e}; it stays stopping until the dead "
+                    f"watcher reconciles it"
+                )
+                return STOPPING
+            failures += 1
+            pause = stop_retry_pause(failures)
+            logger.warning(
+                f"Failed to stop machine {machine_id} (attempt {attempt}): {e}; "
+                f"reading it for {pause:g}s, then stopping it again"
+            )
+            # A read only. The failed answer may still have stopped it, or
+            # Fly may refuse a stop sent again to a machine already stopping.
+            seen = await poll_until_stopped(
+                machine_svc, machine_id, pause, is_leader=is_leader
+            )
+        else:
+            if not sent:
+                return _stop_refused(claim, f"stop attempt {attempt}")
+            failures = 0
+            seen = await poll_until_stopped(
+                machine_svc, machine_id, poll_seconds, is_leader=is_leader
+            )
+            if seen.outcome == NOT_CONFIRMED:
+                logger.warning(
+                    f"Machine {machine_id}: stop (attempt {attempt}) not "
+                    f"confirmed within {poll_seconds:g}s (Fly last said "
+                    f"{seen.last_seen}); "
+                    + ("it stays stopping until the dead watcher reconciles it"
+                       if last else "stopping it again")
+                )
+        if seen.outcome == STOPPED:
+            if attempt > 1:
+                logger.info(f"Machine {machine_id} stopped after {attempt} stop attempts")
+            return STOPPED
+        if seen.outcome == GONE:
+            # Not a stop either: nothing more to send to it.
+            logger.warning(
+                f"Machine {machine_id} is gone from Fly ({seen.last_seen}) while "
+                f"stopping; it stays stopping until the dead watcher reconciles it"
+            )
+            return STOPPING
+        if last:
+            return STOPPING
 
-    seen = await poll_until_stopped(
-        machine_svc, machine_id, poll_seconds, is_leader=is_leader
-    )
-    if seen.outcome != STOPPED:
-        # Not confirmed in time, or gone from Fly: either way not a stop.
+
+def _stop_refused(claim: Claim, before: str) -> str:
+    """The re-check before ``before`` (the cordon, or a stop attempt)
+    refused, so nothing was sent. ``TAKEN_OVER`` when its read showed the
+    claim gone; otherwise the claim is too old to send under (a stop queued
+    too long, say), and the row stays ``stopping`` for the dead watcher."""
+    if phases.seen_lost(claim):
         logger.warning(
-            f"Machine {machine_id}: stop not confirmed ({seen.outcome}, Fly "
-            f"last said {seen.last_seen}); it stays stopping until the dead "
-            f"watcher reconciles it"
+            f"Machine {claim.machine_id} was taken over before {before}; "
+            f"nothing more sent to it"
         )
-        return STOPPING
-    return STOPPED
+        return TAKEN_OVER
+    logger.warning(
+        f"Machine {claim.machine_id}: its claim is too old to send {before} "
+        f"under; nothing sent, and it stays stopping until the dead watcher "
+        f"reconciles it"
+    )
+    return STOPPING
 
 
 # --- Traffic ---

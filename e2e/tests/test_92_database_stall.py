@@ -57,7 +57,7 @@ def test_requests_during_the_stall_do_not_answer(stall):
 def test_the_stack_recovers_after_the_stall(stall, control, db, fly):
     assert control.healthy()
     s = control.create_ok(KEY_A, ttl=300)
-    assert control.release(s["id"]).json() == {"status": "released"}
+    assert control.release(s["id"]).json() == {"status": "released", "stop_confirmed": True}
 
 
 def test_no_session_is_created_for_a_client_that_gave_up(stall, db, fly):

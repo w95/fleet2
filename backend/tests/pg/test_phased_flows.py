@@ -410,7 +410,7 @@ async def test_delete_holds_no_connection_during_its_fly_calls(assigned, api, re
     Fly call."""
     response = await api.delete("/sessions/s1", headers=KEY)
 
-    assert response.json() == {"status": "released"}
+    assert response.json() == {"status": "released", "stop_confirmed": True}
     assert rec.names == ["cordon", "stop_machine", "find_machine"]
     assert rec.checked_out() == [0, 0, 0]
 
@@ -1200,7 +1200,9 @@ async def test_a_release_that_cannot_get_the_session_lock_answers_503_and_change
     assert rec.calls == []
     assert await _events(pg_sessions, "session_released") == 0
     # Retryable: it works once the lock is free.
-    assert (await api.delete("/sessions/s1", headers=KEY)).json() == {"status": "released"}
+    assert (await api.delete("/sessions/s1", headers=KEY)).json() == {
+        "status": "released", "stop_confirmed": True,
+    }
 
 
 async def test_the_pool_manager_raises_lock_busy_on_a_release_that_times_out(
@@ -1321,7 +1323,9 @@ async def test_release_phase_three_is_refused_when_the_row_was_reclaimed_while_s
     finally:
         release.cancel()
 
-    assert (result.outcome, result.machine) == (RELEASED, machine_flows.TAKEN_OVER)
+    # Fly did report it stopped: the stop is confirmed, the row is not ours.
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.STOPPED_TAKEN_OVER)
+    assert result.stop_confirmed is True
     machine = await _machine(pg_sessions, "m1")
     assert (machine.pool, machine.generation) == ("stopping", claimed + 1)
     assert ("stopping", "cold", "session_released: user_release") not in (
@@ -1819,6 +1823,8 @@ async def test_extend_refuses_a_live_session_that_is_not_bound_to_its_machine(
 def short_release_limit(monkeypatch):
     monkeypatch.setattr(machine_flows, "RELEASE_LIMIT_SECONDS", 3)
     monkeypatch.setattr(machine_flows, "_PHASE3_RESERVE_SECONDS", 0.5)
+    monkeypatch.setattr(machine_flows, "STOP_RETRY_PAUSE_SECONDS", 0.05)
+    monkeypatch.setattr(machine_flows, "STOP_RETRY_PAUSE_MAX_SECONDS", 0.2)
 
 
 async def test_delete_returns_within_the_release_limit_when_fly_never_reports_stopped(
@@ -1831,7 +1837,7 @@ async def test_delete_returns_within_the_release_limit_when_fly_never_reports_st
     response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 8)
     elapsed = loop.time() - started
 
-    assert response.json() == {"status": "released"}
+    assert response.json() == {"status": "released", "stop_confirmed": False}
     assert elapsed < 4.5, elapsed
     assert (await _machine(pg_sessions, "m1")).pool == "stopping"
     assert (await _session(pg_sessions, "s1")).status == "released"
@@ -1850,9 +1856,101 @@ async def test_a_stop_that_hangs_is_cut_at_the_release_limit(
     response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 8)
     elapsed = loop.time() - started
 
-    assert response.json() == {"status": "released"}
+    assert response.json() == {"status": "released", "stop_confirmed": False}
     assert elapsed < 4.5, elapsed
     assert (await _machine(pg_sessions, "m1")).pool == "stopping"
+
+
+def stop_fails(rec, machine_id: str, times: int | None):
+    """Fly's stop answers an error ``times`` times (every time with None),
+    then stops the machine: reads report ``started`` until then."""
+    rec.fly_state[machine_id] = "started"
+    failed = 0
+
+    async def stop(*args, **kwargs):
+        nonlocal failed
+        if times is None or failed < times:
+            failed += 1
+            raise RuntimeError("Fly answered 500")
+        rec.fly_state[machine_id] = "stopped"
+
+    rec.hooks["stop_machine"] = stop
+
+
+async def test_delete_retries_a_stop_that_failed_once_and_confirms_it(
+    assigned, pg_sessions, api, rec, short_release_limit
+):
+    stop_fails(rec, "m1", times=1)
+
+    response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 8)
+
+    assert response.json() == {"status": "released", "stop_confirmed": True}
+    assert rec.names.count("stop_machine") == 2
+    assert rec.names[0] == "cordon"
+    # No connection held during any attempt, nor during the reads between.
+    assert set(rec.checked_out()) == {0}
+    assert (await _machine(pg_sessions, "m1")).pool == "cold"
+
+
+async def test_delete_whose_stop_keeps_failing_answers_within_the_limit_unconfirmed(
+    assigned, pg_sessions, api, rec, short_release_limit
+):
+    stop_fails(rec, "m1", times=None)
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 8)
+    elapsed = loop.time() - started
+
+    assert response.json() == {"status": "released", "stop_confirmed": False}
+    assert elapsed < 4.5, elapsed
+    assert rec.names.count("stop_machine") >= 5
+    assert set(rec.checked_out()) == {0}
+    assert (await _machine(pg_sessions, "m1")).pool == "stopping"
+    assert (await _session(pg_sessions, "s1")).status == "released"
+
+
+async def test_a_failed_allocation_sends_one_stop_and_answers_quickly(
+    pg_seed, pg_sessions, pm, rec, proxy_domain, short_release_limit, monkeypatch
+):
+    monkeypatch.setattr(machine_flows, "UNCORDON_BACKOFF_SECONDS", 0.01)
+    await pg_seed(make_machine("m1", pool="hot"))
+    rec.fly_state["m1"] = "started"
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("Fly answered 500")
+
+    rec.hooks["uncordon"] = fail
+    rec.hooks["stop_machine"] = fail
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    with pytest.raises(pool_manager.AllocationFailed, match="stopping"):
+        await asyncio.wait_for(pm.create_session(ttl=300), 8)
+
+    assert loop.time() - started < 1.5
+    assert rec.names.count("stop_machine") == 1
+    assert (await _machine(pg_sessions, "m1")).pool == "stopping"
+
+
+async def test_a_takeover_between_stop_attempts_ends_the_retries(
+    assigned, pg_sessions, api, rec, short_release_limit
+):
+    """The row is taken over (as by the dead watcher) after the first stop
+    failed: the next attempt's re-check reads it and sends nothing more."""
+    rec.fly_state["m1"] = "started"
+
+    async def fail_after_a_takeover(*args, **kwargs):
+        await _take_over(pg_sessions, "m1", states.STOPPING)
+        raise RuntimeError("Fly answered 500")
+
+    rec.hooks["stop_machine"] = fail_after_a_takeover
+
+    response = await asyncio.wait_for(api.delete("/sessions/s1", headers=KEY), 8)
+
+    assert response.json() == {"status": "released", "stop_confirmed": False}
+    assert rec.names.count("stop_machine") == 1
+    assert (await _machine(pg_sessions, "m1")).pool == states.DESTROY_QUEUE
 
 
 async def test_a_cold_start_phase_three_timeout_says_what_is_true(

@@ -108,6 +108,8 @@ services:
       PROXY_UPSTREAM_HEADER_TIMEOUT: 3s
       PROXY_IDLE_TIMEOUT: 5s
       PROXY_MAX_HEADER_BYTES: "8192"
+      # Open WebSockets and streams re-resolve their session this often.
+      PROXY_SESSION_RECHECK_INTERVAL: 3s
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 2s

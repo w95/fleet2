@@ -1,19 +1,31 @@
 """Fake-Fly failures while a session is released and machines are created or
-destroyed. DELETE /sessions/{id} still answers 200 released within its bound
-(nothing after phase 1 turns the answer into an error), the session is
-refused from that instant, and the machine is recovered by the dead watcher.
+destroyed. DELETE /sessions/{id} retries a failed or unconfirmed stop within
+its bound and still answers 200 released within it (nothing after phase 1
+turns the answer into an error), saying whether the stop was confirmed; the
+session is refused from that instant, an open WebSocket to it is closed by
+the proxy's re-check even when the stop never takes, and the machine is
+recovered by the dead watcher.
 """
 
 import json
+import threading
 import time
 
 import pytest
+
 from websockets.exceptions import ConnectionClosed
 
 from conftest import in_flight, wait_settled
 from harness import ADMIN, DESIRED, KEY_A, proxy_get, proxy_ws, wait_until
 
 RELEASE_LIMIT = 45
+# PROXY_SESSION_RECHECK_INTERVAL in docker-compose.yml.
+RECHECK_INTERVAL = 3
+# A close may take this much beyond one interval: the resolve itself, and
+# the release's phase 1 commit after the DELETE was sent.
+RECHECK_SLACK = 2
+# Every stop for the machine fails while the release runs.
+ALWAYS = 1000
 # A stop that never took: the dead watcher resends it 90 seconds after the
 # release's claim, and moves the row to cold at the pass after the next
 # deadline, 90 seconds later.
@@ -30,20 +42,30 @@ def usable(db):
                60, what="a usable machine")
 
 
-def released_quickly(control, sid) -> float:
+def released_in_bound(control, sid, *, confirmed: bool) -> float:
+    """DELETE answers 200 released within the release bound, saying whether
+    the stop was confirmed. Returns how long it took."""
     began = time.time()
     r = control.release(sid)
     took = time.time() - began
     assert r.status_code == 200, r.text
-    assert r.json() == {"status": "released"}
+    assert r.json() == {"status": "released", "stop_confirmed": confirmed}
     assert took <= RELEASE_LIMIT + 2, took
     return took
+
+
+def stop_statuses(fly, machine_id: str, since: int) -> list[int]:
+    """The statuses of the stops sent to ``machine_id`` after ``since``
+    (``fly.seq()``): a machine is reused, so earlier sessions' stops are
+    not counted. None for a call still hanging."""
+    return [c["status"] for c in fly.calls(since)
+            if c["endpoint"] == "stop" and c["machine_id"] == machine_id]
 
 
 def test_a_failed_cordon_still_stops_the_machine(settled, control, db, fly):
     s = control.create_ok(KEY_A, ttl=300)
     fly.fault("cordon", machine_id=s["machine_id"])
-    released_quickly(control, s["id"])
+    released_in_bound(control, s["id"], confirmed=True)
     assert db.machine(s["machine_id"])["pool"] == "cold"
     assert fly.state(s["machine_id"]) == "stopped"
 
@@ -51,7 +73,22 @@ def test_a_failed_cordon_still_stops_the_machine(settled, control, db, fly):
 def test_failed_reads_during_the_stop_poll_are_not_taken_for_a_stop(settled, control, db, fly):
     s = control.create_ok(KEY_A, ttl=300)
     fly.fault("get", machine_id=s["machine_id"], count=3)
-    released_quickly(control, s["id"])
+    released_in_bound(control, s["id"], confirmed=True)
+    assert db.machine(s["machine_id"])["pool"] == "cold"
+    assert fly.state(s["machine_id"]) == "stopped"
+
+
+def test_a_stop_that_fails_once_is_retried_and_confirmed(settled, control, db, fly):
+    s = control.create_ok(KEY_A, ttl=300)
+    with proxy_ws(s["id"]) as ws:
+        json.loads(ws.recv(timeout=10))
+        since = fly.seq()
+        fly.fault("stop", machine_id=s["machine_id"])
+        took = released_in_bound(control, s["id"], confirmed=True)
+        # Closed by the stop itself, before DELETE answered.
+        assert not still_open(ws)
+    assert took < 15, took
+    assert stop_statuses(fly, s["machine_id"], since) == [500, 200]
     assert db.machine(s["machine_id"])["pool"] == "cold"
     assert fly.state(s["machine_id"]) == "stopped"
 
@@ -66,52 +103,77 @@ def still_open(ws) -> bool:
 
 @pytest.fixture(scope="module")
 def failed_stop(request):
-    """A session with an open WebSocket, released while Fly's stop answers
-    500. What was seen right after the DELETE answered."""
+    """A session with an open WebSocket, released while every stop of its
+    machine answers 500. The DELETE runs in a thread; meanwhile the
+    WebSocket is watched until it closes. What was seen."""
     db, fly, control = (request.getfixturevalue(n) for n in ("db", "fly", "control"))
     wait_until(lambda: not db.live_sessions()
                and any(r["pool"] in ("cold", "hot") for r in db.machines()),
                60, what="a usable machine")
     s = control.create_ok(KEY_A, ttl=300)
+    seen: dict = {"session": s}
     with proxy_ws(s["id"]) as ws:
         json.loads(ws.recv(timeout=10))
-        fly.fault("stop", machine_id=s["machine_id"])
-        took = released_quickly(control, s["id"])
-        fly.clear_faults()
-        return {
-            "session": s,
-            "took": took,
-            "session_row": db.session(s["id"]),
-            "machine_row": db.machine(s["machine_id"]),
-            "on_fly": fly.machine(s["machine_id"]),
-            "proxy": proxy_get(s["id"], "/").status_code,
-            "ws_open": still_open(ws),
-        }
+        since = fly.seq()
+        fly.fault("stop", machine_id=s["machine_id"], count=ALWAYS)
+
+        def delete():
+            began = time.time()
+            r = control.release(s["id"])
+            seen["delete"] = (r.status_code, r.json())
+            seen["took"] = time.time() - began
+
+        thread = threading.Thread(target=delete)
+        began = time.time()
+        thread.start()
+        try:
+            # Echoes until the proxy's re-check closes it.
+            while time.time() - began < RELEASE_LIMIT and still_open(ws):
+                time.sleep(0.2)
+            seen["ws_closed_after"] = time.time() - began
+            seen["ws_open_after_close"] = still_open(ws)
+            thread.join(RELEASE_LIMIT + 15)
+        finally:
+            fly.clear_faults()
+    seen["session_row"] = db.session(s["id"])
+    seen["machine_row"] = db.machine(s["machine_id"])
+    seen["on_fly"] = fly.machine(s["machine_id"])
+    seen["proxy"] = proxy_get(s["id"], "/").status_code
+    seen["stops"] = stop_statuses(fly, s["machine_id"], since)
+    return seen
 
 
-def test_a_failed_stop_answers_released_and_leaves_the_machine_stopping(failed_stop):
+def test_a_stop_that_keeps_failing_is_retried_until_the_bound(failed_stop):
     seen = failed_stop
-    assert seen["took"] < 10, seen["took"]
+    assert seen["delete"] == (200, {"status": "released", "stop_confirmed": False}), seen["delete"]
+    # It kept trying for the whole bound, and answered within it.
+    assert RELEASE_LIMIT - 10 <= seen["took"] <= RELEASE_LIMIT + 2, seen["took"]
+    assert len(seen["stops"]) >= 5 and set(seen["stops"]) == {500}, seen["stops"]
     assert seen["session_row"]["status"] == "released"
     assert seen["machine_row"]["pool"] == "stopping"
     assert seen["on_fly"]["state"] == "started" and seen["on_fly"]["cordoned"] is True
     assert seen["proxy"] == 410
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "F4: a released session's open WebSocket keeps working when Fly's stop "
-    "fails: only the stop severs connections, and the dead watcher resends "
-    "it 90 s later (machine_flows.stop_claimed; proxy/main.go checks only new "
-    "connections)"))
 def test_a_released_sessions_websocket_is_cut_even_when_the_stop_fails(failed_stop):
-    assert failed_stop["ws_open"] is False
+    """The machine never stopped, so only the proxy's re-check can close it:
+    within one re-check interval of the release."""
+    seen = failed_stop
+    assert seen["ws_closed_after"] <= RECHECK_INTERVAL + RECHECK_SLACK, seen["ws_closed_after"]
+    assert seen["ws_open_after_close"] is False
 
 
 def test_a_hung_stop_answers_within_the_release_bound(usable, control, db, fly):
     s = control.create_ok(KEY_A, ttl=300)
-    fly.fault("stop", mode="hang", seconds=50, machine_id=s["machine_id"])
-    took = released_quickly(control, s["id"])
-    assert took >= 25, took  # it did wait for the stop
+    since = fly.seq()
+    # Every attempt hangs: each is cut off and another sent, until the bound.
+    fly.fault("stop", mode="hang", seconds=50, machine_id=s["machine_id"], count=ALWAYS)
+    try:
+        took = released_in_bound(control, s["id"], confirmed=False)
+    finally:
+        fly.clear_faults()
+    assert took >= RELEASE_LIMIT - 10, took  # it did wait for the stop
+    assert len(stop_statuses(fly, s["machine_id"], since)) >= 2
     assert db.machine(s["machine_id"])["pool"] == "stopping"
     assert proxy_get(s["id"], "/").status_code == 410
 

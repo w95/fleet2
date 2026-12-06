@@ -83,7 +83,10 @@ What it assumes about real Fly where the code's assumptions are not verified
 Release command on an empty database and again (nothing to do); the
 replenisher filling the pool; sessions through the proxy over HTTP and
 WebSocket to the right machine; extend; authentication of every surface;
-release (bound, already ended, machine reuse, open WebSocket cut); concurrent
+release (bound, already ended, machine reuse, open WebSocket cut, the stop
+retried when it fails once and until the bound when it keeps failing, with
+`stop_confirmed` saying which, and an open WebSocket cut by the proxy's
+re-check when the stop never takes); concurrent
 requests on both instances; TTL expiry; the dead watcher (machine deleted,
 destroyed, unhealthy, billing leak, orphan); Fly faults during allocation,
 release, creation and destroy, and recovery of every row left in flight;
@@ -101,7 +104,7 @@ outliving them all, a client hang-up, the drain on SIGTERM).
 
 The proxy runs with short limits here (`docker-compose.yml`): header read
 2s, body idle 2s, upstream response headers 3s, keep-alive idle 5s, headers
-8 KiB.
+8 KiB, session re-check every 3s.
 
 Product findings are tests marked `xfail(strict=True)` whose reason starts
 with the finding's ID: they fail today, and will turn the run red when the

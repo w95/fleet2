@@ -92,7 +92,7 @@ def test_the_api_answers_on_both_instances(both_running, settled, db):
     assert proxy_get(s["id"], "/").json()["machine_id"] == s["machine_id"]
     assert one.extend(s["id"], 60).status_code == 200
     r = two.release(s["id"])
-    assert r.status_code == 200 and r.json() == {"status": "released"}
+    assert r.status_code == 200 and r.json() == {"status": "released", "stop_confirmed": True}
     assert one.release(s["id"]).json()["status"] == "already_ended"
 
 

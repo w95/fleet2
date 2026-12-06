@@ -46,6 +46,7 @@ from app.db import states
 from app.services.machine_flows import (
     COLD,
     READY,
+    STOPPED_TAKEN_OVER,
     STOPPING,
     TAKEN_OVER,
     UNCONFIRMED,
@@ -55,6 +56,7 @@ from app.services.machine_flows import (
     release_deadline,
     start_claimed,
     stop_claimed,
+    stop_confirmed,
 )
 from app.services.machine_service import MachineService
 from app.services.proxy_service import ProxyService
@@ -425,10 +427,16 @@ class ReleaseStart:
 @dataclass(frozen=True)
 class ReleaseResult:
     outcome: str
-    # COLD, STOPPING or TAKEN_OVER (machine_flows) when a stop ran; None when
-    # no machine was claimed.
+    # COLD, STOPPING, TAKEN_OVER, UNCONFIRMED or STOPPED_TAKEN_OVER
+    # (machine_flows) when a stop ran; None when no machine was claimed.
     machine: str | None = None
     status: str | None = None
+
+    @property
+    def stop_confirmed(self) -> bool | None:
+        """Whether Fly reported the machine stopped (``machine_flows.
+        stop_confirmed``); None when no stop ran."""
+        return stop_confirmed(self.machine)
 
 
 def _room_for(creation: "_Creation", seconds: float) -> bool:
@@ -866,8 +874,12 @@ class PoolManager:
         error: Exception | None = None
         for attempt in range(1, CLEANUP_ATTEMPTS + 1):
             try:
+                # One stop attempt: a machine that could not be made
+                # routable usually means Fly is in trouble, and the 502
+                # should not wait out the release's whole limit for it. The
+                # dead watcher finishes a stop that did not take.
                 result = await self.release_session(
-                    session_id, reason=ALLOCATION_FAILED
+                    session_id, reason=ALLOCATION_FAILED, stop_attempts=1
                 )
             except LockBusy as e:
                 if attempt < CLEANUP_ATTEMPTS:
@@ -882,6 +894,7 @@ class PoolManager:
                         COLD: " and its machine stopped",
                         STOPPING: "; its machine is stopping",
                         TAKEN_OVER: "; its machine was taken over before it was stopped",
+                        STOPPED_TAKEN_OVER: "; its machine was stopped, then taken over",
                         UNCONFIRMED: "; its machine was stopped, but whether it was "
                         "marked cold could not be confirmed",
                         None: "; its machine had already moved on",
@@ -1339,15 +1352,18 @@ class PoolManager:
         deadline: float | None = None,
         *,
         is_leader: LeaderCheck | None = None,
+        max_attempts: int | None = None,
     ) -> str:
-        """Phases 2 and 3 of a release: cordon, stop, poll, ``stopping →
-        cold``, all within ``deadline`` (``RELEASE_LIMIT_SECONDS`` from now
-        by default). Returns a ``machine_flows`` stop outcome; never raises
-        an ``Exception``.
+        """Phases 2 and 3 of a release: cordon, stop, poll (the stop retried
+        until Fly reports the machine stopped), ``stopping → cold``, all
+        within ``deadline`` (``RELEASE_LIMIT_SECONDS`` from now by default).
+        Returns a ``machine_flows`` stop outcome; never raises an
+        ``Exception``.
 
         ``is_leader`` is passed only by the TTL enforcer, a worker: its stops
         are sent only while this process leads (``stop_claimed``). A request
-        (``release_session``) never passes it."""
+        (``release_session``) never passes it. ``max_attempts`` caps the
+        stops sent (None: retried until the limit)."""
         return await stop_claimed(
             self.session_factory,
             self.machine_svc,
@@ -1355,24 +1371,33 @@ class PoolManager:
             reason=f"session_released: {reason}",
             deadline=deadline,
             is_leader=is_leader,
+            max_attempts=max_attempts,
         )
 
     async def release_session(
-        self, session_id: str, reason: str = "user_release"
+        self,
+        session_id: str,
+        reason: str = "user_release",
+        *,
+        stop_attempts: int | None = None,
     ) -> ReleaseResult:
         """Release a session synchronously: returns once its machine is
         confirmed stopped and ``cold``, or once ``RELEASE_LIMIT_SECONDS``
-        have passed since phase 1 committed (the machine then stays
-        ``stopping`` for the dead watcher). Either way the session ended at
-        phase 1, and nothing after phase 1 raises: the result reports it
-        released."""
+        have passed since phase 1 committed, the stop having been retried
+        until then (the machine then stays ``stopping`` for the dead
+        watcher, and ``ReleaseResult.stop_confirmed`` is False). Either way
+        the session ended at phase 1, and nothing after phase 1 raises: the
+        result reports it released. ``stop_attempts`` caps the stops sent
+        (a failed allocation's clean-up sends one)."""
         start = await self.begin_release(session_id, reason)
         if start.outcome != RELEASED:
             return ReleaseResult(start.outcome, status=start.status)
         deadline = release_deadline()
         machine = None
         if start.claim is not None:
-            machine = await self.finish_release(start.claim, reason, deadline)
+            machine = await self.finish_release(
+                start.claim, reason, deadline, max_attempts=stop_attempts
+            )
         return ReleaseResult(RELEASED, machine=machine)
 
     # --- Extension ---
