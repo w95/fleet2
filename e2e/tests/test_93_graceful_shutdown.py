@@ -77,7 +77,7 @@ def release_during_stop(docker, db, fly, browser_api: Control, service: str, sto
 
 
 def check_release_completed(seen):
-    assert seen["delete"] == (200, {"status": "released"}), seen["delete"]
+    assert seen["delete"] == (200, {"status": "released", "stop_confirmed": True}), seen["delete"]
     assert seen["delete_took"] >= SLOW_STOP - 1, seen["delete_took"]
     assert seen["session_row"]["status"] == "released"
     assert seen["machine"]["pool"] == "cold", seen["machine"]

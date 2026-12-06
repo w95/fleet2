@@ -23,7 +23,7 @@ def test_delete_returns_after_the_machine_is_stopped(settled, control, db, fly):
     r = control.release(s["id"])
     returned = time.time()
     assert r.status_code == 200, r.text
-    assert r.json() == {"status": "released"}
+    assert r.json() == {"status": "released", "stop_confirmed": True}
     assert returned - began <= RELEASE_LIMIT + 2
 
     machine = fly.machine(machine_id)
