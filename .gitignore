@@ -14,3 +14,6 @@ dist/
 
 # Dashboard bundle: the image builds its own (backend/Dockerfile)
 backend/static/
+
+# go build output in proxy/
+proxy/fleet-proxy

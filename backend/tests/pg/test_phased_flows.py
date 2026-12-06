@@ -1311,7 +1311,9 @@ async def test_release_phase_three_is_refused_when_the_row_was_reclaimed_while_s
     finally:
         release.cancel()
 
-    assert (result.outcome, result.machine) == (RELEASED, machine_flows.TAKEN_OVER)
+    # Fly did report it stopped: the stop is confirmed, the row is not ours.
+    assert (result.outcome, result.machine) == (RELEASED, machine_flows.STOPPED_TAKEN_OVER)
+    assert result.stop_confirmed is True
     machine = await _machine(pg_sessions, "m1")
     assert (machine.pool, machine.generation) == ("stopping", claimed + 1)
     assert ("stopping", "cold", "session_released: user_release") not in (
@@ -1894,6 +1896,29 @@ async def test_delete_whose_stop_keeps_failing_answers_within_the_limit_unconfir
     assert set(rec.checked_out()) == {0}
     assert (await _machine(pg_sessions, "m1")).pool == "stopping"
     assert (await _session(pg_sessions, "s1")).status == "released"
+
+
+async def test_a_failed_allocation_sends_one_stop_and_answers_quickly(
+    pg_seed, pg_sessions, pm, rec, proxy_domain, short_release_limit, monkeypatch
+):
+    monkeypatch.setattr(machine_flows, "UNCORDON_BACKOFF_SECONDS", 0.01)
+    await pg_seed(make_machine("m1", pool="hot"))
+    rec.fly_state["m1"] = "started"
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("Fly answered 500")
+
+    rec.hooks["uncordon"] = fail
+    rec.hooks["stop_machine"] = fail
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    with pytest.raises(pool_manager.AllocationFailed, match="stopping"):
+        await asyncio.wait_for(pm.create_session(ttl=300), 8)
+
+    assert loop.time() - started < 1.5
+    assert rec.names.count("stop_machine") == 1
+    assert (await _machine(pg_sessions, "m1")).pool == "stopping"
 
 
 async def test_a_takeover_between_stop_attempts_ends_the_retries(

@@ -135,6 +135,8 @@ func setup(t *testing.T) (*fakeBackend, *fakeMachines) {
 	cache = make(map[string]*cacheEntry)
 	cacheMu.Unlock()
 	shuttingDown.Store(false)
+	resolveFailureLog.reset()
+	recheckNoAnswerLog.reset()
 
 	return backend, machines
 }

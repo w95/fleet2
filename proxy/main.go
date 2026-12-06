@@ -122,7 +122,71 @@ type resolveErrorResponse struct {
 	Detail resolveErrorDetail `json:"detail"`
 }
 
-var resolveClient = &http.Client{Timeout: 5 * time.Second}
+// resolveClient asks the control plane. Its own transport keeps enough idle
+// connections to the one backend host that the re-checks of many open
+// connections reuse them instead of dialling (the default keeps 2).
+var resolveClient = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
+// --- Rate-limited log lines ---
+
+// logThrottlePeriod is the most often a throttled kind of line is written.
+const logThrottlePeriod = 10 * time.Second
+
+// throttledLog writes at most one line per period; the lines it drops
+// meanwhile are counted and reported with the next one it writes. For lines
+// that every open connection can produce at once during an outage of the
+// control plane.
+type throttledLog struct {
+	mu      sync.Mutex
+	period  time.Duration
+	last    time.Time
+	dropped int
+}
+
+func (l *throttledLog) Printf(format string, args ...any) {
+	l.mu.Lock()
+	now := time.Now()
+	if !l.last.IsZero() && now.Sub(l.last) < l.period {
+		l.dropped++
+		l.mu.Unlock()
+		return
+	}
+	dropped, prev := l.dropped, l.last
+	l.last, l.dropped = now, 0
+	l.mu.Unlock()
+	msg := fmt.Sprintf(format, args...)
+	if dropped > 0 {
+		msg += fmt.Sprintf(" (and %d more like it in the last %s)", dropped, now.Sub(prev).Round(time.Second))
+	}
+	log.Print(msg)
+}
+
+// reset forgets the period and the count (tests).
+func (l *throttledLog) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.last, l.dropped = time.Time{}, 0
+}
+
+var (
+	// A resolve that got no usable answer: unreachable, timed out, 5xx,
+	// 401/403, not the control plane's answer.
+	resolveFailureLog = &throttledLog{period: logThrottlePeriod}
+	// A re-check that got no definite answer and kept its connection open.
+	recheckNoAnswerLog = &throttledLog{period: logThrottlePeriod}
+)
 
 // Shared transport for proxied connections — reused across requests for
 // connection pooling and to avoid per-request TCP/TLS handshake overhead.
@@ -470,7 +534,7 @@ func resolveSessionCtx(ctx context.Context, sessionID string) resolveResult {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		log.Printf("Backend resolve request error for %s: %v", sessionID, err)
+		resolveFailureLog.Printf("Backend resolve request error for %s: %v", sessionID, err)
 		return backendError("backend unreachable")
 	}
 	req.Header.Set("Authorization", "Bearer "+internalToken)
@@ -478,7 +542,7 @@ func resolveSessionCtx(ctx context.Context, sessionID string) resolveResult {
 	resp, err := resolveClient.Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Printf("Backend resolve error for %s: %v", sessionID, err)
+			resolveFailureLog.Printf("Backend resolve error for %s: %v", sessionID, err)
 		}
 		return backendError("backend unreachable")
 	}
@@ -490,7 +554,7 @@ func resolveSessionCtx(ctx context.Context, sessionID string) resolveResult {
 	case http.StatusOK:
 		var result resolveResponse
 		if err := json.Unmarshal(body, &result); err != nil || !idPattern.MatchString(result.MachineID) {
-			log.Printf("Invalid resolve response for %s: %v", sessionID, err)
+			resolveFailureLog.Printf("Invalid resolve response for %s: %v", sessionID, err)
 			return backendError("invalid backend response")
 		}
 		return resolveResult{machineID: result.MachineID, definite: true}
@@ -515,13 +579,13 @@ func resolveSessionCtx(ctx context.Context, sessionID string) resolveResult {
 			return resolveResult{errMsg: "session is not attached to a machine", errStatus: http.StatusGone, definite: true}
 		}
 		// A 404 that is not one of ours (wrong BACKEND_URL, route missing).
-		log.Printf("Unexpected resolve 404 for %s: %.200s", sessionID, body)
+		resolveFailureLog.Printf("Unexpected resolve 404 for %s: %.200s", sessionID, body)
 		return backendError("invalid backend response")
 
 	default:
 		// Includes 401/403/503 from a missing or mismatched INTERNAL_API_TOKEN.
 		// Never treat these as "session ended", and never cache them.
-		log.Printf("Backend resolve for %s returned HTTP %d", sessionID, resp.StatusCode)
+		resolveFailureLog.Printf("Backend resolve for %s returned HTTP %d", sessionID, resp.StatusCode)
 		return backendError("backend error")
 	}
 }
@@ -599,7 +663,7 @@ func watchSession(ctx context.Context, sessionID, machineID string, interval tim
 			return
 		}
 		if !res.definite {
-			log.Printf("Re-check of session %s, machine %s got no answer (%s); the connection stays open",
+			recheckNoAnswerLog.Printf("Re-check of session %s, machine %s got no answer (%s); the connection stays open",
 				sessionID, machineID, res.errMsg)
 		}
 		timer.Reset(interval)

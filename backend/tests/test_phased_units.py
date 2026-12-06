@@ -23,7 +23,7 @@ from app.db.models import Machine, PoolConfig, PoolEvent, Session
 from app.main import app
 from app.routers.sessions import set_pool_manager
 from app.routers.ui import set_services
-from app.services import machine_flows
+from app.services import machine_flows, pool_manager
 from app.services.machine_flows import PoolPaused
 from app.services.machine_service import FlyResponseError
 from app.services.pool_manager import (
@@ -670,6 +670,130 @@ async def test_the_enforcer_stops_retrying_once_it_no_longer_leads(factory, shor
     assert (await row(factory, "m1")).pool == states.STOPPING
 
 
+async def test_the_enforcer_sends_every_machine_a_stop_when_stops_keep_failing(
+    factory, short_poll, caplog
+):
+    """More expired sessions than STOP_CONCURRENCY, every stop failing: each
+    machine still gets its stops (at most STOP_ATTEMPTS), soon, and none is
+    reported taken over. A stop holding its slot for the whole limit would
+    leave the later ones past their claim's send window."""
+    n = ttl_enforcer.STOP_CONCURRENCY * 2 + 2
+    await commit(
+        factory,
+        *(machine(f"m{i}", "assigned", session_id=f"s{i}") for i in range(n)),
+        *(live_session(f"s{i}", f"m{i}", expires_in=-5) for i in range(n)),
+    )
+    svc = flow_service(state="started")
+    svc.stop_machine.side_effect = RuntimeError("Fly 500")
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+
+    ended = await ttl_enforcer.run_once(make_pm(svc, factory), factory, is_leader=lambda: True)
+
+    assert len(ended) == n
+    # Three batches of fast failures: well inside one release limit.
+    assert loop.time() - began < SHORT_RELEASE_LIMIT
+    sent = [c.args[0] for c in svc.stop_machine.await_args_list]
+    assert sorted(set(sent)) == sorted(f"m{i}" for i in range(n))
+    assert all(sent.count(f"m{i}") == ttl_enforcer.STOP_ATTEMPTS for i in range(n))
+    assert [(await row(factory, f"m{i}")).pool for i in range(n)] == [states.STOPPING] * n
+    assert "taken over" not in caplog.text
+
+
+async def test_a_failed_allocation_sends_one_stop_and_answers_quickly(
+    factory, short_poll, monkeypatch
+):
+    """The uncordon fails every attempt and so does the stop: the clean-up
+    sends one stop, not the release's retries, and the 502 comes at once."""
+    monkeypatch.setattr(machine_flows, "UNCORDON_BACKOFF_SECONDS", 0.01)
+    monkeypatch.setattr(settings, "browser_proxy_domain", "proxy.test")
+    await commit(factory, machine("m_hot", "hot"))
+    svc = flow_service(state="started")
+    svc.uncordon.side_effect = RuntimeError("Fly 500")
+    svc.stop_machine.side_effect = RuntimeError("Fly 500")
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+
+    with pytest.raises(pool_manager.AllocationFailed, match="stopping"):
+        await make_pm(svc, factory).create_session(ttl=300)
+
+    assert loop.time() - began < 1.0
+    svc.stop_machine.assert_awaited_once_with("m_hot")
+    assert (await row(factory, "m_hot")).pool == states.STOPPING
+
+
+async def test_fly_reporting_the_machine_gone_between_attempts_ends_the_retries(
+    factory, short_poll
+):
+    await assigned(factory)
+    svc = flow_service()
+    svc.stop_machine.side_effect = RuntimeError("Fly 500")
+    svc.find_machine.side_effect = None
+    svc.find_machine.return_value = None  # 404
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert (result.machine, result.stop_confirmed) == (machine_flows.STOPPING, False)
+    svc.stop_machine.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == states.STOPPING
+
+
+async def test_a_machine_stopped_then_taken_over_counts_as_stop_confirmed(
+    factory, short_poll
+):
+    """The poll saw Fly report stopped; phase 3 then found the row moved by
+    another actor. The stop is confirmed, though the row is not cold."""
+    await assigned(factory)
+    svc = flow_service(state="stopped")
+
+    async def taken_over_while_reading(machine_id):
+        await set_pool(factory, machine_id, states.DESTROY_QUEUE)
+        return {"id": machine_id, "state": "stopped"}
+
+    svc.find_machine.side_effect = taken_over_while_reading
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.STOPPED_TAKEN_OVER
+    assert result.stop_confirmed is True
+    assert (await row(factory, "m1")).pool == states.DESTROY_QUEUE
+
+
+async def test_a_claim_too_old_for_the_cordon_is_not_reported_taken_over(
+    factory, short_poll, monkeypatch
+):
+    await assigned(factory)
+    svc = flow_service()
+    monkeypatch.setattr(phases, "claim_window", AsyncMock(return_value=None))
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.STOPPING
+    assert svc.method_calls == []
+
+
+async def test_a_recheck_that_runs_out_of_its_own_time_is_not_logged_as_the_limit(
+    factory, short_poll, monkeypatch, caplog
+):
+    await assigned(factory)
+    svc = flow_service(state="started")
+    monkeypatch.setattr(phases, "FLY_PHASE_SECONDS", 0.05)
+    original = phases.claim_time_left
+
+    async def slow(*args):
+        await asyncio.sleep(0.2)
+        return await original(*args)
+
+    monkeypatch.setattr(phases, "claim_time_left", slow)
+
+    result = await make_pm(svc, factory).release_session("s1", "user_release")
+
+    assert result.machine == machine_flows.STOPPING
+    assert "re-check could not be made in time" in caplog.text
+    assert "limit was reached" not in caplog.text
+    svc.cordon.assert_not_called()
+
+
 def test_the_pause_between_failed_stops_doubles_to_its_cap():
     assert [machine_flows.stop_retry_pause(n) for n in range(1, 7)] == [0.5, 1, 2, 4, 4, 4]
 
@@ -677,6 +801,7 @@ def test_the_pause_between_failed_stops_doubles_to_its_cap():
 def test_stop_confirmed_follows_the_stop_outcome():
     assert machine_flows.stop_confirmed(machine_flows.COLD) is True
     assert machine_flows.stop_confirmed(machine_flows.UNCONFIRMED) is True
+    assert machine_flows.stop_confirmed(machine_flows.STOPPED_TAKEN_OVER) is True
     assert machine_flows.stop_confirmed(machine_flows.STOPPING) is False
     assert machine_flows.stop_confirmed(machine_flows.TAKEN_OVER) is False
     assert machine_flows.stop_confirmed(None) is None

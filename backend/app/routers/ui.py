@@ -44,7 +44,13 @@ from app.routers.sessions import (
     session_not_found,
 )
 from app.services.machine_flows import COLD as STOPPED_COLD
-from app.services.machine_flows import STOPPING, TAKEN_OVER, UNCONFIRMED, PoolPaused
+from app.services.machine_flows import (
+    STOPPED_TAKEN_OVER,
+    STOPPING,
+    TAKEN_OVER,
+    UNCONFIRMED,
+    PoolPaused,
+)
 from app.services.machine_service import MachineService
 from app.services.pool_manager import (
     ADMIN_DESTROY_FROM,
@@ -194,6 +200,8 @@ _STOP_STATUS = {
     STOPPED_COLD: "stopped",
     STOPPING: "stopping",
     TAKEN_OVER: "taken_over",
+    # Stopped on Fly, then moved by another actor before it was marked cold.
+    STOPPED_TAKEN_OVER: "taken_over",
     # Stopped on Fly; whether the row was marked cold is not known.
     UNCONFIRMED: "unconfirmed",
 }
@@ -211,10 +219,14 @@ async def force_stop_machine(
     admin: str = Depends(verify_admin_token),
 ):
     """Stop a hot or assigned machine (409 otherwise, before any Fly call).
-    An assigned machine's session is ended, as by a release. Returns once
-    the machine is confirmed stopped (``stopped``), when the stop poll's
-    bound is reached or the stop failed (``stopping``), or when another actor
-    took the machine over first (``taken_over``)."""
+    An assigned machine's session is ended, as by a release; the stop is
+    retried as a release's is. Returns once the machine is confirmed
+    stopped and cold (``stopped``); when the 45-second limit is reached
+    with the stop still failing or unconfirmed, Fly reports the machine
+    gone, or a claim re-check could not be made (``stopping``); when Fly
+    reported it stopped but marking it cold was cut off or failed
+    (``unconfirmed``); or when another actor took the machine over, before
+    a stop went out or after Fly reported it stopped (``taken_over``)."""
     pm = _require_pool_manager()
     try:
         outcome = await pm.admin_stop_machine(machine_id)

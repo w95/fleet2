@@ -243,11 +243,15 @@ func TestLiveSessionsWebSocketStaysOpenAcrossRechecks(t *testing.T) {
 	}
 }
 
-// A streamed response is cut, client side, once its session is over.
+// A streamed response is cut once its session is over, on both sides.
 func TestStreamedResponseIsCutWhenItsSessionIsOver(t *testing.T) {
 	backend, _ := setup(t)
 	backend.set("s1", live("m1"))
+	upstreamEnded := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Ends only when the proxy's side of the request goes away: the
+		// writes fail or the request's context is done.
+		defer close(upstreamEnded)
 		for i := 0; ; i++ {
 			if _, err := fmt.Fprintf(w, "frame %d\n", i); err != nil {
 				return
@@ -289,6 +293,31 @@ func TestStreamedResponseIsCutWhenItsSessionIsOver(t *testing.T) {
 	}
 	if took > testRecheck+closeSlack {
 		t.Errorf("cut %s after the session ended", took)
+	}
+	select {
+	case <-upstreamEnded:
+	case <-time.After(2 * time.Second):
+		t.Errorf("the machine's side of the stream was not closed")
+	}
+}
+
+// During an outage of the control plane every open connection's re-check
+// fails at once: the lines are rate-limited, with a count.
+func TestUnansweredRechecksAreLoggedAtMostOncePerPeriod(t *testing.T) {
+	logs := captureLog(t)
+	l := &throttledLog{period: time.Hour}
+	for i := 0; i < 100; i++ {
+		l.Printf("Re-check of session s%d got no answer", i)
+	}
+	if n := strings.Count(logs.String(), "got no answer"); n != 1 {
+		t.Fatalf("%d lines in one period, want 1: %s", n, logs.String())
+	}
+	l.mu.Lock()
+	l.last = time.Now().Add(-2 * time.Hour) // the period has passed
+	l.mu.Unlock()
+	l.Printf("Re-check of session s100 got no answer")
+	if !strings.Contains(logs.String(), "s100 got no answer (and 99 more like it in the last") {
+		t.Errorf("the dropped lines were not counted: %s", logs.String())
 	}
 }
 

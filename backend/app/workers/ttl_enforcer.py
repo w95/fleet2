@@ -25,6 +25,16 @@ each cordon, stop and poll read is sent only while this process leads; a
 request's release (``release_session``) passes nothing and is never gated.
 A stop cut off this way leaves its machine ``stopping`` for the leader's dead
 watcher.
+
+Each stop sends at most ``STOP_ATTEMPTS`` stops (a request's release retries
+until its 45-second limit). The stops run ``STOP_CONCURRENCY`` at a time and
+each claim may be sent under only until 85 seconds after its phase 1, so a
+stop that held its slot for the whole limit would keep the later ones from
+sending anything at all. Two attempts keep a slot's worst case where it was
+before retries (a 15-second request or a 15-second poll, twice), give a
+transient failure a second chance, and leave the rest to the dead watcher.
+The session's open connections do not wait for the stop: the proxy's
+re-check closes them once resolve reports the session expired.
 """
 
 import asyncio
@@ -45,6 +55,9 @@ INTERVAL_SECONDS = 5
 
 # Machines of expired sessions stopped at the same time.
 STOP_CONCURRENCY = 5
+
+# Stops sent per machine by one cycle (see the module docstring).
+STOP_ATTEMPTS = 2
 
 REASON = "ttl_expired"
 
@@ -89,7 +102,9 @@ async def run_once(
     async def stop(claim: Claim) -> None:
         async with semaphore:
             try:
-                await pool_mgr.finish_release(claim, REASON, is_leader=is_leader)
+                await pool_mgr.finish_release(
+                    claim, REASON, is_leader=is_leader, max_attempts=STOP_ATTEMPTS
+                )
             except Exception as e:
                 logger.error(f"Failed to stop machine {claim.machine_id} of an expired session: {e!r}")
 
