@@ -208,7 +208,10 @@ def test_a_failed_destroy_is_retried(usable, control, db, fly):
     # Requeued by the dead watcher past its deadline, then deleted.
     wait_until(lambda: db.machine(target["id"])["pool"] == "destroyed", 90 + 15 + 20,
                what="destroyed after the retry", interval=2.0)
-    assert fly.state(target["id"]) == "destroyed"
+    # The row is marked destroyed on Fly's 2xx to the delete; the fake
+    # finishes destroying 0.2-0.5 s later, so wait for it rather than race it.
+    wait_until(lambda: fly.state(target["id"]) == "destroyed", 10,
+               what="the fake Fly to finish destroying", interval=0.2)
 
 
 def test_every_row_recovers(db, fly):
