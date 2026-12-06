@@ -96,9 +96,7 @@ class FlyRecorder:
                 "create_machine": lambda: dict(self.created),
                 "wait_for_state": lambda: True,
                 "list_machines": lambda: [],
-                "find_machine": lambda: {
-                    "id": args[0], "state": self.fly_state.get(args[0], "stopped"),
-                },
+                "find_machine": lambda: {"id": args[0], "state": self.read_state(args[0])},
             }.get(name, lambda: None)()
             hook = self.hooks.get(name)
             if hook is not None:
@@ -106,6 +104,18 @@ class FlyRecorder:
             return result
 
         return call
+
+    def read_state(self, machine_id: str) -> str:
+        """What a read by ID reports: ``fly_state`` when the test set one;
+        else ``stopped`` once a stop was sent (what a stop poll waits for),
+        ``started`` once a start was, and ``started`` for a machine never
+        touched (what a session's hot claim checks: a hot machine runs)."""
+        if machine_id in self.fly_state:
+            return self.fly_state[machine_id]
+        for name, args, _ in reversed(self.calls):
+            if name in ("start_machine", "stop_machine") and args[:1] == (machine_id,):
+                return "started" if name == "start_machine" else "stopped"
+        return "started"
 
     @property
     def names(self) -> list[str]:
@@ -319,8 +329,9 @@ async def test_creation_hot_path_holds_no_connection_during_fly_calls(
 
     await pm.create_session(ttl=600, api_key="k")
 
-    assert rec.names == ["uncordon", "set_metadata", "set_metadata"]
-    assert rec.checked_out() == [0, 0, 0]
+    # The hot claim's read from Fly included.
+    assert rec.names == ["find_machine", "uncordon", "set_metadata", "set_metadata"]
+    assert rec.checked_out() == [0, 0, 0, 0]
 
 
 async def test_creation_cold_path_holds_no_connection_during_fly_calls(
@@ -487,8 +498,9 @@ async def test_an_allocation_holding_the_shared_lock_makes_pool_stop_wait(
     machine = await _machine(pg_sessions, "m1")
     assert (machine.pool, machine.session_id) == ("destroy_queue", None)
     assert await _live_session_ids(pg_sessions) == []
-    # Nothing was sent to the machine pool stop had taken.
-    assert rec.calls == []
+    # Nothing was sent to the machine pool stop had taken; the hot claim's
+    # read came before, with no connection held.
+    assert rec.calls == [("find_machine", ("m1",), 0)]
 
 
 async def test_an_allocation_after_pool_stop_commits_is_refused(
@@ -646,7 +658,7 @@ async def test_registration_taken_over_between_the_uncordon_and_the_metadata(
         request.cancel()
 
     assert "set_metadata" not in rec.names
-    assert rec.names[:2] == ["uncordon", "cordon"]
+    assert rec.names[:3] == ["find_machine", "uncordon", "cordon"]
     assert (await _machine(pg_sessions, "m1")).pool == "cold"
 
 
@@ -1673,7 +1685,7 @@ async def test_a_takeover_between_uncordon_attempts_sends_nothing_further(
     finally:
         request.cancel()
 
-    assert rec.names == ["uncordon"]
+    assert rec.names == ["find_machine", "uncordon"]
     assert await _live_session_ids(pg_sessions) == []
     assert (await _machine(pg_sessions, "m1")).pool == "destroy_queue"
 
@@ -2305,7 +2317,7 @@ async def test_a_final_check_that_fails_twice_hands_the_session_out_untouched(
 
     assert len(reads) == 2
     assert any("Could not confirm machine m1" in w for w in _warnings(caplog))
-    assert rec.names == ["uncordon", "set_metadata", "set_metadata"]
+    assert rec.names == ["find_machine", "uncordon", "set_metadata", "set_metadata"]
     await _assert_handed_out(pg_sessions, rec, view["id"])
 
 

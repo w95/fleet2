@@ -25,6 +25,11 @@ before the commit that makes the session live, and again after it; a
 session committed for a client that has gone, or for a request that ran
 out of time, is ended in the background through the release flow
 (``_end_orphan``).
+
+A hot machine is handed out only once Fly has reported it ``started``: the
+database alone cannot know that it still runs. The hot claim is three
+phases of its own (``hot → starting`` committed, one read from Fly with no
+transaction open, the outcome committed guarded on the claim).
 """
 
 import asyncio
@@ -45,6 +50,7 @@ from app.services.machine_flows import (
     TAKEN_OVER,
     UNCONFIRMED,
     PoolPaused,
+    commit_started,
     register_traffic,
     release_deadline,
     start_claimed,
@@ -73,6 +79,24 @@ class RoutingNotConfigured(RuntimeError):
 # Cold machines a session request tries before it gives up.
 COLD_START_ATTEMPTS = 3
 
+# Hot machines a session request claims and checks before it moves on to
+# the cold ones: the same limit.
+HOT_CLAIM_ATTEMPTS = COLD_START_ATTEMPTS
+
+# The database alone does not know whether a hot machine is still running
+# (a browser that crashed stops its machine). So a hot claim reads the
+# machine from Fly once before it hands it out, bounded by this; a read that
+# fails or runs out leaves the machine to the dead watcher, as a failed
+# start does.
+HOT_CHECK_SECONDS = 5
+
+# What that read found.
+_HOT_STARTED = "started"
+_HOT_STOPPED = "stopped"
+_HOT_GONE = "gone"  # 404, or reported destroyed
+_HOT_UNREADABLE = "unreadable"  # the read failed or ran out of time
+_HOT_OTHER = "other"  # any other state Fly reported
+
 # States each admin machine action accepts; anything else answers 409, decided
 # before any Fly call.
 ADMIN_STOP_FROM = frozenset({states.HOT, states.ASSIGNED})
@@ -99,6 +123,14 @@ _STARTED_THEN_BUSY = (
     "the dead watcher to recover. Retry."
 )
 
+# What a lock timeout leaves once a hot machine has been claimed and
+# checked: it may be left starting.
+_CLAIMED_THEN_BUSY = (
+    "Timed out waiting for a database lock after a machine was claimed; no "
+    "session was created, and a machine left starting is recovered by the "
+    "dead watcher. Retry."
+)
+
 
 class AllocationFailed(Exception):
     """The session was committed, but its machine could not be made routable
@@ -122,21 +154,43 @@ class NoMachines(RuntimeError):
 #
 # A creation request is bounded as a whole, so that a database or a Fly API
 # that stops answering cannot hold it, and so that it cannot complete long
-# after its client gave up. The deadline is what one allocation that goes
-# all the way may legitimately take, phase by phase: the hot path's lock
-# wait; then one cold start (its claim's lock wait, Fly's start request, the
-# wait for "started" as the HTTP client bounds it, the outcome's lock wait);
-# then the uncordon and metadata writes of a normal registration.
-REGISTRATION_SECONDS = 10
-CREATE_DEADLINE_SECONDS = (
-    ops.LOCK_TIMEOUT_SECONDS  # the hot path
-    + ops.LOCK_TIMEOUT_SECONDS  # a cold claim
+# after its client gave up. The deadline is built from the phase budgets of
+# an allocation that goes all the way: two hot attempts (a hot machine Fly
+# reports stopped or gone, then another), then one cold start, then the
+# uncordon and metadata writes of a normal registration.
+#
+# Any attempt after the first of its kind (another hot machine, another cold
+# start) begins only while what is left of the deadline still holds its
+# whole budget, and for another hot machine a cold start's after it
+# (``_room_for``): as long as each phase stays within the budget counted
+# for it, a slow attempt never leaves a cold start to be cut off part-way,
+# stranding a started machine in ``starting``. The budgets count lock waits
+# (bounded at 5 seconds) and the Fly calls' bounds; a statement that is slow
+# without waiting for a lock may take up to the 10-second statement timeout,
+# so a database slow in that way can still push a cold start past the
+# deadline, and the dead watcher then recovers the machine. The two hot
+# attempts and the cold start fit with registration's 10 seconds to spare,
+# and so does a cold start that hangs to its 30-second start bound followed
+# by another; only a compound of slow attempts can leave registration to be
+# cut at the deadline, and the session is then ended in the background like
+# any other cut off after its commit. In the normal case attempts take
+# milliseconds, and every one the attempt limits allow fits.
+HOT_ATTEMPT_SECONDS = (
+    ops.LOCK_TIMEOUT_SECONDS  # the claim
+    + HOT_CHECK_SECONDS  # the read from Fly
+    + ops.LOCK_TIMEOUT_SECONDS  # the outcome, or the skip's write
+)  # 15 seconds
+COLD_ATTEMPT_SECONDS = (
+    ops.LOCK_TIMEOUT_SECONDS  # the claim
     + phases.START_REQUEST_SECONDS
     + phases.START_WAIT_SECONDS
-    + phases._WAIT_CLIENT_SLACK_SECONDS
-    + ops.LOCK_TIMEOUT_SECONDS  # the cold start's outcome
-    + REGISTRATION_SECONDS
-)  # 90 seconds
+    + phases._WAIT_CLIENT_SLACK_SECONDS  # the wait, as the HTTP client bounds it
+    + ops.LOCK_TIMEOUT_SECONDS  # the outcome
+)  # 75 seconds
+REGISTRATION_SECONDS = 10
+CREATE_DEADLINE_SECONDS = (
+    2 * HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS + REGISTRATION_SECONDS
+)  # 115 seconds
 
 # The database's side of the same bound, on every transaction a creation
 # opens (``ops.bounded_sessions``), besides the lock timeout. The statement
@@ -213,6 +267,11 @@ class _Creation:
     stage: str = _NOTHING
     machine_id: str | None = None
     deadline_passed: bool = False
+    # When the deadline passes, on the event loop's clock.
+    ends_at: float = float("inf")
+
+    def time_left(self) -> float:
+        return self.ends_at - asyncio.get_running_loop().time()
 
     async def client_gone(self) -> bool:
         """Whether the client has disconnected. A check that fails counts as
@@ -372,6 +431,12 @@ class ReleaseResult:
     status: str | None = None
 
 
+def _room_for(creation: "_Creation", seconds: float) -> bool:
+    """Whether what is left of the creation's deadline still holds
+    ``seconds``: an attempt's whole budget, and what must follow it."""
+    return creation.time_left() >= seconds
+
+
 async def _rollback_on_lock_timeout(coro, message: str | None = None):
     """Await ``coro``; a lock wait that ran out becomes ``LockBusy`` (with
     ``message`` when earlier phases have committed something). The
@@ -440,9 +505,23 @@ class PoolManager:
     ) -> dict:
         """Allocate a machine and create a live session on it.
 
-        1. Hot path: one transaction claims a ``hot`` machine (``hot →
-           assigned``, linked to the session) and inserts the session
-           ``live``.
+        1. Hot path, three phases: a ``hot`` machine is claimed (``hot →
+           starting``) and committed; it is read from Fly once
+           (``HOT_CHECK_SECONDS``) with no transaction open; only if Fly
+           reports it ``started`` does one transaction move it ``starting →
+           assigned`` (guarded on the claim's generation, linked to the
+           session) and insert the session ``live``. A machine Fly reports
+           ``stopped`` goes to ``cold``, one gone (404, ``destroyed``) to
+           ``destroyed``, each by a guarded write; one whose read failed or
+           that Fly reports in another state stays ``starting`` for the dead
+           watcher, as a failed start does. Each skip is logged. After a
+           definite answer (``stopped``, gone) the next hot machine is
+           tried, up to ``HOT_CLAIM_ATTEMPTS`` and while the deadline has
+           room for it (``_room_for``); after any other (a failed or timed
+           out read, another state) the hot path ends at once and the cold
+           path begins, so a Fly API that does not answer does not strand
+           one hot machine after another in ``starting``. A database error
+           in a skip's write aborts the request, as anywhere else.
         2. Otherwise the cold path: up to ``COLD_START_ATTEMPTS`` cold
            machines, never the same one twice. Each is claimed (``cold →
            starting``) and committed, started and waited for within the
@@ -472,8 +551,8 @@ class PoolManager:
         ``is_disconnected`` (the route passes Starlette's
         ``request.is_disconnected``) is asked immediately before the commit
         that makes the session live: a client that has gone gets nothing
-        committed (the hot claim is rolled back with it; a started cold
-        machine is stopped and returned to ``cold``), and ``ClientGone`` is
+        committed (a checked hot machine goes back to ``hot``; a started
+        cold machine is stopped and returned to ``cold``), and ``ClientGone`` is
         raised. It is asked again once the commit has returned and once the
         machine is routable: a session committed for a client that has gone
         is ended at once, in the background, through the release flow
@@ -495,6 +574,7 @@ class PoolManager:
         session_id = secrets.token_hex(16)
         creation = _Creation(session_id, ttl, is_disconnected)
         seconds = CREATE_DEADLINE_SECONDS  # read at call time, so it can be patched
+        creation.ends_at = asyncio.get_running_loop().time() + seconds
         task = asyncio.create_task(
             self._create(creation, api_key, ttl), name=f"create session {session_id}"
         )
@@ -521,11 +601,12 @@ class PoolManager:
         session_id = creation.session_id
         urls = self._session_urls(session_id)
         try:
-            allocated = await _rollback_on_lock_timeout(
-                self._assign_hot(creation, api_key, ttl, urls)
-            )
+            hot_tried: list[str] = []
+            allocated = await self._assign_hot(creation, api_key, ttl, urls, hot_tried)
             if allocated is None:
-                allocated = await self._assign_cold(creation, api_key, ttl, urls)
+                allocated = await self._assign_cold(
+                    creation, api_key, ttl, urls, claimed_before=bool(hot_tried)
+                )
             claim, view = allocated
 
             if await creation.client_gone():
@@ -707,24 +788,33 @@ class PoolManager:
             await ops.wait_for_machine_writers(db, machine_id)
             await db.rollback()
 
-    async def _return_started(self, claim: Claim) -> str:
-        """Return a machine a cold start claimed and started for a client
-        that then disconnected, before its session was committed: the
-        allocation failed after the claim, so the machine goes the way a
-        failed allocation's machine goes, ``starting → stopping`` (guarded on
-        the claim) and the release's stop, back to ``cold``. If the move
-        cannot be made the machine stays ``starting`` and the dead watcher
-        reconciles it (Fly reports it started: ``hot``). Returns the stop's
-        outcome, or None when nothing was stopped. Never raises an
-        ``Exception``."""
+    async def _return_started(self, claim: Claim, *, was_hot: bool = False) -> str | None:
+        """Return a machine claimed and found started for a client that then
+        disconnected, before its session was committed. A machine claimed
+        from ``hot`` goes back to ``hot`` (``starting → hot``, guarded on the
+        claim, unless the pool is paused). One a cold start claimed and
+        started goes the way a failed allocation's machine goes, ``starting
+        → stopping`` (guarded on the claim) and the release's stop, back to
+        ``cold``. If the move cannot be made the machine stays ``starting``
+        and the dead watcher reconciles it (Fly reports it started:
+        ``hot``). Returns ``hot``, the stop's outcome, or None when nothing
+        was moved. Never raises an ``Exception``."""
+        to_state = states.HOT if was_hot else states.STOPPING
         try:
             async with asyncio.timeout(ORPHAN_ATTEMPT_SECONDS):
                 async with self.creation_sessions() as db:
                     await ops.set_lock_timeout(db)
+                    if was_hot and await ops.allocation_paused(db):
+                        await db.rollback()
+                        logger.info(
+                            f"Machine {claim.machine_id} not returned to hot: the "
+                            f"pool is paused"
+                        )
+                        return None
                     result = await ops.transition_machine(
                         db,
                         claim.machine_id,
-                        states.STOPPING,
+                        to_state,
                         {claim.state},
                         expected_generation=claim.generation,
                         reason=CLIENT_GONE,
@@ -744,6 +834,12 @@ class PoolManager:
                 f"watcher reconciles it"
             )
             return None
+        if was_hot:
+            logger.info(
+                f"Machine {claim.machine_id}, claimed for a client that "
+                f"disconnected, returned: hot"
+            )
+            return states.HOT
         outcome = await stop_claimed(
             self.session_factory,
             self.machine_svc,
@@ -833,39 +929,188 @@ class PoolManager:
         return self._view(session)
 
     async def _assign_hot(
-        self, creation: _Creation, api_key, ttl, urls
+        self, creation: _Creation, api_key, ttl, urls, tried: list[str]
     ) -> tuple[Claim, dict] | None:
-        """The hot path, in one transaction. None when no hot machine is
-        free. A client that has gone by the commit gets nothing: the claim
-        is rolled back with the session, and the machine stays hot."""
+        """The hot path: up to ``HOT_CLAIM_ATTEMPTS`` hot machines, never the
+        same one twice, each in three phases (see ``create_session``).
+        Returns None when no hot machine could be handed out; ``tried``
+        collects the machines claimed. A client that has gone by the commit
+        gets nothing: the session is rolled back, and the machine returned
+        to ``hot``."""
         session_id = creation.session_id
+        for attempt in range(HOT_CLAIM_ATTEMPTS):
+            if attempt and not _room_for(
+                creation, HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS
+            ):
+                logger.warning(
+                    f"Session {session_id}: no time left for another hot machine "
+                    f"before a cold start; going on to the cold path"
+                )
+                return None
+            claim = await _rollback_on_lock_timeout(
+                self._claim_hot(tried), _CLAIMED_THEN_BUSY if tried else None
+            )
+            if claim is None:
+                return None
+            tried.append(claim.machine_id)
+
+            # Phase 2: is it really running? No transaction is open.
+            seen, state = await self._check_hot(claim)
+            if seen != _HOT_STARTED:
+                await _rollback_on_lock_timeout(
+                    self._skip_hot(claim, seen, state), _CLAIMED_THEN_BUSY
+                )
+                if seen not in (_HOT_STOPPED, _HOT_GONE):
+                    # Fly's answer was not definite (a failed or timed out
+                    # read, often one of a burst): no more hot claims.
+                    return None
+                continue
+
+            async def write(db, result, machine_id=claim.machine_id):
+                view = await self._insert_session(
+                    db, session_id, machine_id, api_key, ttl, urls
+                )
+                # Immediately before the commit that makes the session live.
+                # Raising rolls the whole write back.
+                if await creation.client_gone():
+                    raise ClientGone(
+                        f"The client disconnected before session {session_id} was "
+                        f"committed; nothing was created"
+                    )
+                creation.committing(machine_id)
+                return view
+
+            # Phase 3: starting → assigned with the session, guarded.
+            try:
+                assigned = await _rollback_on_lock_timeout(
+                    commit_started(
+                        self.creation_sessions,
+                        claim,
+                        states.ASSIGNED,
+                        reason="session_claim",
+                        session_id=session_id,
+                        write_with=write,
+                    ),
+                    _CLAIMED_THEN_BUSY,
+                )
+            except ClientGone:
+                logger.info(
+                    f"Session {session_id}: the client disconnected before the "
+                    f"commit; nothing committed, and machine {claim.machine_id} "
+                    f"is returned to hot"
+                )
+                _spawn(
+                    self._return_started(claim, was_hot=True),
+                    name=f"return machine {claim.machine_id}",
+                )
+                raise
+            if not assigned.result.applied:
+                logger.warning(
+                    f"Machine {claim.machine_id} changed state while it was checked "
+                    f"(now {assigned.result.from_state}); trying the next one"
+                )
+                continue
+            creation.committed()
+            return (
+                Claim(claim.machine_id, states.ASSIGNED, assigned.result.generation),
+                assigned.written,
+            )
+        return None
+
+    async def _claim_hot(self, exclude: list[str]) -> Claim | None:
+        """Phase 1 of the hot path: ``hot → starting``, committed. The
+        machine is in flight while it is checked, so no other picker takes
+        it, and the dead watcher recovers it if this request dies."""
         async with self.creation_sessions() as db:
             await ops.set_lock_timeout(db)
             if await ops.allocation_paused(db):
                 await db.rollback()
                 raise PoolPaused()
             claimed = await ops.claim_hot_machine(
-                db, reason="session_claim", session_id=session_id
+                db, to_state=states.STARTING, exclude=exclude, reason="session_hot_check"
             )
             if claimed is None:
                 await db.rollback()
                 return None
-            machine_id = claimed.machine.id
-            view = await self._insert_session(db, session_id, machine_id, api_key, ttl, urls)
-            if await creation.client_gone():
-                await db.rollback()
-                logger.info(
-                    f"Session {session_id}: the client disconnected before the "
-                    f"commit; nothing committed, machine {machine_id} stays hot"
-                )
-                raise ClientGone(
-                    f"The client disconnected before session {session_id} was "
-                    f"committed; nothing was created"
-                )
-            creation.committing(machine_id)
+            claim = Claim(claimed.machine.id, states.STARTING, claimed.generation)
             await db.commit()
-            creation.committed()
-        return Claim(machine_id, states.ASSIGNED, claimed.generation), view
+        return claim
+
+    async def _check_hot(self, claim: Claim) -> tuple[str, str | None]:
+        """Phase 2 of the hot path: read the machine from Fly, once, within
+        ``HOT_CHECK_SECONDS``. A read only: it changes nothing on Fly.
+        Returns what it found and the state Fly reported."""
+        try:
+            async with asyncio.timeout(HOT_CHECK_SECONDS):
+                fresh = await self.machine_svc.find_machine(claim.machine_id)
+        except Exception as e:
+            return _HOT_UNREADABLE, repr(e)
+        if fresh is None:
+            return _HOT_GONE, "missing"
+        state = fresh.get("state")
+        if state == "started":
+            return _HOT_STARTED, state
+        if state == "destroyed":
+            return _HOT_GONE, state
+        if state == "stopped":
+            return _HOT_STOPPED, state
+        return _HOT_OTHER, state
+
+    async def _skip_hot(self, claim: Claim, seen: str, state: str | None) -> None:
+        """Phase 3 of a hot claim whose machine Fly does not report started.
+        ``stopped``: ``starting → cold``. Gone (404, ``destroyed``):
+        ``destroyed``, as the dead watcher finalises a machine gone from Fly.
+        Each is guarded on the claim's generation, in its own transaction. A
+        read that failed, or any other state: nothing is written, and the
+        machine stays ``starting`` until the dead watcher reconciles it past
+        its deadline, as after a failed start. Logged either way."""
+        machine_id = claim.machine_id
+        if seen not in (_HOT_STOPPED, _HOT_GONE):
+            logger.warning(
+                f"Hot machine {machine_id} not handed out: Fly "
+                + (f"could not be read ({state})" if seen == _HOT_UNREADABLE else f"says {state}")
+                + "; it stays starting until the dead watcher reconciles it, and "
+                f"the allocation goes on to the cold path"
+            )
+            return
+        async with self.creation_sessions() as db:
+            await ops.set_lock_timeout(db)
+            guard = dict(expected_generation=claim.generation, session_id=None)
+            if seen == _HOT_STOPPED:
+                result = await ops.transition_machine(
+                    db,
+                    machine_id,
+                    states.COLD,
+                    {states.STARTING},
+                    reason="hot_check_stopped",
+                    **guard,
+                )
+                event, details = "machine_state_reconciled", "hot->cold (Fly says stopped)"
+            else:
+                result = await ops.finalize_destroyed(
+                    db,
+                    machine_id,
+                    {states.STARTING},
+                    reason=("missing_from_fly_api" if state == "missing" else "destroyed_on_fly"),
+                    **guard,
+                )
+                event, details = "machine_lost", f"Machine {state} on Fly (was hot)"
+            if not result.applied:
+                await db.rollback()
+                logger.warning(
+                    f"Hot machine {machine_id} not handed out (Fly says {state}), and "
+                    f"it moved on meanwhile (now {result.from_state}); trying the "
+                    f"next one"
+                )
+                return
+            await ops.record_pool_event(
+                db, event_type=event, machine_id=machine_id, details=details
+            )
+            await db.commit()
+        logger.warning(
+            f"Hot machine {machine_id} not handed out: Fly says {state}; it is now "
+            f"{result.to_state}, and the next machine is tried"
+        )
 
     async def _claim_cold(self, exclude: list[str]) -> tuple[Claim, str] | None:
         """Phase 1 of a cold start: ``cold → starting``, committed."""
@@ -885,14 +1130,27 @@ class PoolManager:
             await db.commit()
         return claim, region
 
-    async def _assign_cold(self, creation: _Creation, api_key, ttl, urls) -> tuple[Claim, dict]:
+    async def _assign_cold(
+        self, creation: _Creation, api_key, ttl, urls, *, claimed_before: bool = False
+    ) -> tuple[Claim, dict]:
         session_id = creation.session_id
         tried: list[str] = []
         last_error: str | None = None
-        for _attempt in range(COLD_START_ATTEMPTS):
-            # Nothing has changed until a first machine is claimed.
+        for attempt in range(COLD_START_ATTEMPTS):
+            if attempt and not _room_for(creation, COLD_ATTEMPT_SECONDS):
+                last_error = (
+                    f"no time left for another cold start after {tried} "
+                    f"(last: {last_error})"
+                )
+                logger.warning(f"Session {session_id}: {last_error}")
+                break
+            # Nothing has changed until a first machine is claimed (here, or
+            # by the hot path before).
             claimed = await _rollback_on_lock_timeout(
-                self._claim_cold(tried), _STARTED_THEN_BUSY if tried else None
+                self._claim_cold(tried),
+                _STARTED_THEN_BUSY
+                if tried
+                else (_CLAIMED_THEN_BUSY if claimed_before else None),
             )
             if claimed is None:
                 break

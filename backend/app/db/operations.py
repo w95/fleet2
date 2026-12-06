@@ -542,17 +542,24 @@ async def _claim(
 async def claim_hot_machine(
     db: AsyncSession,
     *,
+    to_state: str = states.ASSIGNED,
+    exclude: Collection[str] = (),
     reason: str = "session_claim",
     session_id: str | None | _Keep = KEEP,
 ) -> ClaimedMachine | None:
-    """Claim a hot machine for a session: ``hot → assigned``.
+    """Claim a hot machine: ``hot → to_state`` (``assigned`` by default).
 
-    ``session_id``, when given, links the machine to that session in the
-    same guarded write as the claim.
+    Session creation claims ``hot → starting``: the machine is in flight
+    while Fly is asked whether it is really started, and moves on to
+    ``assigned`` only if it is. ``exclude`` lists machine IDs not to return,
+    such as ones already tried. ``session_id``, when given, links the
+    machine to that session in the same guarded write as the claim.
     """
-    return await _claim(
-        db, [Machine.pool == states.HOT], [], states.ASSIGNED, reason, session_id
-    )
+    _check_states(to_state, {states.HOT})
+    where = [Machine.pool == states.HOT]
+    if exclude:
+        where.append(Machine.id.notin_(list(exclude)))
+    return await _claim(db, where, [], to_state, reason, session_id)
 
 
 async def claim_cold_machine(

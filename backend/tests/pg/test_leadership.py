@@ -838,6 +838,10 @@ async def test_a_non_leader_creates_extends_and_releases_a_session(
 ):
     await pg_seed(make_machine("m1", pool=path))
     api = non_leader_api
+    if path == "hot":
+        # What the hot claim's read of the machine reports; the release's
+        # poll then reads it stopped.
+        api.rec.read_states.append("started")
 
     created = await ok(api.post("/sessions", json={"ttl": 600}, headers=KEY))
     assert await states_of(pg_sessions) == {"m1": "assigned"}
@@ -846,7 +850,8 @@ async def test_a_non_leader_creates_extends_and_releases_a_session(
 
     assert released == {"status": "released"}
     assert await states_of(pg_sessions) == {"m1": "cold"}
-    start = ["start_machine", "wait_for_state"] if path == "cold" else []
+    # A cold path starts its machine; a hot one reads it from Fly once.
+    start = ["start_machine", "wait_for_state"] if path == "cold" else ["find_machine"]
     assert api.rec.names == start + [
         "uncordon", "set_metadata", "set_metadata", "cordon", "stop_machine", "find_machine",
     ]

@@ -187,9 +187,18 @@ def mock_machine_svc():
     svc.cordon = AsyncMock()
     svc.uncordon = AsyncMock()
     svc.update_machine = AsyncMock()
-    # What a poll for "stopped" reads; tests override it where they need
-    # another answer. An un-mocked find_machine would make a poll spin.
-    svc.find_machine = AsyncMock(return_value={"id": "m_1", "state": "stopped"})
+    # What a read by ID reports: "stopped" once a stop was sent to the
+    # machine (what a stop poll waits for), "started" if it was started or
+    # never touched (what a session's hot claim checks). Tests override it
+    # where they need another answer. An un-mocked find_machine would make a
+    # poll spin.
+    from tests.worker_support import last_power_call
+
+    async def find(machine_id):
+        stopped = last_power_call(svc, machine_id) == "stop_machine"
+        return {"id": machine_id, "state": "stopped" if stopped else "started"}
+
+    svc.find_machine = AsyncMock(side_effect=find)
     return svc
 
 

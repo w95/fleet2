@@ -136,11 +136,25 @@ def cost_cents(seconds: int) -> int:
     return ceil(seconds * (settings.hourly_rate / 3600) * 100)
 
 
+def last_power_call(svc: MagicMock, machine_id: str) -> str | None:
+    """``start_machine`` or ``stop_machine``, whichever of the two was last
+    sent to ``machine_id`` through the mock ``svc``, or None if neither was.
+    Read from the mock's call record, so a test that replaces either call's
+    side effect does not change it."""
+    for name, args, _kwargs in reversed(svc.mock_calls):
+        if name in ("start_machine", "stop_machine") and args[:1] == (machine_id,):
+            return name
+    return None
+
+
 def flow_service(state: str = "stopped") -> MagicMock:
     """A mocked MachineService for the three-phase flows: every call a flow
-    can make is a coroutine mock, and ``find_machine`` (what a stop poll
-    reads) reports ``state`` for any machine. An un-mocked ``find_machine``
-    would make a poll spin until its bound, in real time."""
+    can make is a coroutine mock. ``find_machine`` reports ``state`` for a
+    machine once a stop has been sent to it (what a stop poll reads), and
+    ``started`` for one that was started or never touched (what a session's
+    hot claim reads: a hot machine is running). An un-mocked
+    ``find_machine`` would make a poll spin until its bound, in real
+    time."""
     svc = MagicMock()
     svc.create_machine = AsyncMock(return_value={"id": "m_new", "private_ip": "fdaa::9"})
     svc.start_machine = AsyncMock()
@@ -154,7 +168,8 @@ def flow_service(state: str = "stopped") -> MagicMock:
     svc.list_machines = AsyncMock(return_value=[])
 
     async def find(machine_id):
-        return {"id": machine_id, "state": state}
+        stopped = last_power_call(svc, machine_id) == "stop_machine"
+        return {"id": machine_id, "state": state if stopped else "started"}
 
     svc.find_machine = AsyncMock(side_effect=find)
     return svc
