@@ -137,6 +137,19 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Tell browsers to use HTTPS for this host from now on. Browsers ignore this
+# header on a plain-HTTP response, so sending it on every response is safe,
+# whether or not Fly redirects plain HTTP (force_https in fly.toml).
+HSTS_HEADER = "max-age=31536000"
+
+
+@app.middleware("http")
+async def strict_transport_security(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("Strict-Transport-Security", HSTS_HEADER)
+    return response
+
+
 # CORS
 app.add_middleware(
     CORSMiddleware,
