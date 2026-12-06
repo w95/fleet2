@@ -552,6 +552,7 @@ async def _run_once(module: str, loop, factory, machine_svc) -> None:
 
 
 async def test_failed_destroy_goes_to_the_back_of_the_queue(factory):
+    from app.workers.dead_watcher import dead_watcher_loop
     from app.workers.destroy_processor import destroy_processor_loop
 
     hour_ago = datetime.utcnow() - timedelta(hours=1)
@@ -563,6 +564,10 @@ async def test_failed_destroy_goes_to_the_back_of_the_queue(factory):
     )
     svc = MagicMock()
     svc.destroy_machine = AsyncMock(side_effect=Exception("Fly API 500"))
+    svc.list_machines = AsyncMock(
+        return_value=[{"id": "m_fails"}, {"id": "m_waiting"}]
+    )
+    svc.find_machine = AsyncMock(side_effect=lambda machine_id: {"id": machine_id})
 
     await _run_once(
         "app.workers.destroy_processor", destroy_processor_loop, factory, svc
@@ -570,8 +575,16 @@ async def test_failed_destroy_goes_to_the_back_of_the_queue(factory):
 
     svc.destroy_machine.assert_awaited_once_with("m_fails")
     row = await _stored(factory, "m_fails")
-    assert row.pool == "destroy_queue"
-    assert row.generation == 6  # popped, then put back
+    assert (row.pool, row.generation) == ("destroying", 5)
+
+    # Once past its deadline, the watcher puts it back.
+    async with factory() as db:
+        await _write_behind_orm(db, "m_fails", state_changed_at=hour_ago)
+        await db.commit()
+    await _run_once("app.workers.dead_watcher", dead_watcher_loop, factory, svc)
+
+    row = await _stored(factory, "m_fails")
+    assert (row.pool, row.generation) == ("destroy_queue", 6)
     _assert_now(row.state_changed_at)
     async with factory() as db:
         assert (await ops.pop_destroy_queue(db)).machine.id == "m_waiting"
@@ -587,6 +600,7 @@ async def test_dead_watcher_costs_a_machine_missing_from_fly(factory):
     )
     svc = MagicMock()
     svc.list_machines = AsyncMock(return_value=[])
+    svc.find_machine = AsyncMock(return_value=None)
 
     await _run_once("app.workers.dead_watcher", dead_watcher_loop, factory, svc)
 
@@ -783,20 +797,64 @@ def _session(session_id: str, machine_id: str, status: str) -> Session:
 async def test_watcher_ends_only_its_machines_live_session(
     db_session, status, bound_to, moved, ends_as
 ):
-    from app.workers.dead_watcher import _move_and_end_session
+    from app.workers.dead_watcher import MOVE, MachineSnapshot, Repair, _commit_repair
 
     await _add(db_session, _machine("m1", "assigned", session_id="s1"))
     db_session.add(_session("s1", bound_to, status))
     await db_session.flush()
-    machine = await ops.get_machine(db_session, "m1")
-    move = AsyncMock(return_value=moved)
+    # A generation the row does not have: the move is refused.
+    snapshot = MachineSnapshot("m1", "assigned", 0 if moved else 9, None, "s1")
+    repair = Repair(MOVE, "gone", to_state=states.COLD, session_reason="machine_stopped")
 
-    result = await _move_and_end_session(db_session, machine, move, "gone")
+    result = await _commit_repair(db_session, snapshot, repair)
 
-    assert result is moved
-    move.assert_awaited_once()
+    # The generation the move produced, or None.
+    assert result == (1 if moved else None)
+    assert (await _row(db_session, "m1")).pool == ("cold" if moved else "assigned")
     assert (await ops.get_session(db_session, "s1")).status == ends_as
     events = [e.event_type for e in await ops.list_pool_events(db_session)]
     assert events == (["session_lost"] if ends_as == "lost" else [])
     # The link is cleared whenever the machine moved.
     assert (await _row(db_session, "m1")).session_id == (None if moved else "s1")
+
+
+# ---------------------------------------------------------------------------
+# The session link of a transition
+# ---------------------------------------------------------------------------
+
+
+async def _linked_transition(db, finalize: bool, expected: str, **kwargs):
+    if finalize:
+        return await ops.finalize_destroyed(db, "m1", {expected}, **kwargs)
+    return await ops.transition_machine(db, "m1", states.COLD, {expected}, **kwargs)
+
+
+@pytest.mark.parametrize("finalize", [False, True], ids=["transition", "finalize"])
+@pytest.mark.parametrize(
+    "kwargs, link",
+    [
+        ({}, "s_old"),
+        ({"session_id": ops.KEEP}, "s_old"),
+        ({"session_id": None}, None),
+        ({"session_id": "s_new"}, "s_new"),
+    ],
+    ids=["default", "keep", "clear", "set"],
+)
+async def test_transition_writes_the_session_link_as_told(
+    db_session, finalize, kwargs, link
+):
+    await _add(db_session, _machine("m1", "assigned", session_id="s_old"))
+
+    assert await _linked_transition(db_session, finalize, states.ASSIGNED, **kwargs)
+
+    assert (await _row(db_session, "m1")).session_id == link
+
+
+@pytest.mark.parametrize("finalize", [False, True], ids=["transition", "finalize"])
+async def test_a_refused_transition_leaves_the_session_link(db_session, finalize):
+    await _add(db_session, _machine("m1", "assigned", session_id="s_old"))
+
+    result = await _linked_transition(db_session, finalize, states.HOT, session_id=None)
+
+    assert not result.applied
+    assert (await _row(db_session, "m1")).session_id == "s_old"

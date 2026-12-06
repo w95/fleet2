@@ -10,8 +10,8 @@ from app.db.engine import async_session_factory
 from app.db.operations import (
     claim_cold_machine,
     count_machines_by_pool,
-    create_machine_record,
     get_pool_config,
+    insert_machine_if_absent,
     record_pool_event,
     record_state_transition,
     transition_machine,
@@ -73,7 +73,12 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                                 or ""
                             )
 
-                            await create_machine_record(
+                            # The dead watcher may already have adopted this
+                            # machine as an orphan (a row in destroy_queue).
+                            # Then it is not ours: leave it to the destroy
+                            # processor, provision nothing, and carry on. A
+                            # conflict does not abort this transaction.
+                            if not await insert_machine_if_absent(
                                 db,
                                 machine_id=fly_id,
                                 fly_app=settings.fly_browser_app,
@@ -82,7 +87,13 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                                 image=image,
                                 ip=ip,
                                 pool="cold",
-                            )
+                            ):
+                                logger.warning(
+                                    f"Machine {fly_id} already has a row (adopted "
+                                    f"as an orphan); not registering it"
+                                )
+                                await asyncio.sleep(1)  # rate limit, as below
+                                continue
                             await record_state_transition(
                                 db, fly_id, "created", "cold", "replenisher"
                             )

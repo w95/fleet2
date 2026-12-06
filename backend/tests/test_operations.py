@@ -10,18 +10,24 @@ from app.db.operations import (
     count_machines_by_pool,
     create_machine_record,
     create_session_record,
+    end_live_sessions,
     get_expired_sessions,
     get_machine,
+    get_pool_config,
     get_session,
+    is_lock_timeout,
     list_machines,
     list_sessions,
+    lock_pool_config,
     pop_destroy_queue,
     record_pool_event,
     record_state_transition,
+    set_lock_timeout,
     transition_machine,
     update_session_status,
+    upsert_pool_config,
 )
-from app.db.models import Machine
+from app.db.models import Machine, PoolConfig, Session
 
 
 @pytest.mark.asyncio
@@ -198,3 +204,96 @@ async def test_record_pool_event(db_session):
         details="test details",
     )
     # No error means success
+
+
+# ---------------------------------------------------------------------------
+# Ending every live session, and the pool configuration row
+# ---------------------------------------------------------------------------
+
+
+async def test_end_live_sessions_ends_all_of_them_and_nothing_else(db_session):
+    # More than list_sessions returns by default.
+    live = {f"s_live{i:03}" for i in range(130)}
+    others = {"pending", "released", "expired", "lost"}
+    db_session.add_all(
+        [Session(id=i, status="live", ttl=600) for i in live]
+        + [Session(id=f"s_{s}", status=s, ttl=600) for s in others]
+    )
+    await db_session.flush()
+
+    ended = await end_live_sessions(db_session, "released", "why")
+
+    assert sorted(ended) == sorted(live)
+    stored = {
+        s.id: (s.status, s.release_reason, s.released_at is not None)
+        for s in await list_sessions(db_session, limit=1000)
+    }
+    for session_id in live:
+        assert stored[session_id] == ("released", "why", True)
+    for status in others:
+        assert stored[f"s_{status}"] == (status, None, False)
+
+
+async def test_end_live_sessions_with_none_live(db_session):
+    assert await end_live_sessions(db_session, "released", "why") == []
+
+
+async def test_lock_pool_config_requires_the_row(db_session):
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await lock_pool_config(db_session)
+
+
+async def test_upsert_pool_config_does_not_insert(db_session):
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await upsert_pool_config(db_session, paused=True)
+
+    assert await get_pool_config(db_session) is None
+
+
+async def test_upsert_pool_config_updates_the_row(db_session):
+    db_session.add(PoolConfig(id=1, paused=False, warm_pool_min=3))
+    await db_session.flush()
+
+    await upsert_pool_config(db_session, paused=True)
+
+    config = await get_pool_config(db_session)
+    assert (config.paused, config.warm_pool_min) == (True, 3)
+
+
+# ---------------------------------------------------------------------------
+# Lock waits (the Postgres side is in tests/pg/)
+# ---------------------------------------------------------------------------
+
+
+class _PgError(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+def _wrapped(sqlstate: str, how: str) -> Exception:
+    outer = Exception("wrapped")
+    if how == "orig":
+        outer.orig = _PgError(sqlstate)
+    elif how == "cause":
+        outer.__cause__ = _PgError(sqlstate)
+    else:
+        outer.orig = Exception("dbapi")
+        outer.orig.__cause__ = _PgError(sqlstate)
+    return outer
+
+
+@pytest.mark.parametrize("how", ["orig", "cause", "orig-then-cause"])
+def test_is_lock_timeout_looks_through_wrappers(how):
+    assert is_lock_timeout(_wrapped("55P03", how))
+    assert not is_lock_timeout(_wrapped("23505", how))
+
+
+def test_is_lock_timeout_on_other_errors():
+    assert is_lock_timeout(_PgError("55P03"))
+    assert not is_lock_timeout(RuntimeError("lock timeout"))
+    assert not is_lock_timeout(TimeoutError())
+
+
+async def test_set_lock_timeout_does_nothing_on_sqlite(db_session):
+    await set_lock_timeout(db_session)

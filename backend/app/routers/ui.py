@@ -15,16 +15,18 @@ from app.db.engine import get_db
 from app.db.models import BootTimeMetric, Machine, PoolEvent, Session
 from app.db.operations import (
     count_machines_by_pool,
-    finalize_destroyed,
+    end_live_sessions,
     get_boot_metrics,
     get_machine,
     get_pool_config,
     get_session,
+    is_lock_timeout,
     list_machines,
     list_pool_events,
     list_sessions,
+    record_pool_event,
+    set_lock_timeout,
     transition_machine,
-    update_session_status,
     upsert_pool_config,
 )
 from app.models.api import (
@@ -285,76 +287,86 @@ async def get_events(
 # --- Pool control ---
 
 
+# Pool stop queues every machine not already on the destroy path. Rows in
+# destroy_queue keep their place; rows in destroying are the processor's.
+POOL_STOP_QUEUES = states.NOT_DESTROYED - states.DESTROY_PATH
+
+
 @router.post("/pool/stop")
 async def pause_pool(
     admin: str = Depends(verify_admin_token),
     db: AsyncSession = Depends(get_db),
 ):
-    # Step 1: Pause immediately so replenisher stops creating machines
-    await upsert_pool_config(db, paused=True)
-    # Flush the pause flag so concurrent workers see it
-    await db.flush()
+    """Pause the pool, end every live session and queue every machine for
+    the destroy processor, in one transaction committed before the response.
+    Makes no Fly calls.
 
-    if not _machine_svc:
-        return {"status": "paused", "destroyed": 0}
+    Lock order: the pool_config row (exclusively, so allocations that take
+    it shared wait), then every live session, then the machines one by one.
+    Every session is ended before any machine is locked.
 
-    # Step 2: Release all live sessions and queue all DB machines for destruction
-    db_machines = await list_machines(db)
-    for machine in db_machines:
-        if machine.pool in ("destroyed", "destroying"):
-            continue
-        if machine.session_id:
-            await update_session_status(
-                db, machine.session_id, "released", "pool_stopped"
-            )
-            machine.session_id = None
-        # Queue for destruction rather than marking destroyed immediately.
-        # The destroy_processor handles the actual Fly API deletion.
-        await transition_machine(
-            db,
-            machine.id,
-            states.DESTROY_QUEUE,
-            states.NOT_DESTROYED - {states.DESTROYING},
-            reason="pool_stopped",
+    Every lock wait is bounded. If one runs out, the whole transaction is
+    rolled back and the answer is 503: nothing is half-applied, and the
+    operator can retry.
+    """
+    try:
+        return await _stop_pool(db)
+    except Exception as e:
+        if not is_lock_timeout(e):
+            raise
+        await db.rollback()
+        logger.warning(f"Pool stop gave up waiting for a lock: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Pool stop timed out waiting for a lock; nothing was changed. Retry.",
         )
 
-    # Step 3: Also destroy any Fly machines that might not be in DB (orphans)
-    destroyed = 0
-    failed = 0
-    try:
-        fly_machines = await _machine_svc.list_machines()
-    except Exception as e:
-        logger.error(f"Failed to list Fly machines during pool stop: {e}")
-        fly_machines = []
 
-    for fm in fly_machines:
-        mid = fm["id"]
-        try:
-            await _machine_svc.destroy_machine(mid)
-            destroyed += 1
-        except Exception as e:
-            logger.warning(f"Failed to destroy {mid}: {e}")
-            failed += 1
+async def _stop_pool(db: AsyncSession) -> dict:
+    await set_lock_timeout(db)
+    await upsert_pool_config(db, paused=True)
 
-    # Step 4: Mark successfully destroyed machines as destroyed in DB
-    # (the ones we just destroyed directly via Fly API)
-    for machine in db_machines:
-        if machine.pool == "destroy_queue":
-            # Check if we already destroyed it in the Fly loop
-            fly_ids_destroyed = {fm["id"] for fm in fly_machines} if fly_machines else set()
-            if machine.id in fly_ids_destroyed or machine.id not in {
-                fm["id"] for fm in fly_machines
-            }:
-                # Closes the running time and records the cost.
-                await finalize_destroyed(
-                    db, machine.id, {states.DESTROY_QUEUE}, reason="pool_stopped"
-                )
+    ended = await end_live_sessions(db, "released", "pool_stopped")
 
+    machine_ids = list(
+        await db.scalars(
+            select(Machine.id)
+            .where(Machine.pool.in_(sorted(POOL_STOP_QUEUES)))
+            .order_by(Machine.id)
+        )
+    )
+    queued = 0
+    for machine_id in machine_ids:
+        # No generation: whatever state it reached since the read above, if
+        # it is still one pool stop queues, it is queued. Bumping the
+        # generation makes any in-flight work on it fail its guard.
+        result = await transition_machine(
+            db,
+            machine_id,
+            states.DESTROY_QUEUE,
+            POOL_STOP_QUEUES,
+            reason="pool_stopped",
+            session_id=None,
+        )
+        if result.applied:
+            queued += 1
+        else:
+            logger.info(
+                f"Pool stop: machine {machine_id} is now {result.from_state}; "
+                f"not queued"
+            )
+
+    await record_pool_event(
+        db,
+        event_type="pool_stopped",
+        details=f"sessions_ended={len(ended)} machines_queued={queued}",
+    )
+    # Before the response: get_db would commit only after it is sent.
+    await db.commit()
     return {
         "status": "paused",
-        "destroyed": destroyed,
-        "failed": failed,
-        "queued": sum(1 for m in db_machines if m.pool == "destroy_queue"),
+        "sessions_ended": len(ended),
+        "machines_queued": queued,
     }
 
 
@@ -364,4 +376,5 @@ async def resume_pool(
     db: AsyncSession = Depends(get_db),
 ):
     await upsert_pool_config(db, paused=False)
+    await db.commit()
     return {"status": "resumed"}

@@ -34,7 +34,8 @@ from datetime import datetime
 from math import ceil
 from typing import Any, NamedTuple
 
-from sqlalchemy import DateTime, func, select, update
+from sqlalchemy import DateTime, case, func, select, text, update
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.compiler import compiles
@@ -92,6 +93,42 @@ async def db_utc_now(db: AsyncSession) -> datetime:
     return (await db.execute(select(utc_now()))).scalar_one()
 
 
+# --- Lock waits ---
+
+# How long a short transaction waits for any one row lock before it gives up.
+LOCK_TIMEOUT = "5s"
+
+# Postgres SQLSTATE for lock_not_available (a lock_timeout or NOWAIT).
+_LOCK_NOT_AVAILABLE = "55P03"
+
+
+def _dialect(db: AsyncSession) -> str:
+    return db.get_bind().dialect.name
+
+
+async def set_lock_timeout(db: AsyncSession, timeout: str = LOCK_TIMEOUT) -> None:
+    """Bound every lock wait of the current transaction (``SET LOCAL``).
+
+    Call it first in the transaction. Postgres only; SQLite has no row locks
+    and this does nothing there. A wait that runs out raises an error that
+    ``is_lock_timeout`` recognises, and the transaction must be rolled back.
+    """
+    if _dialect(db) == "postgresql":
+        await db.execute(text(f"SET LOCAL lock_timeout = '{timeout}'"))
+
+
+def is_lock_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` (or what it wraps) is a lock wait that ran out."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
+            return True
+        current = getattr(current, "orig", None) or current.__cause__
+    return False
+
+
 # --- Machine state transitions ---
 
 
@@ -124,6 +161,18 @@ class TransitionResult:
 
     def __bool__(self) -> bool:
         return self.applied
+
+
+class _Keep:
+    """Type of ``KEEP``."""
+
+    def __repr__(self) -> str:
+        return "KEEP"
+
+
+# Default of a transition's ``session_id``: leave the machine's session link
+# as it is.
+KEEP = _Keep()
 
 
 class ClaimedMachine(NamedTuple):
@@ -183,7 +232,11 @@ async def _load_machine(db: AsyncSession, machine_id: str) -> Machine | None:
 
 
 async def _apply_transition(
-    db: AsyncSession, row: Row, to_state: str, reason: str | None
+    db: AsyncSession,
+    row: Row,
+    to_state: str,
+    reason: str | None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     """Write one transition for a row read (and, on Postgres, locked) by
     ``_guard_select``.
@@ -191,6 +244,9 @@ async def _apply_transition(
     The UPDATE matches only if the row still has the state and generation the
     read found, so it never overwrites a change it did not see. Under
     Postgres the read holds the row lock, so the match is certain.
+
+    ``session_id``, unless ``KEEP``, is written in the same UPDATE, so the
+    link changes exactly when the state does.
     """
     # After the lock: the instant the transition happens.
     now = await db_utc_now(db)
@@ -199,6 +255,8 @@ async def _apply_transition(
         "generation": row.generation + 1,
         "state_changed_at": now,
     }
+    if not isinstance(session_id, _Keep):
+        values["session_id"] = session_id
 
     total = row.total_hot_seconds or 0
     if to_state in states.RUNNING:
@@ -260,6 +318,7 @@ async def _guarded_transition(
     expected_from: frozenset[str],
     expected_generation: int | None,
     reason: str | None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     # The guard is part of the locking read, so a row whose committed state
     # already fails it is skipped without being locked.
@@ -275,7 +334,7 @@ async def _guarded_transition(
         where.append(Machine.generation == expected_generation)
     row = (await db.execute(_guard_select(*where).with_for_update())).one_or_none()
     if row is not None:
-        return await _apply_transition(db, row, to_state, reason)
+        return await _apply_transition(db, row, to_state, reason, session_id)
 
     # The guard failed. Report what the database holds, without locking it.
     found = (
@@ -300,6 +359,7 @@ async def transition_machine(
     *,
     expected_generation: int | None = None,
     reason: str | None = None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     """Move a machine to ``to_state`` if it is in one of ``expected_from``
     and, when given, has ``expected_generation``.
@@ -309,13 +369,17 @@ async def transition_machine(
     a guard that does not hold returns ``applied=False`` and never raises.
     Unknown state names raise ValueError (a programming error, not a guard).
 
+    ``session_id``, when given (``None`` clears it), sets the machine's
+    session link in the same guarded write, so it changes only if the
+    transition applies.
+
     Entering ``destroyed`` goes through ``finalize_destroyed``.
     """
     expected = _check_states(to_state, expected_from)
     if to_state == states.DESTROYED:
         raise ValueError("use finalize_destroyed to move a machine to destroyed")
     return await _guarded_transition(
-        db, machine_id, to_state, expected, expected_generation, reason
+        db, machine_id, to_state, expected, expected_generation, reason, session_id
     )
 
 
@@ -326,13 +390,21 @@ async def finalize_destroyed(
     *,
     expected_generation: int | None = None,
     reason: str | None = None,
+    session_id: str | None | _Keep = KEEP,
 ) -> TransitionResult:
     """Move a machine to ``destroyed``: closes its running time, sets
     ``destroyed_at`` and computes ``cost_cents`` from ``total_hot_seconds``
-    and ``settings.hourly_rate``. Guarded like ``transition_machine``."""
+    and ``settings.hourly_rate``. Guarded like ``transition_machine``,
+    including ``session_id``."""
     expected = _check_states(states.DESTROYED, expected_from)
     return await _guarded_transition(
-        db, machine_id, states.DESTROYED, expected, expected_generation, reason
+        db,
+        machine_id,
+        states.DESTROYED,
+        expected,
+        expected_generation,
+        reason,
+        session_id,
     )
 
 
@@ -467,6 +539,121 @@ async def create_machine_record(
     return machine
 
 
+async def insert_machine_if_absent(
+    db: AsyncSession,
+    machine_id: str,
+    fly_app: str,
+    region: str,
+    size: str,
+    image: str,
+    ip: str | None = None,
+    pool: str = "cold",
+) -> bool:
+    """Insert a machine row like ``create_machine_record``, unless a row with
+    this ID exists. Returns whether it inserted.
+
+    A row with the same ID that another transaction has inserted but not yet
+    committed makes this wait (bounded by ``set_lock_timeout``) and then do
+    nothing if that transaction commits. A conflict never aborts the
+    caller's transaction.
+    """
+    if pool not in states.ALL:
+        raise ValueError(f"unknown machine state: {pool!r}")
+    dialect_insert = (
+        postgresql.insert if _dialect(db) == "postgresql" else sqlite.insert
+    )
+    now = await db_utc_now(db)
+    stmt = (
+        dialect_insert(Machine)
+        .values(
+            id=machine_id,
+            fly_app=fly_app,
+            region=region,
+            size=size,
+            image=image,
+            ip=ip,
+            pool=pool,
+            generation=0,
+            state_changed_at=now,
+            hot_since=now if pool in states.RUNNING else None,
+        )
+        .on_conflict_do_nothing(index_elements=[Machine.id])
+        .returning(Machine.id)
+    )
+    return (await db.execute(stmt)).scalar_one_or_none() is not None
+
+
+async def read_machine_state(
+    db: AsyncSession, machine_id: str
+) -> tuple[str, int] | None:
+    """The committed state and generation of a machine, without locking it.
+    None when there is no such row."""
+    row = (
+        await db.execute(
+            select(Machine.pool, Machine.generation).where(Machine.id == machine_id)
+        )
+    ).one_or_none()
+    return (row.pool, row.generation) if row else None
+
+
+async def read_claim(
+    db: AsyncSession, machine_id: str
+) -> tuple[str, int, datetime | None, datetime] | None:
+    """The committed state, generation and ``state_changed_at`` of a
+    machine, and the database clock, without locking the row. None when
+    there is no such row.
+
+    The clock is read in the same statement as the row, so time spent
+    waiting to read the row is not hidden from the claim's age."""
+    row = (
+        await db.execute(
+            select(
+                Machine.pool,
+                Machine.generation,
+                Machine.state_changed_at,
+                utc_now().label("now"),
+            ).where(Machine.id == machine_id)
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    return row.pool, row.generation, row.state_changed_at, row.now
+
+
+async def stopping_since(
+    db: AsyncSession, machine_ids: Collection[str]
+) -> dict[str, datetime]:
+    """When each machine's current stop began, from the transition log.
+
+    That is the latest entry into ``stopping`` from another state; a retry
+    (``stopping → stopping``) does not count. With no such entry (rows
+    written before the log was complete) it is the earliest retry record,
+    the oldest evidence of the stop. Machines with neither are left out.
+    """
+    if not machine_ids:
+        return {}
+    t = MachineStateTransition
+    is_retry = t.from_state == states.STOPPING
+    rows = await db.execute(
+        select(
+            t.machine_id,
+            func.max(case((~is_retry, t.created_at))),
+            func.min(case((is_retry, t.created_at))),
+        )
+        .where(
+            t.machine_id.in_(list(machine_ids)),
+            t.to_state == states.STOPPING,
+        )
+        .group_by(t.machine_id)
+    )
+    since = {}
+    for machine_id, entered, first_retry in rows.all():
+        at = entered or first_retry
+        if at is not None:
+            since[machine_id] = at
+    return since
+
+
 async def count_machines_by_pool(db: AsyncSession) -> dict[str, int]:
     """Machines per state, every state except ``destroyed``."""
     stmt = (
@@ -539,6 +726,32 @@ async def get_expired_sessions(db: AsyncSession) -> list[Session]:
     )
     result = await db.execute(stmt)
     return list(result.scalars().all())
+
+
+async def end_live_sessions(db: AsyncSession, status: str, reason: str) -> list[str]:
+    """End every live session (no row limit): lock them all, in ID order,
+    then set ``status``, ``released_at`` (database clock) and
+    ``release_reason``. Returns the IDs ended.
+
+    Locks sessions only. A caller that also locks machines must call this
+    first (lock order: pool configuration, sessions, machines).
+    """
+    ids = list(
+        await db.scalars(
+            select(Session.id)
+            .where(Session.status == "live")
+            .order_by(Session.id)
+            .with_for_update()
+        )
+    )
+    if ids:
+        await db.execute(
+            update(Session)
+            .where(Session.id.in_(ids))
+            .values(status=status, released_at=utc_now(), release_reason=reason)
+            .execution_options(synchronize_session="fetch")
+        )
+    return ids
 
 
 async def update_session_status(
@@ -676,14 +889,35 @@ async def get_pool_config(db: AsyncSession) -> PoolConfig | None:
     return result.scalar_one_or_none()
 
 
+async def lock_pool_config(db: AsyncSession) -> PoolConfig:
+    """Lock the pool configuration row (FOR UPDATE on Postgres) and return it
+    as the database holds it.
+
+    The row (id 1) is created by migration 0002 and always exists; its
+    absence means the schema was not migrated, and raises.
+
+    Lock order: take this before any session or machine row.
+    """
+    result = await db.execute(
+        select(PoolConfig)
+        .where(PoolConfig.id == 1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    config = result.scalar_one_or_none()
+    if config is None:
+        raise RuntimeError(
+            "pool_config row 1 is missing; run the migrations (python -m app.db.migrate)"
+        )
+    return config
+
+
 async def upsert_pool_config(db: AsyncSession, **kwargs) -> PoolConfig:
-    config = await get_pool_config(db)
-    if config:
-        for k, v in kwargs.items():
-            if hasattr(config, k):
-                setattr(config, k, v)
-    else:
-        config = PoolConfig(id=1, **kwargs)
-        db.add(config)
+    """Update the pool configuration row under its lock. The row always
+    exists (see ``lock_pool_config``); nothing is inserted."""
+    config = await lock_pool_config(db)
+    for k, v in kwargs.items():
+        if hasattr(config, k):
+            setattr(config, k, v)
     await db.flush()
     return config

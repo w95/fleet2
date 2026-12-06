@@ -131,13 +131,17 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
 │    destroy_queue      │──►│     destroying        │──►│   destroyed       │
 │  (queued for delete)  │   │  (Fly API in-flight)  │   │  (soft-deleted)   │
 └──────────────────────┘   └──────────────────────┘   └──────────────────┘
-                                     │ on failure
-                                     └──► back to destroy_queue (retry)
+                                     │ on failure: stays destroying; the dead
+                                     └──► watcher requeues it past its deadline
 ```
 
 **State changes:** every change of state goes through one guarded function (`transition_machine` in `backend/app/db/operations.py`, plus the three pickers and `finalize_destroyed` that share its internals). A change applies only if the machine is still in one of the states the caller expects and, when the caller names one, has the expected `generation`; otherwise nothing is written and the caller backs off. Each change reads the database clock once, after the row is locked, and uses that instant for `state_changed_at`, running time and the `machine_state_transitions` row; it also increments `generation`.
 
-**Lock order:** a transaction that locks more than one of these rows locks the `pool_config` row first, then the session, then the machine. The dead watcher, for example, locks a machine's session before it moves the machine, and changes the session only if the move applied. A new state, `provisioning` (created on Fly, not yet set up), is defined and counted but nothing enters it yet.
+**Lock order:** a transaction that locks more than one of these rows locks the `pool_config` row first, then the session, then the machine. The dead watcher, for example, locks a machine's session before it moves the machine, and changes the session only if the move applied. Pool stop locks the `pool_config` row, then ends every live session, and only then locks machines.
+
+**Fly calls span three phases:** the intent is committed in its own short transaction (the machine moves to an in-flight state: `provisioning`, `starting`, `stopping` or `destroying`), Fly is called with no transaction open, and the outcome is committed guarded on the state and the generation the intent produced. A Fly call that fails leaves the row in its in-flight state; the dead watcher reconciles it from what Fly reports once it is past its deadline (90 seconds after `state_changed_at`). `cold` is entered only when Fly reports the machine `stopped`.
+
+Immediately before each Fly call that changes a machine, the worker re-reads the row and calls Fly only if it still has the state and generation its claim produced and the claim is younger than the 90-second deadline; the re-check and the call together are bounded at 30 seconds, and the call must also end 5 seconds before the claim's deadline, so a claim is never still acting when the deadline lets someone else take the row over. What remains: a request Fly has already accepted cannot be recalled, and Fly has no fencing, so a call sent just before a takeover still takes effect (`backend/app/workers/phases.py`). Every transaction of pool stop, the dead watcher and the destroy processor bounds its lock waits (`lock_timeout`, 5 seconds); pool stop answers 503 with nothing changed when one runs out, and a worker step is skipped for that pass. A new state, `provisioning` (created on Fly, not yet set up), is defined and counted but nothing enters it yet.
 
 **Hot-time tracking:** `hot_since` is set when a machine enters `hot` or `assigned` and is not already running. It is added to `total_hot_seconds` and cleared only when the machine enters `cold` or `destroyed`, so time spent in `stopping`, `destroy_queue` and `destroying`, while the machine may still be running, is counted. Entering `destroyed` also computes `cost_cents` from `total_hot_seconds`. Rows written before this rule are not backfilled: a machine already `assigned` at the upgrade whose session was cold-started by the older code has no `hot_since`, so that session accrues nothing, and running time the older rule had already closed stays closed. This enables accurate cost calculation based on actual compute usage and utilization metrics (session time vs. hot time).
 
@@ -159,8 +163,22 @@ Machines transition through these states, tracked in both PostgreSQL (source of 
 |--------|----------|---------------|
 | **replenisher** | 10s | Maintains pool size. Creates new machines if total < `desired_pool_size`. Starts cold machines if hot count < `warm_pool_min`. Respects Fly rate limits (1 mutation/s). |
 | **ttl_enforcer** | 5s | Finds sessions past their `expires_at` and releases them (stops machine, cordons, updates DB). |
-| **destroy_processor** | 1s | Pops the machine that has waited longest in `destroy_queue`, calls Fly DELETE API. Uses a `destroying` intermediate state — only marks `destroyed` after Fly confirms deletion. On API failure, returns the machine to the back of `destroy_queue` for retry. Calculates cost based on actual hot seconds (not total lifetime). |
-| **dead_watcher** | 15s | Polls Fly Machines API to detect and fix state drift. Handles: (1) machines missing from Fly → mark destroyed (with cost), (2) cold-in-DB but running-on-Fly → **stop** to prevent billing leaks, (3) hot-in-DB but stopped-on-Fly → demote to cold, (4) assigned machines unexpectedly stopped → mark session lost + clear session link, (5) health check failures → queue for destruction, (6) orphan machines on Fly with no DB record → destroy after 60s grace, (7) machines stuck in `starting`/`stopping`/`destroying` → reconcile against actual Fly state with retries. |
+| **destroy_processor** | 1s | Three phases: pops the machine that has waited longest in `destroy_queue` to `destroying` and commits; calls the Fly DELETE API with no transaction open (a 404 counts as deleted); then marks it `destroyed` with its cost, guarded on the generation of its pop. The delete is sent only if the row is still `destroying` with that generation. If the machine is still linked to a live session, that session ends as `lost` in the same transaction. A failed delete leaves the machine `destroying`; the dead watcher requeues it past its deadline, at the back of the queue, so one machine that cannot be deleted never holds up the others. |
+| **dead_watcher** | 15s | Snapshots every machine row (state, generation, `state_changed_at`, session link), then lists Fly machines, then repairs drift one machine at a time, each repair in its own short transaction guarded on the snapshot. The list only nominates: a repair is decided again from a fresh read of that machine by ID. Only a 404 means gone; a read that fails, takes over 10 seconds, or returns anything but that machine with a state skips the machine for the pass, so one empty, partial or garbled answer changes nothing. Reads run at most four at a time, so one slow machine does not hold up the rest. A healthy pool nominates nothing and costs no reads. Rows in `provisioning`, `starting`, `stopping` or `destroying` are left alone until 90 seconds after their last change. Any repair that calls Fly first commits a claim (the move to `stopping`) and calls Fly only if the claim still holds right before the call. Orphans are adopted into the destroy queue once a fresh read by ID confirms they are live; the watcher reads them but never asks Fly to delete or stop one. See the reconcile table below. |
+
+Dead watcher reconcile table. The Fly column is what a fresh read of the machine by ID says (the list only nominates candidates). "Gone" means a 404 or a reported `destroyed`; "destroyed" always computes the cost. Moving an `assigned` machine ends its bound session as `lost` (only if that session is still live and bound to it) in the same transaction.
+
+| Database | Fly | Action |
+|----------|-----|--------|
+| `provisioning`, past deadline | any | `destroy_queue` |
+| `starting`, past deadline | started / stopped / gone / other | `hot` / `cold` / `destroyed` / `destroy_queue` |
+| `stopping`, past deadline | stopped / gone / anything else after 10 minutes of stopping in total / started / other | `cold` / `destroyed` / `destroy_queue` / claim `stopping` again (fresh timestamp) and resend the stop / leave it |
+| `destroying`, past deadline | gone / present | `destroyed` / `destroy_queue` |
+| `destroy_queue` | gone | `destroyed` |
+| `cold` | started / gone | claim `cold → stopping`, then stop / `destroyed` |
+| `hot` | stopped / stopping / gone / health critical | `cold` / `stopping` / `destroyed` / `destroy_queue` |
+| `assigned` | stopped / stopping / gone / health critical | `cold` / `stopping` / `destroyed` / `destroy_queue`, session `lost` |
+| no row | `browser-*`, created over 60s ago, not destroying or destroyed, confirmed by a read by ID | adopt: insert a `destroy_queue` row for the ID (or requeue a `destroyed` row) for the destroy processor; any other existing row means it is not an orphan. A 404 or failed read, or a missing or unreadable `created_at`, means skip. The watcher never asks Fly to change an orphan |
 
 ### Pool Strategy
 
@@ -255,9 +273,9 @@ fleet2/
 │   │   ├── test_pool_manager.py   # Pool manager logic tests
 │   │   ├── test_api.py            # API endpoint tests
 │   │   ├── test_machine_service.py # Machine service tests
-│   │   ├── test_dead_watcher.py   # Dead watcher reconciliation stress tests (20 tests)
-│   │   ├── test_destroy_processor.py # Destroy processor retry stress tests (9 tests)
-│   │   ├── test_pool_stop.py      # Pool stop reliability stress tests (7 tests)
+│   │   ├── test_dead_watcher.py   # Dead watcher reconcile table, deadline, claims, orphans (420 tests)
+│   │   ├── test_destroy_processor.py # Destroy processor phases, ordering, sessions and cost (26 tests)
+│   │   ├── test_pool_stop.py      # Pool stop and resume (17 tests)
 │   │   ├── test_hot_time.py       # Hot-time tracking accuracy stress tests (10 tests)
 │   │   ├── test_replenisher.py    # Replenisher pause guard stress tests (6 tests)
 │   │   └── test_integration.py   # Real Fly.io machine deployment integration tests (4 tests)
@@ -398,8 +416,8 @@ All admin endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 | DELETE | `/api/ui/sessions/{id}` | Admin-release a session |
 | GET | `/api/ui/metrics` | Boot time metrics |
 | GET | `/api/ui/events` | Pool event log |
-| POST | `/api/ui/pool/stop` | Pause pool, release all sessions, queue all machines for destruction, destroy all Fly orphans |
-| POST | `/api/ui/pool/start` | Resume the pool |
+| POST | `/api/ui/pool/stop` | Pause the pool, end every live session (`released`, reason `pool_stopped`) and queue every machine not already on the destroy path for the destroy processor, in one transaction committed before the response. Makes no Fly calls. Answers 503 with nothing changed if a lock wait runs out; machines keep running, and billing, until the processor reaches them (about one per second). Returns `{"status": "paused", "sessions_ended": n, "machines_queued": m}` |
+| POST | `/api/ui/pool/start` | Resume the pool (committed before the response) |
 | GET | `/api/ui/analytics/costs` | Cost analytics: total cost, hot seconds, utilization %, cost/session (`?days=30`) |
 | GET | `/api/ui/analytics/sessions` | Session analytics (`?days=30`) |
 | GET | `/health` | Health check (no auth) |
@@ -709,8 +727,8 @@ The control-plane image builds the dashboard itself, so `docker build -f backend
 - [x] **Database layer** — SQLAlchemy 2.0 async ORM with 7 tables, all CRUD operations, atomic claiming (`db/`)
 - [x] **Replenisher worker** — Creates machines to maintain desired pool size, starts cold machines to maintain warm pool minimum
 - [x] **TTL enforcer worker** — Detects and releases expired sessions
-- [x] **Destroy processor worker** — Processes destroy queue with `destroying` intermediate state. Only marks `destroyed` after Fly API confirms deletion. Retries on failure. Calculates cost from actual `total_hot_seconds`.
-- [x] **Dead watcher worker** — Comprehensive state drift reconciliation against Fly Machines API. Handles: orphan cleanup (60s grace), billing leak prevention (stops machines that are cold-in-DB but running-on-Fly), `starting`/`stopping`/`destroying` state recovery, assigned-machine failure detection (marks sessions as `lost` and clears bidirectional links), and health check failures.
+- [x] **Destroy processor worker** — Processes the destroy queue oldest first in three phases (pop to `destroying` and commit, delete with no transaction open, finalise guarded on the pop's generation). Only marks `destroyed` after Fly confirms deletion; a 404 counts as deleted. Re-checks its claim right before the delete, and ends the session of a machine still linked to one. A failed delete stays `destroying` for the dead watcher to requeue. Calculates cost from actual `total_hot_seconds`.
+- [x] **Dead watcher worker** — State drift reconciliation against the Fly Machines API, from a snapshot, one short transaction per repair, guarded on the snapshot's state and generation. Acts only on what a fresh read of the machine by ID confirms. Handles: orphan adoption into the destroy queue (60s grace, skips machines with no readable creation time, confirmed by a read by ID, no Fly mutation), billing leak prevention (claims cold-in-DB but running-on-Fly machines to `stopping`, then stops them), recovery of `provisioning`/`starting`/`stopping`/`destroying` rows past a 90-second deadline, a 10-minute bound on `stopping`, assigned-machine failure detection (ends the bound session as `lost` and clears the link in the same transaction), and health check failures.
 - [x] **Hot-time tracking** — `hot_since` and `total_hot_seconds` columns on machines with automatic accumulation on every state transition. Enables utilization analytics (session time / hot time).
 - [x] **Pydantic API models** — Full request/response models for all endpoints
 - [x] **Health check endpoint** — `GET /health` (unauthenticated)
@@ -754,9 +772,9 @@ The control-plane image builds the dashboard itself, so `docker build -f backend
 #### Stress Tests (52 tests)
 Each stress test simulates a specific real-world scenario with an in-memory SQLite database and mocked Fly API services, then verifies every case individually:
 
-- [x] **Dead watcher reconciliation** (`test_dead_watcher.py` — 20 tests) — Tests every DB vs Fly state mismatch: machine missing from Fly, cold-but-running billing leak, hot-but-stopped demotion, assigned machine failures (session lost + link cleared), stuck `starting`/`stopping`/`destroying` states, health check failures, orphan detection with grace period, and multi-machine reconciliation in a single pass.
-- [x] **Destroy processor retry** (`test_destroy_processor.py` — 9 tests) — Tests the `destroying` intermediate state, Fly API failure → return to `destroy_queue` for retry, cost calculation from `total_hot_seconds`, zero-cost machines, `hot_since` accumulation on destroy, and one-at-a-time processing.
-- [x] **Pool stop reliability** (`test_pool_stop.py` — 7 tests) — Tests the full pool/stop HTTP endpoint: sets paused flag, releases live sessions (`pool_stopped` reason), queues all machines for destruction, destroys Fly orphans, clears session links on assigned machines, reports API failures, and pool resume (unpause).
+- [x] **Dead watcher reconciliation** (`test_dead_watcher.py` — 420 tests) — Every row of the reconcile table, as a pure decision and as a full pass; repairs decided from a fresh read by ID, bounded in time and at most four at a time, so an empty, partial, stale or garbled answer changes nothing; the 10-minute bound on `stopping`; the 90-second deadline for in-flight rows (just inside, at, and a null timestamp); stable states handled at once; the stop sent only after its claim is committed, never on a stale snapshot and never once the claim has been taken over, within a bounded Fly phase and never once the claim has reached its deadline; a failed stop leaving the row `stopping`; only the exact bound live session ending as `lost`; one failing repair not affecting the others; orphan adoption into the destroy queue, confirmed by a read by ID and with no Fly mutation (grace, name, unreadable `created_at`, a row inserted after the snapshot, `destroyed` tombstones requeued only for a live machine, odd field shapes falling back to settings). Runs on a SQLite file so a second session sees only committed data.
+- [x] **Destroy processor** (`test_destroy_processor.py` — 26 tests) — The pop committed before the delete, no delete once the pop has been taken over or has reached its deadline, a hanging delete abandoned, the live session of a destroyed machine ended, a failed delete leaving the machine `destroying`, oldest-first order with unstamped rows first, the phase-3 guard refusing a machine that moved on, and cost from `total_hot_seconds`.
+- [x] **Pool stop** (`test_pool_stop.py` — 17 tests) — Pause flag, every live session ended (more than 100), every machine not on the destroy path queued with its link cleared, `destroy_queue` rows keeping their place, running time left open, no Fly calls, the response counts, and resume.
 - [x] **Hot-time tracking** (`test_hot_time.py` — 10 tests) — Tests every state transition's effect on `hot_since` and `total_hot_seconds`: cold→hot (starts timer), hot→cold (accumulates), hot→assigned (no change — both running), assigned→cold (accumulates), hot→destroyed (final accumulation), cold→cold (no change), full lifecycle accumulation across multiple transitions, and legacy data with null `hot_since`.
 - [x] **Replenisher pause guard** (`test_replenisher.py` — 6 tests) — Tests that the replenisher respects the pause flag: paused pool → no creation/starts, pause set mid-creation → stops creating immediately, pause set mid-warmup → stops starting immediately, normal creation when below desired size, normal warm-up of cold machines, and fallback to settings defaults when no pool config exists.
 
@@ -789,6 +807,8 @@ The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and it
 - **Fixtures** (`tests/pg/conftest.py`) — `pg_engine` (clean database per test; the schema is built once per run by the migration runner from an empty database), `pg_sessions` (session factory, one connection per session), `pg_seed` (inserts rows and commits them).
 - **Migration runner** (`tests/pg/test_migrate.py`) — every case in the table under [Migrations](#migrations), each on a scratch database of its own (`fleet_migrate_test`, created and dropped on the same server; `tests/pg/scratch.py`). Adoption starts from `tests/pg/sql/create_all_f367f33.sql`, the schema the old `create_all` startup produced.
 - **Helpers** (`tests/pg/helpers.py`) — `make_machine` row builder; `Gate` and `gated` to hold a call at a chosen point while the test arranges an interleaving; `run_together` to start N callers at the same moment.
+- **Reconciliation** (`tests/pg/test_reconciliation.py`) — a machine claimed after the watcher's snapshot is not stopped; a machine whose delete always fails does not block the queue; a delete answering 404 finalises with a cost; no connection is checked out during any Fly call of the watcher or the destroy processor; pool stop and start commit before responding; pool stop takes the `pool_config` lock before any other and ends every session before it locks a machine. Lock order against pool stop is in `tests/pg/test_lock_order.py`.
+- **Review findings** (`tests/pg/test_review_findings.py`) — a stop is not sent for a claim pool stop, the processor or an allocation took over; adoption against an uncommitted registration and a registration that loses to adoption; the processor locks the session before the machine; pool stop locks no machine until it holds every session; pool stop behind a held lock answers 503 with nothing changed; watcher repairs and processor steps behind a held lock are skipped.
 - `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
 
 #### CI
