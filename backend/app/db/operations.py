@@ -30,11 +30,11 @@ Lock order: a transaction that locks more than one of these rows locks the
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import ceil
 from typing import Any, NamedTuple
 
-from sqlalchemy import DateTime, case, func, select, text, update
+from sqlalchemy import DateTime, case, func, or_, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -104,6 +104,14 @@ _LOCK_NOT_AVAILABLE = "55P03"
 
 def _dialect(db: AsyncSession) -> str:
     return db.get_bind().dialect.name
+
+
+async def set_statement_timeout(db: AsyncSession, timeout: str) -> None:
+    """Bound every statement of the current transaction (``SET LOCAL``),
+    on Postgres; nothing on SQLite. A statement that runs out is cancelled
+    and the transaction must be rolled back."""
+    if _dialect(db) == "postgresql":
+        await db.execute(text(f"SET LOCAL statement_timeout = '{timeout}'"))
 
 
 async def set_lock_timeout(db: AsyncSession, timeout: str = LOCK_TIMEOUT) -> None:
@@ -414,6 +422,7 @@ async def _claim(
     order_by: list[Any],
     to_state: str,
     reason: str,
+    session_id: str | None | _Keep = KEEP,
 ) -> ClaimedMachine | None:
     """Lock one matching row, skipping rows other transactions hold, and
     move it to ``to_state``.
@@ -430,7 +439,7 @@ async def _claim(
     row = (await db.execute(stmt)).one_or_none()
     if row is None:
         return None
-    result = await _apply_transition(db, row, to_state, reason)
+    result = await _apply_transition(db, row, to_state, reason, session_id)
     if not result.applied:
         return None
     machine = await _load_machine(db, row.id)
@@ -439,11 +448,18 @@ async def _claim(
 
 
 async def claim_hot_machine(
-    db: AsyncSession, *, reason: str = "session_claim"
+    db: AsyncSession,
+    *,
+    reason: str = "session_claim",
+    session_id: str | None | _Keep = KEEP,
 ) -> ClaimedMachine | None:
-    """Claim a hot machine for a session: ``hot → assigned``."""
+    """Claim a hot machine for a session: ``hot → assigned``.
+
+    ``session_id``, when given, links the machine to that session in the
+    same guarded write as the claim.
+    """
     return await _claim(
-        db, [Machine.pool == states.HOT], [], states.ASSIGNED, reason
+        db, [Machine.pool == states.HOT], [], states.ASSIGNED, reason, session_id
     )
 
 
@@ -596,6 +612,34 @@ async def read_machine_state(
     return (row.pool, row.generation) if row else None
 
 
+class MachineBinding(NamedTuple):
+    """A machine's committed state, generation and session link."""
+
+    pool: str
+    generation: int
+    session_id: str | None
+
+
+async def read_machine_binding(
+    db: AsyncSession, machine_id: str
+) -> MachineBinding | None:
+    """The committed state, generation and session link of a machine,
+    without locking it. None when there is no such row.
+
+    The link changes only in the same write as a transition, which bumps the
+    generation, so a write guarded on this generation applies only while the
+    link is still the one read here.
+    """
+    row = (
+        await db.execute(
+            select(Machine.pool, Machine.generation, Machine.session_id).where(
+                Machine.id == machine_id
+            )
+        )
+    ).one_or_none()
+    return MachineBinding(*row) if row else None
+
+
 async def read_claim(
     db: AsyncSession, machine_id: str
 ) -> tuple[str, int, datetime | None, datetime] | None:
@@ -692,16 +736,34 @@ async def get_session(db: AsyncSession, session_id: str) -> Session | None:
     return result.scalar_one_or_none()
 
 
-async def lock_session(db: AsyncSession, session_id: str) -> Session | None:
+async def lock_session(
+    db: AsyncSession, session_id: str, *, skip_locked: bool = False
+) -> Session | None:
     """Lock a session row (FOR UPDATE on Postgres) and return it as the
     database holds it, overwriting any copy the session already has.
+
+    With ``skip_locked`` a row another transaction holds is not waited for:
+    the result is None, as for a missing row.
 
     Lock order: take this before locking the session's machine.
     """
     result = await db.execute(
         select(Session)
         .where(Session.id == session_id)
-        .with_for_update()
+        .with_for_update(skip_locked=skip_locked)
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
+async def lock_session_shared(db: AsyncSession, session_id: str) -> Session | None:
+    """Lock a session row shared (FOR SHARE on Postgres) and return it as the
+    database holds it. Waits for a transaction holding it exclusively (an
+    extend or a release) to end; bound the wait with ``set_lock_timeout``."""
+    result = await db.execute(
+        select(Session)
+        .where(Session.id == session_id)
+        .with_for_update(read=True)
         .execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
@@ -718,14 +780,121 @@ async def list_sessions(
     return list(result.scalars().all())
 
 
-async def get_expired_sessions(db: AsyncSession) -> list[Session]:
-    now = datetime.utcnow()
-    stmt = select(Session).where(
-        Session.status == "live",
-        Session.expires_at <= now,
+async def insert_live_session(
+    db: AsyncSession,
+    session_id: str,
+    machine_id: str,
+    *,
+    api_key: str | None,
+    ttl: int,
+    websocket_url: str,
+    viewer_url: str,
+    proxy_url: str,
+) -> Session:
+    """Insert a ``live`` session bound to ``machine_id``, stamped with the
+    database clock: it starts now and expires ``ttl`` seconds later.
+
+    The caller links the machine to it in the same transaction, through a
+    guarded transition with ``session_id=``.
+    """
+    now = await db_utc_now(db)
+    session = Session(
+        id=session_id,
+        machine_id=machine_id,
+        api_key=api_key,
+        ttl=ttl,
+        status="live",
+        created_at=now,
+        started_at=now,
+        expires_at=now + timedelta(seconds=ttl),
+        websocket_url=websocket_url,
+        viewer_url=viewer_url,
+        proxy_url=proxy_url,
     )
-    result = await db.execute(stmt)
-    return list(result.scalars().all())
+    db.add(session)
+    await db.flush()
+    return session
+
+
+async def end_session(
+    db: AsyncSession, session_id: str, status: str, reason: str
+) -> bool:
+    """End a session if it is still ``live``: set ``status``,
+    ``released_at`` (database clock) and ``release_reason``. Returns whether
+    it was live. Lock it first (``lock_session``) when the decision to end it
+    depends on what it holds."""
+    result = await db.execute(
+        update(Session)
+        .where(Session.id == session_id, Session.status == "live")
+        .values(status=status, released_at=utc_now(), release_reason=reason)
+        .returning(Session.id)
+        .execution_options(synchronize_session=False)
+    )
+    ended = result.scalar_one_or_none() is not None
+    if ended and identity_key(Session, session_id) in db.identity_map:
+        await db.execute(
+            select(Session)
+            .where(Session.id == session_id)
+            .execution_options(populate_existing=True)
+        )
+    return ended
+
+
+def is_expired(session: Session, now: datetime) -> bool:
+    """Whether a session is past its ``expires_at`` at ``now`` (database
+    clock). Expiry is final at that instant. A session with no
+    ``expires_at`` never expires."""
+    return session.expires_at is not None and session.expires_at <= now
+
+
+async def unbound_live_session_ids(db: AsyncSession) -> list[str]:
+    """IDs of live sessions whose machine is missing, not ``assigned``, or
+    linked to no session or another one. Reads without locking: whoever ends
+    one must lock it and check again."""
+    return list(
+        await db.scalars(
+            select(Session.id)
+            .outerjoin(Machine, Machine.id == Session.machine_id)
+            .where(
+                Session.status == "live",
+                or_(
+                    Machine.id.is_(None),
+                    Machine.pool != states.ASSIGNED,
+                    Machine.session_id.is_(None),
+                    Machine.session_id != Session.id,
+                ),
+            )
+            .order_by(Session.id)
+        )
+    )
+
+
+async def is_exactly_bound(db: AsyncSession, session: Session) -> bool:
+    """Whether the session's machine is ``assigned`` and linked to exactly
+    this session. A live session is always committed together with that
+    binding and ended together with it, so a live session without it can
+    never be routed and is ended (``dead_watcher.sweep_unbound_sessions``)."""
+    if not session.machine_id:
+        return False
+    binding = await read_machine_binding(db, session.machine_id)
+    return (
+        binding is not None
+        and binding.pool == states.ASSIGNED
+        and binding.session_id == session.id
+    )
+
+
+async def expired_session_ids(db: AsyncSession) -> list[str]:
+    """IDs of live sessions past ``expires_at`` by the database clock,
+    oldest expiry first. Reads without locking: whoever acts on one must
+    lock it and check again."""
+    return list(
+        await db.scalars(
+            select(Session.id)
+            .where(Session.status == "live", Session.expires_at <= utc_now())
+            .order_by(Session.expires_at, Session.id)
+        )
+    )
 
 
 async def end_live_sessions(db: AsyncSession, status: str, reason: str) -> list[str]:
@@ -910,6 +1079,46 @@ async def lock_pool_config(db: AsyncSession) -> PoolConfig:
             "pool_config row 1 is missing; run the migrations (python -m app.db.migrate)"
         )
     return config
+
+
+async def lock_pool_config_shared(db: AsyncSession) -> PoolConfig:
+    """Lock the pool configuration row shared (FOR SHARE on Postgres; SQLite
+    has no row locks) and return it as the database holds it.
+
+    Allocations take it: any number of them can hold it at once, and pool
+    stop, which takes it exclusively (``lock_pool_config``), waits for all of
+    them to end and makes later ones wait for it. Bound the wait with
+    ``set_lock_timeout``.
+
+    Like ``lock_pool_config``, raises if the row is missing: migration 0002
+    creates it, so its absence is bad data, and an allocation must not go
+    ahead where pool stop could not run.
+
+    Lock order: take this before any session or machine row.
+    """
+    result = await db.execute(
+        select(PoolConfig)
+        .where(PoolConfig.id == 1)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    config = result.scalar_one_or_none()
+    if config is None:
+        raise RuntimeError(
+            "pool_config row 1 is missing; run the migrations (python -m app.db.migrate)"
+        )
+    return config
+
+
+async def allocation_paused(db: AsyncSession) -> bool:
+    """Take the shared lock on the pool configuration row and read the pause
+    flag under it. A transaction that adds a session or a machine row calls
+    this first and adds nothing if it returns True; holding the lock until
+    it commits is what serialises it with pool stop. Reading the flag
+    without the lock is not enough: an allocation could read the old value
+    while pool stop is mid-transaction and commit a row pool stop never
+    saw."""
+    return (await lock_pool_config_shared(db)).paused
 
 
 async def upsert_pool_config(db: AsyncSession, **kwargs) -> PoolConfig:

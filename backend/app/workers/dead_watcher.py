@@ -2,6 +2,9 @@
 
 One pass:
 
+0. End every live session that its machine is not bound to exactly
+   (``sweep_unbound_sessions``): such a session can never be routed, and
+   only older code could leave one. Database only; no Fly call.
 1. Snapshot every machine row that is not ``destroyed`` (ID, state,
    generation, ``state_changed_at``, session link, and for ``stopping`` rows
    when the current stop began) and the database clock, in one short
@@ -66,6 +69,8 @@ from app.db.engine import async_session_factory
 from app.db.models import Machine
 from app.db.operations import (
     db_utc_now,
+    end_session,
+    is_exactly_bound,
     finalize_destroyed,
     insert_machine_if_absent,
     is_lock_timeout,
@@ -76,6 +81,7 @@ from app.db.operations import (
     set_lock_timeout,
     stopping_since,
     transition_machine,
+    unbound_live_session_ids,
     update_session_status,
 )
 from app.services.machine_service import MachineService
@@ -692,6 +698,67 @@ async def adopt_if_confirmed(
     return outcome
 
 
+# --- Live sessions without their machine ---
+
+
+async def end_unbound_session(session_factory: SessionFactory, session_id: str) -> bool:
+    """End one live session whose machine is not bound to it exactly, as
+    ``lost`` with reason ``unbound``, in its own short transaction. The
+    session row is locked and the binding checked again under the lock; a
+    row another transaction holds is skipped for this pass. The machine is
+    neither locked nor changed, and Fly is not called. Returns whether it
+    ended the session.
+
+    No grace period: a session and its binding are committed together (hot
+    claim, cold-start phase 3) and ended together, and a binding is never
+    added to an existing session, so a live session found unbound under its
+    lock stays unbound.
+    """
+    async with session_factory() as db:
+        await set_lock_timeout(db)
+        # A row another transaction holds is skipped, not waited for: the
+        # sweep runs first in the pass and must not hold up the repairs.
+        # The next pass looks at it again.
+        session = await lock_session(db, session_id, skip_locked=True)
+        if session is None or session.status != "live" or await is_exactly_bound(db, session):
+            await db.rollback()
+            return False
+        machine_id = session.machine_id
+        await end_session(db, session_id, "lost", "unbound")
+        await record_pool_event(
+            db,
+            event_type="session_lost",
+            machine_id=machine_id,
+            session_id=session_id,
+            details="unbound",
+        )
+        await db.commit()
+    logger.warning(
+        f"Session {session_id} was live but machine {machine_id} is not bound "
+        f"to it; ended as lost"
+    )
+    return True
+
+
+async def sweep_unbound_sessions(session_factory: SessionFactory) -> list[str]:
+    """End every live session whose machine is not bound to it exactly.
+    Returns the IDs ended. A session whose row another transaction holds is
+    skipped for this pass, without waiting."""
+    async with session_factory() as db:
+        candidates = await unbound_live_session_ids(db)
+        await db.rollback()
+    ended = []
+    for session_id in candidates:
+        try:
+            if await end_unbound_session(session_factory, session_id):
+                ended.append(session_id)
+        except Exception as e:
+            if not is_lock_timeout(e):
+                raise
+            logger.warning(f"Session {session_id}: lock wait ran out; skipped this pass")
+    return ended
+
+
 # --- One pass ---
 
 
@@ -726,6 +793,12 @@ async def run_once(
     """One reconciliation pass. No transaction is open during a Fly call, and
     nothing is changed on the strength of the list alone."""
     session_factory = session_factory or async_session_factory
+
+    try:
+        await sweep_unbound_sessions(session_factory)
+    except Exception as e:
+        # The sweep never holds up the machine repairs.
+        logger.error(f"Sweep of unbound live sessions failed: {e!r}")
 
     snapshots, now = await take_snapshot(session_factory)
 

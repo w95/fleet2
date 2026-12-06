@@ -2,6 +2,7 @@
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import delete, update
 from datetime import datetime, timedelta, timezone
 
 from app.db.operations import (
@@ -11,7 +12,7 @@ from app.db.operations import (
     create_machine_record,
     create_session_record,
     end_live_sessions,
-    get_expired_sessions,
+    expired_session_ids,
     get_machine,
     get_pool_config,
     get_session,
@@ -139,7 +140,7 @@ async def test_create_and_get_session(db_session, seed_machines):
 
 
 @pytest.mark.asyncio
-async def test_get_expired_sessions(db_session, seed_machines):
+async def test_expired_session_ids(db_session, seed_machines):
     now = datetime.now(timezone.utc)
     # Create an expired session
     await create_session_record(
@@ -153,9 +154,8 @@ async def test_get_expired_sessions(db_session, seed_machines):
     session.expires_at = now - timedelta(seconds=10)
     await db_session.flush()
 
-    expired = await get_expired_sessions(db_session)
-    assert len(expired) >= 1
-    assert any(s.id == "sess_expired" for s in expired)
+    expired = await expired_session_ids(db_session)
+    assert expired == ["sess_expired"]
 
 
 @pytest.mark.asyncio
@@ -238,20 +238,41 @@ async def test_end_live_sessions_with_none_live(db_session):
     assert await end_live_sessions(db_session, "released", "why") == []
 
 
+async def _without_the_row(db_session):
+    """The schema fixture seeds row 1, as migration 0002 does; these tests
+    are about a database that lacks it."""
+    await db_session.execute(delete(PoolConfig))
+    await db_session.flush()
+
+
 async def test_lock_pool_config_requires_the_row(db_session):
+    await _without_the_row(db_session)
     with pytest.raises(RuntimeError, match="pool_config"):
         await lock_pool_config(db_session)
 
 
 async def test_upsert_pool_config_does_not_insert(db_session):
+    await _without_the_row(db_session)
     with pytest.raises(RuntimeError, match="pool_config"):
         await upsert_pool_config(db_session, paused=True)
 
     assert await get_pool_config(db_session) is None
 
 
+async def test_the_shared_lock_requires_the_row_like_the_exclusive_one(db_session):
+    """An allocation must not go ahead where pool stop could not run."""
+    from app.db.operations import allocation_paused, lock_pool_config_shared
+
+    await _without_the_row(db_session)
+
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await lock_pool_config_shared(db_session)
+    with pytest.raises(RuntimeError, match="pool_config"):
+        await allocation_paused(db_session)
+
+
 async def test_upsert_pool_config_updates_the_row(db_session):
-    db_session.add(PoolConfig(id=1, paused=False, warm_pool_min=3))
+    await db_session.execute(update(PoolConfig).values(paused=False, warm_pool_min=3))
     await db_session.flush()
 
     await upsert_pool_config(db_session, paused=True)

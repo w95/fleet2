@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db.models import Base, Machine, PoolConfig, Session
@@ -56,6 +57,9 @@ async def db_engine():
     )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Migration 0002 guarantees this row and the code fails closed
+        # without it; create_all does not make it.
+        await conn.execute(insert(PoolConfig).values(id=1))
     yield engine
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
@@ -71,6 +75,13 @@ async def db_session(db_engine):
     async with session_factory() as session:
         yield session
         await session.rollback()
+
+
+@pytest_asyncio.fixture
+async def session_factory(db_engine):
+    """The factory the code under test is given: sessions of the same
+    in-memory database ``db_session`` uses."""
+    return async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
 
 
 @pytest_asyncio.fixture
@@ -161,6 +172,10 @@ def mock_machine_svc():
     svc.set_metadata = AsyncMock()
     svc.cordon = AsyncMock()
     svc.uncordon = AsyncMock()
+    svc.update_machine = AsyncMock()
+    # What a poll for "stopped" reads; tests override it where they need
+    # another answer. An un-mocked find_machine would make a poll spin.
+    svc.find_machine = AsyncMock(return_value={"id": "m_1", "state": "stopped"})
     return svc
 
 
@@ -180,11 +195,16 @@ def mock_session_svc():
 
 
 @pytest.fixture
-def mock_proxy_svc():
-    """Mock ProxyService."""
+def mock_proxy_svc(mock_machine_svc):
+    """Mock ProxyService whose registration steps are the real ones over the
+    mocked Fly service: uncordon is required, so a mock without steps would
+    fail every allocation."""
+    from app.services.proxy_service import ProxyService
+
     svc = MagicMock()
     svc.register_session = AsyncMock()
     svc.unregister_session = AsyncMock()
+    svc.registration_steps = ProxyService(mock_machine_svc).registration_steps
     svc.get_proxy_url = MagicMock(return_value="https://fleet-browsers.fly.dev")
     return svc
 

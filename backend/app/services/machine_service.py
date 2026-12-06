@@ -128,11 +128,21 @@ class MachineService:
         resp.raise_for_status()
         return resp.json()
 
-    async def update_machine(self, machine_id: str, config: dict) -> dict:
-        """Update a machine's configuration."""
+    async def update_machine(
+        self, machine_id: str, config: dict, *, skip_launch: bool = False
+    ) -> dict:
+        """Update a machine's configuration.
+
+        With ``skip_launch`` Fly applies the update without starting the
+        machine; it ends up ``stopped`` (Fly's Machines API documentation).
+        Not allowed for spot machines.
+        """
+        body: dict = {"config": config}
+        if skip_launch:
+            body["skip_launch"] = True
         resp = await self.client.post(
             self._url(f"machines/{machine_id}"),
-            json={"config": config},
+            json=body,
             headers=self._headers(),
             timeout=30.0,
         )

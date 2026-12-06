@@ -207,18 +207,22 @@ async def test_dead_watcher_and_pool_stop_do_not_deadlock(
 async def test_session_release_and_pool_stop_do_not_deadlock(
     assigned, pool_stop, pg_sessions
 ):
-    machine_svc = MagicMock()
-    machine_svc.stop_machine = AsyncMock()
-    proxy_svc = MagicMock()
-    proxy_svc.unregister_session = AsyncMock()
-    manager = PoolManager(machine_svc, MagicMock(), proxy_svc)
+    # Every Fly call fails the test: pool stop wins, so the release finds its
+    # session already ended and sends nothing.
+    machine_svc = MagicMock(spec=[])
     release_pids: list[int] = []
+    manager = PoolManager(
+        machine_svc,
+        MagicMock(),
+        MagicMock(),
+        session_factory=_recording_factory(pg_sessions, release_pids),
+    )
 
     async def release() -> None:
-        async with pg_sessions() as db:
-            release_pids.append(await backend_pid(db))
-            await manager.release_session(db, "s1")
-            await db.commit()
+        # Phases 1 to 3 each open their own transaction; the first one waits
+        # for the session lock pool stop holds.
+        result = await manager.release_session("s1")
+        assert result.outcome == "already_ended"
 
     stop = await pool_stop.start()
     releasing = asyncio.create_task(release())

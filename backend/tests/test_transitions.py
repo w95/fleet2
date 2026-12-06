@@ -435,13 +435,17 @@ async def test_clock_set_in_the_future_never_subtracts_time(db_session):
 
 
 async def test_cold_started_session_accrues_running_time(
-    db_session, mock_machine_svc, mock_session_svc, mock_proxy_svc
+    db_session, db_engine, mock_machine_svc, mock_session_svc, mock_proxy_svc
 ):
     """The bug this ticket fixes: a cold-started session counted as zero."""
     await _add(db_session, _machine("m_cold", "cold"))
-    manager = PoolManager(mock_machine_svc, mock_session_svc, mock_proxy_svc)
+    await db_session.commit()
+    manager = PoolManager(
+        mock_machine_svc, mock_session_svc, mock_proxy_svc,
+        session_factory=async_sessionmaker(db_engine, expire_on_commit=False),
+    )
 
-    session = await manager.create_session(db_session, ttl=300)
+    session = await manager.create_session(ttl=300)
 
     row = await _row(db_session, "m_cold")
     assert row.pool == "assigned"
@@ -449,7 +453,8 @@ async def test_cold_started_session_accrues_running_time(
     assert row.hot_since is not None
 
     await _backdate_hot_since(db_session, "m_cold", 120)
-    await manager.release_session(db_session, session["id"])
+    await db_session.commit()
+    await manager.release_session(session["id"])
 
     row = await _row(db_session, "m_cold")
     assert row.pool == "cold"
@@ -629,6 +634,9 @@ def machine_svc():
     svc.stop_machine = AsyncMock()
     svc.start_machine = AsyncMock()
     svc.destroy_machine = AsyncMock()
+    svc.cordon = AsyncMock()
+    svc.wait_for_state = AsyncMock(return_value=True)
+    svc.find_machine = AsyncMock(return_value={"id": "m1", "state": "stopped"})
     return svc
 
 
@@ -646,7 +654,11 @@ async def client(factory, machine_svc, monkeypatch):
     monkeypatch.setattr(settings, "admin_token", "admin-secret")
     monkeypatch.setattr(settings, "api_keys", "test-key")
     app.dependency_overrides[get_db] = override_get_db
-    set_services(machine_svc, MagicMock())
+    # The admin routes use the pool manager, on the test database.
+    set_services(
+        machine_svc,
+        PoolManager(machine_svc, MagicMock(), MagicMock(), session_factory=factory),
+    )
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as http:
@@ -709,33 +721,131 @@ async def test_admin_action_on_the_destroy_path_is_refused(
     assert machine_svc.method_calls == []
 
 
-@pytest.mark.parametrize(
-    "pool", ["cold", "starting", "hot", "assigned", "stopping"]
-)
-@pytest.mark.parametrize(
-    "action, new_pool, fly_call",
-    [
-        ("stop", "cold", "stop_machine"),
-        ("start", "hot", "start_machine"),
-        ("destroy", "destroy_queue", None),
-    ],
-)
-async def test_admin_action_on_an_accepted_state(
-    client, factory, machine_svc, action, new_pool, fly_call, pool
+# What each action accepts (see pool_manager.ADMIN_*_FROM): stop takes hot and
+# assigned, start takes cold, destroy takes everything not on the destroy path.
+NOT_ACCEPTED = [
+    ("stop", pool) for pool in ("provisioning", "cold", "starting", "stopping")
+] + [
+    ("start", pool)
+    for pool in ("provisioning", "starting", "hot", "assigned", "stopping")
+]
+
+
+@pytest.mark.parametrize("action, pool", NOT_ACCEPTED)
+async def test_admin_action_on_a_state_it_does_not_accept_is_refused(
+    client, factory, machine_svc, action, pool
 ):
-    await _commit(factory, _machine("m1", pool))
+    """409 before any Fly call, with nothing changed in the database."""
+    await _commit(
+        factory, _machine("m1", pool, generation=2, state_changed_at=LONG_AGO)
+    )
+    before = await _stored(factory, "m1")
 
     response = await client.request(*ACTIONS[action], headers=ADMIN)
 
+    assert response.status_code == 409
+    assert pool in response.json()["detail"]
+    assert await _stored(factory, "m1") == before
+    async with factory() as db:
+        assert await _log(db, "m1") == []
+    assert machine_svc.method_calls == []
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+async def test_admin_stop_accepted_states_go_through_the_stop_flow(
+    client, factory, machine_svc, pool
+):
+    await _commit(factory, _machine("m1", pool))
+
+    response = await client.request(*ACTIONS["stop"], headers=ADMIN)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "stopped"}
+    row = await _stored(factory, "m1")
+    assert (row.pool, row.generation, row.session_id) == ("cold", 2, None)
+    async with factory() as db:
+        assert await _log(db, "m1") == [
+            (pool, "stopping", "admin_stop"),
+            ("stopping", "cold", "admin_stop"),
+        ]
+    machine_svc.cordon.assert_awaited_once_with("m1")
+    machine_svc.stop_machine.assert_awaited_once_with("m1")
+
+
+async def test_admin_start_of_a_cold_machine_warms_it_up(client, factory, machine_svc):
+    await _commit(factory, _machine("m1", "cold"))
+
+    response = await client.request(*ACTIONS["start"], headers=ADMIN)
+
     assert response.status_code == 200, response.text
     row = await _stored(factory, "m1")
-    assert (row.pool, row.generation) == (new_pool, 1)
+    assert (row.pool, row.generation) == ("hot", 2)
     async with factory() as db:
-        assert await _log(db, "m1") == [(pool, new_pool, f"admin_{action}")]
-    if fly_call:
-        getattr(machine_svc, fly_call).assert_awaited_once_with("m1")
-    else:
-        assert machine_svc.method_calls == []
+        assert await _log(db, "m1") == [
+            ("cold", "starting", "admin_start"),
+            ("starting", "hot", "admin_start"),
+        ]
+    machine_svc.start_machine.assert_awaited_once_with("m1")
+    machine_svc.wait_for_state.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "pool", ["provisioning", "cold", "starting", "hot", "assigned", "stopping"]
+)
+async def test_admin_destroy_accepts_everything_off_the_destroy_path(
+    client, factory, machine_svc, pool
+):
+    await _commit(factory, _machine("m1", pool))
+
+    response = await client.request(*ACTIONS["destroy"], headers=ADMIN)
+
+    assert response.status_code == 200, response.text
+    row = await _stored(factory, "m1")
+    assert (row.pool, row.generation) == ("destroy_queue", 1)
+    async with factory() as db:
+        assert await _log(db, "m1") == [(pool, "destroy_queue", "admin_destroy")]
+    assert machine_svc.method_calls == []
+
+
+async def test_admin_destroy_of_an_assigned_machine_ends_its_session_in_one_transaction(
+    client, factory, machine_svc
+):
+    """The session ends and the machine is queued together, never through
+    cold, with the link cleared and no Fly call."""
+    await _commit(
+        factory,
+        _machine("m1", "assigned", session_id="s1"),
+        Session(id="s1", machine_id="m1", status="live", ttl=600),
+    )
+
+    response = await client.request(*ACTIONS["destroy"], headers=ADMIN)
+
+    assert response.status_code == 200, response.text
+    async with factory() as db:
+        assert await _log(db, "m1") == [("assigned", "destroy_queue", "admin_destroy")]
+        session = await ops.get_session(db, "s1")
+        assert (session.status, session.release_reason) == ("released", "admin_destroy")
+    row = await _stored(factory, "m1")
+    assert (row.pool, row.session_id) == ("destroy_queue", None)
+    assert machine_svc.method_calls == []
+
+
+async def test_admin_stop_of_an_assigned_machine_ends_its_session(
+    client, factory, machine_svc
+):
+    await _commit(
+        factory,
+        _machine("m1", "assigned", session_id="s1"),
+        Session(id="s1", machine_id="m1", status="live", ttl=600),
+    )
+
+    response = await client.request(*ACTIONS["stop"], headers=ADMIN)
+
+    assert response.status_code == 200, response.text
+    async with factory() as db:
+        session = await ops.get_session(db, "s1")
+        assert (session.status, session.release_reason) == ("released", "admin_stop")
+    assert (await _stored(factory, "m1")).pool == "cold"
 
 
 # ---------------------------------------------------------------------------
@@ -747,19 +857,22 @@ class _MetricFailed(Exception):
     pass
 
 
-async def test_failure_after_a_cold_start_leaves_no_assigned_orphan(
+async def test_failure_after_a_cold_start_aborts_the_request_and_leaves_the_machine_starting(
     client, factory, mock_machine_svc, mock_session_svc, mock_proxy_svc, monkeypatch
 ):
-    """The retry covers only the Fly start and wait. Retrying a later failure
-    on another machine left the first assigned with no session."""
+    """The retry covers only the Fly start and wait. A database error after
+    the start aborts the request: no other machine is tried, no session is
+    written, and the machine stays ``starting`` (not cold: Fly started it)
+    for the dead watcher."""
     await _commit(factory, _machine("m_cold1", "cold"), _machine("m_cold2", "cold"))
     set_pool_manager(
-        PoolManager(mock_machine_svc, mock_session_svc, mock_proxy_svc)
+        PoolManager(
+            mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory=factory
+        )
     )
     record = AsyncMock(side_effect=[_MetricFailed("metrics down"), None, None])
     monkeypatch.setattr(ops, "record_boot_metric", record)
 
-    # get_db rolls the request's transaction back on the error.
     response = await client.post(
         "/sessions", json={"ttl": 300}, headers={"Authorization": "Bearer test-key"}
     )
@@ -768,10 +881,16 @@ async def test_failure_after_a_cold_start_leaves_no_assigned_orphan(
     assert "metrics down" in response.json()["detail"]
     mock_machine_svc.start_machine.assert_awaited_once()
     async with factory() as db:
-        for machine_id in ("m_cold1", "m_cold2"):
-            row = await _row(db, machine_id)
-            assert (row.pool, row.session_id, row.generation) == ("cold", None, 0)
-            assert await _log(db, machine_id) == []
+        rows = {m: await _row(db, m) for m in ("m_cold1", "m_cold2")}
+        starting = [m for m, r in rows.items() if r.pool == "starting"]
+        assert len(starting) == 1
+        (claimed,) = starting
+        other = "m_cold2" if claimed == "m_cold1" else "m_cold1"
+        assert (rows[claimed].session_id, rows[claimed].generation) == (None, 1)
+        assert await _log(db, claimed) == [("cold", "starting", "session_cold_start")]
+        # The other machine was never tried.
+        assert (rows[other].pool, rows[other].generation) == ("cold", 0)
+        assert await _log(db, other) == []
         assert await ops.list_sessions(db) == []
 
 

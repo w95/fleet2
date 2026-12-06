@@ -10,17 +10,21 @@ from datetime import datetime, timedelta, timezone
 from math import ceil
 from unittest.mock import AsyncMock, MagicMock
 
-from sqlalchemy import select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from app.config import settings
-from app.db.models import Base, Machine, MachineStateTransition, PoolEvent, Session
+from app.db.models import Base, Machine, MachineStateTransition, PoolConfig, PoolEvent, Session
 
 
 async def file_engine(path) -> AsyncEngine:
     engine = create_async_engine(f"sqlite+aiosqlite:///{path}", echo=False)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Migration 0002 guarantees this row and the code fails closed
+        # without it; create_all does not make it. ``commit`` replaces it
+        # when a test adds a PoolConfig of its own.
+        await conn.execute(insert(PoolConfig).values(id=1))
     return engine
 
 
@@ -52,6 +56,9 @@ def session(session_id: str, machine_id: str | None, status: str = "live") -> Se
 
 async def commit(factory, *rows) -> None:
     async with factory() as db:
+        if any(isinstance(r, PoolConfig) for r in rows):
+            # The row the schema fixture seeded gives way to the test's own.
+            await db.execute(delete(PoolConfig))
         db.add_all(rows)
         await db.commit()
 
@@ -127,3 +134,27 @@ def fly_service(
 
 def cost_cents(seconds: int) -> int:
     return ceil(seconds * (settings.hourly_rate / 3600) * 100)
+
+
+def flow_service(state: str = "stopped") -> MagicMock:
+    """A mocked MachineService for the three-phase flows: every call a flow
+    can make is a coroutine mock, and ``find_machine`` (what a stop poll
+    reads) reports ``state`` for any machine. An un-mocked ``find_machine``
+    would make a poll spin until its bound, in real time."""
+    svc = MagicMock()
+    svc.create_machine = AsyncMock(return_value={"id": "m_new", "private_ip": "fdaa::9"})
+    svc.start_machine = AsyncMock()
+    svc.stop_machine = AsyncMock()
+    svc.destroy_machine = AsyncMock()
+    svc.wait_for_state = AsyncMock(return_value=True)
+    svc.cordon = AsyncMock()
+    svc.uncordon = AsyncMock()
+    svc.set_metadata = AsyncMock()
+    svc.update_machine = AsyncMock()
+    svc.list_machines = AsyncMock(return_value=[])
+
+    async def find(machine_id):
+        return {"id": machine_id, "state": state}
+
+    svc.find_machine = AsyncMock(side_effect=find)
+    return svc

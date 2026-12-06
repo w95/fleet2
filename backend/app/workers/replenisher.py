@@ -1,188 +1,415 @@
-"""Replenisher — maintains pool size on a 10s interval."""
+"""Replenisher: keeps the pool at its configured size, every 10 seconds.
+
+One cycle reads the configuration and the machine counts in a short
+read-only transaction, then works one machine at a time. Each machine, and
+each step of it, has its own short transactions; no transaction is open
+across a cycle or across a Fly call, and every transition result is checked.
+
+Sizing:
+
+* The total is every machine not ``destroyed`` and not ``destroying``. It
+  includes ``provisioning``, so machines still being set up are not created
+  twice, and ``stopping`` and ``destroy_queue``, as before.
+* The warm count is ``hot`` plus ``starting``, read again before each warm
+  claim: a machine already being started is not started again. A cold start for a session in flight also
+  counts, so it can delay a warm-up by one start (at most about a minute);
+  it never causes an extra one.
+
+Creating a machine (``create_machine``):
+
+1. Read the pause flag afresh, then Fly create. No row exists yet, so
+   there is no claim to re-check.
+2. Register the row in one transaction: the shared lock on the
+   ``pool_config`` row, then ``insert_machine_if_absent`` as
+   ``provisioning``, or ``destroy_queue`` if the pool is paused. If the row
+   already exists the dead watcher has adopted the machine as an orphan:
+   provision nothing and delete nothing.
+3. Wait for Fly to report the new machine started (a read, and advisory:
+   Fly starts a machine on create, and a stop sent mid-boot can be refused;
+   the stop is sent whatever the wait says), then stop it
+   with the kill timeout, confirm it stopped, and set its ``DOMAIN`` with
+   ``skip_launch`` so the update does not start it. The stop and the update
+   are each re-checked against the claim (``provisioning``, generation 0).
+4. Read once more that Fly reports ``stopped``, then ``provisioning →
+   cold``. ``cold`` means confirmed stopped.
+
+Any failure in step 3 or 4 leaves the row ``provisioning``; the dead watcher
+queues it for destroy past its deadline.
+
+Warming a machine (``warm_up``): ``cold → starting`` under the shared lock,
+committed; then ``machine_flows.start_claimed`` with ``hot`` as the target,
+the helper session cold starts use too.
+"""
 
 import asyncio
 import logging
 import uuid
+from asyncio import get_running_loop
 
 from app.config import settings
 from app.db import states
 from app.db.engine import async_session_factory
 from app.db.operations import (
+    allocation_paused,
     claim_cold_machine,
     count_machines_by_pool,
+    db_utc_now,
     get_pool_config,
     insert_machine_if_absent,
     record_pool_event,
     record_state_transition,
+    set_lock_timeout,
     transition_machine,
 )
+from app.services.machine_flows import PoolPaused, start_claimed
 from app.services.machine_service import MachineService
+from app.workers.phases import (
+    STOP_POLL_SECONDS,
+    STOPPED,
+    Claim,
+    FlyCallFailed,
+    SessionFactory,
+    bounded_fly,
+    claim_window,
+    claimed_call,
+    poll_until_stopped,
+)
 
 logger = logging.getLogger(__name__)
 
+INTERVAL_SECONDS = 10
 
-async def replenisher_loop(machine_svc: MachineService) -> None:
-    """Background loop that maintains pool size."""
+# Fly rate limit: at most one machine mutation flow started per second.
+RATE_LIMIT_SECONDS = 1
+
+# How long creation waits for Fly to finish booting a new machine before it
+# sends the stop anyway.
+BOOT_WAIT_SECONDS = 20
+
+# How long creation reads the machine after its DOMAIN update, waiting for
+# Fly to report it stopped.
+CONFIRM_STOPPED_SECONDS = 10
+
+# Outcomes of ``create_machine`` and ``warm_up``.
+CREATED = "created"  # provisioning → cold applied
+WARMED = "warmed"  # starting → hot applied
+PAUSED = "paused"  # the pool is paused; nothing more this cycle
+ADOPTED = "adopted"  # the dead watcher adopted the machine first
+NOTHING = "nothing"  # no cold machine to warm
+INCOMPLETE = "incomplete"  # a step failed or the claim was taken over
+
+
+async def create_machine(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    region: str,
+    image: str,
+) -> str:
+    """Create, register and set up one machine. See the module docstring.
+
+    The pause flag is read afresh immediately before the Fly create, so a
+    pool stop committed earlier in the cycle stops it; a create already sent
+    when pool stop commits is the accepted overlap, and registration then
+    queues the machine for destroy.
+
+    The Fly create raising propagates (the caller stops creating this
+    cycle). A database error propagates too.
+    """
+    if await _paused(session_factory):
+        return PAUSED
+    result = await machine_svc.create_machine(
+        region=region, image=image, name=f"browser-{uuid.uuid4().hex[:8]}"
+    )
+    fly_id = result["id"]
+    ip = result.get("private_ip") or result.get("privateIp") or ""
+
+    async with session_factory() as db:
+        await set_lock_timeout(db)
+        paused = await allocation_paused(db)
+        state = states.DESTROY_QUEUE if paused else states.PROVISIONING
+        if not await insert_machine_if_absent(
+            db,
+            machine_id=fly_id,
+            fly_app=settings.fly_browser_app,
+            region=region,
+            size=settings.machine_size,
+            image=image,
+            ip=ip,
+            pool=state,
+        ):
+            await db.rollback()
+            logger.warning(
+                f"Machine {fly_id} already has a row (adopted as an orphan); "
+                f"not provisioning it"
+            )
+            return ADOPTED
+        await record_state_transition(
+            db,
+            fly_id,
+            "created",
+            state,
+            "pool_paused" if paused else "replenisher",
+            created_at=await db_utc_now(db),
+        )
+        await record_pool_event(
+            db,
+            event_type="machine_created",
+            machine_id=fly_id,
+            details=f"region={region}" + (" (pool paused: queued for destroy)" if paused else ""),
+        )
+        await db.commit()
+    if paused:
+        logger.warning(f"Pool paused while machine {fly_id} was created; queued for destroy")
+        return PAUSED
+
+    claim = Claim(fly_id, states.PROVISIONING, 0)
+    try:
+        done = await _set_up(session_factory, machine_svc, claim, result)
+    except FlyCallFailed as e:
+        logger.error(
+            f"Setting up machine {fly_id} failed: {e}; it stays provisioning "
+            f"until the dead watcher queues it for destroy"
+        )
+        return INCOMPLETE
+    if not done:
+        return INCOMPLETE
+
+    async with session_factory() as db:
+        await set_lock_timeout(db)
+        moved = await transition_machine(
+            db,
+            fly_id,
+            states.COLD,
+            {states.PROVISIONING},
+            expected_generation=claim.generation,
+            reason="provisioned",
+        )
+        if not moved.applied:
+            await db.rollback()
+            logger.warning(
+                f"Machine {fly_id} was taken over while being set up "
+                f"(now {moved.from_state}); not marked cold"
+            )
+            return INCOMPLETE
+        await db.commit()
+    logger.info(f"Created machine {fly_id} in {region}")
+    return CREATED
+
+
+async def _set_up(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    claim: Claim,
+    created: dict,
+) -> bool:
+    """Phase 2 of a creation. True once the machine is stopped, has its
+    DOMAIN and Fly has reported it stopped after the last mutation. False
+    when the claim was taken over or the stop was not confirmed. A failed
+    Fly mutation raises ``FlyCallFailed``."""
+    fly_id = claim.machine_id
+    loop = get_running_loop()
+
+    # Advisory, deliberately: one of the two best-effort steps (the other is
+    # a release's cordon). A read, whose outcome is not trusted: the stop is
+    # sent either way, and a failure here leaves nothing to recover.
+    end = await claim_window(session_factory, claim, BOOT_WAIT_SECONDS + 5)
+    if end is None:
+        return _taken_over(fly_id, "before the stop")
+    wait = min(BOOT_WAIT_SECONDS, int(end - loop.time()) - 5)
+    if wait >= 1:
+        try:
+            await bounded_fly(
+                end, lambda: machine_svc.wait_for_state(fly_id, "started", timeout=wait)
+            )
+        except FlyCallFailed as e:
+            logger.info(f"Machine {fly_id}: boot not confirmed ({e}); stopping it anyway")
+
+    if not await claimed_call(
+        session_factory, claim, lambda: machine_svc.stop_machine(fly_id)
+    ):
+        return _taken_over(fly_id, "before the stop")
+
+    # Between two mutations: the poll ends with the claim's window, since
+    # the update after it could not be sent any later.
+    end = await claim_window(session_factory, claim, STOP_POLL_SECONDS)
+    if end is None:
+        return _taken_over(fly_id, "after the stop")
+    seen = await poll_until_stopped(machine_svc, fly_id, end - loop.time())
+    if seen.outcome != STOPPED:
+        logger.warning(
+            f"Machine {fly_id}: stop not confirmed ({seen.outcome}, Fly last "
+            f"said {seen.last_seen}); it stays provisioning"
+        )
+        return False
+
+    if settings.use_browser_proxy:
+        config = created.get("config") or {}
+        env = config.get("env") or {}
+        env["DOMAIN"] = f"{fly_id}.{settings.browser_proxy_domain}"
+        config["env"] = env
+        if not await claimed_call(
+            session_factory,
+            claim,
+            lambda: machine_svc.update_machine(fly_id, config, skip_launch=True),
+        ):
+            return _taken_over(fly_id, "before the DOMAIN update")
+
+    # cold means confirmed stopped after the last mutation: the update is
+    # sent with skip_launch, and this read checks Fly kept it stopped.
+    end = await claim_window(session_factory, claim, CONFIRM_STOPPED_SECONDS)
+    if end is None:
+        return _taken_over(fly_id, "before its stop was confirmed")
+    seen = await poll_until_stopped(machine_svc, fly_id, end - loop.time())
+    if seen.outcome != STOPPED:
+        logger.warning(
+            f"Machine {fly_id} is not stopped after its set-up: Fly said "
+            f"{seen.last_seen} ({seen.outcome}); it stays provisioning and "
+            f"the dead watcher will queue it for destroy"
+        )
+        return False
+    return True
+
+
+def _taken_over(machine_id: str, when: str) -> bool:
+    logger.warning(f"Machine {machine_id} was taken over {when}; nothing more sent")
+    return False
+
+
+async def warm_up(session_factory: SessionFactory, machine_svc: MachineService) -> str:
+    """Claim one cold machine and make it hot. A failed start raises
+    ``FlyCallFailed`` and leaves the machine ``starting``; a database error
+    propagates."""
+    async with session_factory() as db:
+        await set_lock_timeout(db)
+        if await allocation_paused(db):
+            await db.rollback()
+            return PAUSED
+        claimed = await claim_cold_machine(db, reason="replenisher_warm")
+        if claimed is None:
+            await db.rollback()
+            return NOTHING
+        claim = Claim(claimed.machine.id, states.STARTING, claimed.generation)
+        await db.commit()
+
+    try:
+        started = await start_claimed(
+            session_factory,
+            machine_svc,
+            claim,
+            states.HOT,
+            reason="replenisher_warm",
+        )
+    except PoolPaused:
+        return PAUSED
+    if started is None or not started.result.applied:
+        logger.warning(f"Machine {claim.machine_id} was taken over while warming")
+        return INCOMPLETE
+    logger.info(f"Started cold machine {claim.machine_id} -> hot")
+    return WARMED
+
+
+async def _paused(session_factory: SessionFactory) -> bool:
+    """The committed pause flag, read in a short transaction of its own.
+    Raises, so nothing is created, when the ``pool_config`` row is missing:
+    registration would refuse the machine (the shared lock requires the
+    row), leaving it an orphan on Fly."""
+    async with session_factory() as db:
+        config = await get_pool_config(db)
+        paused = config.paused if config is not None else None
+        await db.rollback()
+    if paused is None:
+        raise RuntimeError(
+            "pool_config row 1 is missing; not creating machines "
+            "(run the migrations: python -m app.db.migrate)"
+        )
+    return paused
+
+
+async def _warm_counts(session_factory: SessionFactory) -> tuple[int, int]:
+    """(hot + starting, cold), read now in a short transaction of its own."""
+    async with session_factory() as db:
+        counts = await count_machines_by_pool(db)
+        await db.rollback()
+    return (
+        counts.get(states.HOT, 0) + counts.get(states.STARTING, 0),
+        counts.get(states.COLD, 0),
+    )
+
+
+async def run_once(
+    machine_svc: MachineService, session_factory: SessionFactory | None = None
+) -> None:
+    """One cycle: create machines up to the desired size, then warm cold
+    machines up to the warm minimum, one at a time."""
+    session_factory = session_factory or async_session_factory
+
+    # Plain values only: a rollback expires the ORM objects it loaded.
+    async with session_factory() as db:
+        config = await get_pool_config(db)
+        counts = await count_machines_by_pool(db)
+        if config and config.paused:
+            await db.rollback()
+            return
+        desired_size = config.desired_pool_size if config else settings.desired_pool_size
+        warm_min = config.warm_pool_min if config else settings.warm_pool_min
+        max_burst = config.max_burst_size if config else settings.max_burst_size
+        image = (
+            config.browser_image if config and config.browser_image else settings.browser_image
+        )
+        region = config.default_region if config else settings.default_region
+        await db.rollback()
+
+    total = sum(n for pool, n in counts.items() if pool != states.DESTROYING)
+
+    machines_needed = desired_size - total
+    for _ in range(min(machines_needed, max_burst)):
+        try:
+            outcome = await create_machine(session_factory, machine_svc, region, image)
+        except Exception as e:
+            logger.error(f"Failed to create machine: {e!r}")
+            break
+        if outcome == PAUSED:
+            return
+        if outcome == INCOMPLETE:
+            # A set-up that failed is likely to fail again: create no more
+            # this cycle rather than churn machines the watcher will destroy.
+            break
+        await asyncio.sleep(RATE_LIMIT_SECONDS)
+
+    for _ in range(max_burst):
+        # Counted again before each claim: sessions, other workers and the
+        # machines created above change them during the cycle.
+        warm, cold = await _warm_counts(session_factory)
+        if warm >= warm_min or cold == 0:
+            break
+        try:
+            outcome = await warm_up(session_factory, machine_svc)
+        except FlyCallFailed as e:
+            logger.error(
+                f"Failed to start cold machine: {e}; it stays starting for the dead watcher"
+            )
+            break
+        except Exception as e:
+            logger.error(f"Failed to start cold machine: {e!r}")
+            break
+        if outcome in (PAUSED, NOTHING):
+            break
+        await asyncio.sleep(RATE_LIMIT_SECONDS)
+
+
+async def replenisher_loop(
+    machine_svc: MachineService, session_factory: SessionFactory | None = None
+) -> None:
+    """Background loop: one cycle every ``INTERVAL_SECONDS``.
+
+    ``session_factory`` defaults to the application's
+    ``async_session_factory``, looked up at each cycle.
+    """
     while True:
         try:
-            async with async_session_factory() as db:
-                # Check if pool is paused
-                config = await get_pool_config(db)
-                if config and config.paused:
-                    await asyncio.sleep(10)
-                    continue
-
-                desired_size = (
-                    config.desired_pool_size if config else settings.desired_pool_size
-                )
-                warm_min = config.warm_pool_min if config else settings.warm_pool_min
-                max_burst = config.max_burst_size if config else settings.max_burst_size
-                image = config.browser_image if config and config.browser_image else settings.browser_image
-                region = config.default_region if config else settings.default_region
-
-                counts = await count_machines_by_pool(db)
-                # The counts include machines being destroyed; they have never
-                # counted towards the pool size here.
-                total = sum(
-                    n for pool, n in counts.items() if pool != states.DESTROYING
-                )
-                hot_count = counts.get("hot", 0)
-                cold_count = counts.get("cold", 0)
-
-                # Create new machines if below desired pool size
-                machines_needed = desired_size - total
-                if machines_needed > 0:
-                    to_create = min(machines_needed, max_burst)
-                    for _ in range(to_create):
-                        # Re-check pause flag before each machine creation
-                        # to handle pool/stop racing with replenisher
-                        config = await get_pool_config(db)
-                        if config and config.paused:
-                            break
-                        try:
-                            short_id = uuid.uuid4().hex[:8]
-                            result = await machine_svc.create_machine(
-                                region=region,
-                                image=image,
-                                name=f"browser-{short_id}",
-                            )
-                            fly_id = result["id"]
-                            ip = (
-                                result.get("private_ip")
-                                or result.get("privateIp")
-                                or ""
-                            )
-
-                            # The dead watcher may already have adopted this
-                            # machine as an orphan (a row in destroy_queue).
-                            # Then it is not ours: leave it to the destroy
-                            # processor, provision nothing, and carry on. A
-                            # conflict does not abort this transaction.
-                            if not await insert_machine_if_absent(
-                                db,
-                                machine_id=fly_id,
-                                fly_app=settings.fly_browser_app,
-                                region=region,
-                                size=settings.machine_size,
-                                image=image,
-                                ip=ip,
-                                pool="cold",
-                            ):
-                                logger.warning(
-                                    f"Machine {fly_id} already has a row (adopted "
-                                    f"as an orphan); not registering it"
-                                )
-                                await asyncio.sleep(1)  # rate limit, as below
-                                continue
-                            await record_state_transition(
-                                db, fly_id, "created", "cold", "replenisher"
-                            )
-
-                            # Stop the machine immediately (pool as cold)
-                            try:
-                                await machine_svc.stop_machine(fly_id)
-                            except Exception:
-                                pass  # Machine may already be stopped
-
-                            # Set DOMAIN so Steel generates correct URLs
-                            # (must be done after stopping — Fly requires stopped state for updates)
-                            if settings.use_browser_proxy:
-                                try:
-                                    config = result.get("config", {})
-                                    env = config.get("env", {})
-                                    env["DOMAIN"] = f"{fly_id}.{settings.browser_proxy_domain}"
-                                    config["env"] = env
-                                    await machine_svc.update_machine(fly_id, config)
-                                except Exception as e:
-                                    logger.warning(f"Failed to set DOMAIN on {fly_id}: {e}")
-
-                            await record_pool_event(
-                                db,
-                                event_type="machine_created",
-                                machine_id=fly_id,
-                                details=f"region={region}",
-                            )
-                            logger.info(f"Created machine {fly_id} in {region}")
-
-                            # Rate limit: 1 create/s
-                            await asyncio.sleep(1)
-                        except Exception as e:
-                            logger.error(f"Failed to create machine: {e}")
-                            break
-
-                # Start cold machines to maintain warm pool
-                warm_needed = warm_min - hot_count
-                if warm_needed > 0 and cold_count > 0:
-                    to_start = min(warm_needed, cold_count, max_burst)
-                    for _ in range(to_start):
-                        # Re-check pause flag before each start
-                        config = await get_pool_config(db)
-                        if config and config.paused:
-                            break
-                        try:
-                            claim = await claim_cold_machine(
-                                db, reason="replenisher_warm"
-                            )
-                            if not claim:
-                                break
-                            machine, generation = claim
-
-                            await machine_svc.start_machine(machine.id)
-                            started = await machine_svc.wait_for_state(
-                                machine.id, "started", timeout=30
-                            )
-
-                            if started:
-                                await transition_machine(
-                                    db,
-                                    machine.id,
-                                    states.HOT,
-                                    {states.STARTING},
-                                    expected_generation=generation,
-                                    reason="replenisher_warm",
-                                )
-                                logger.info(f"Started cold machine {machine.id} -> hot")
-                            else:
-                                await transition_machine(
-                                    db,
-                                    machine.id,
-                                    states.COLD,
-                                    {states.STARTING},
-                                    expected_generation=generation,
-                                    reason="start_timeout",
-                                )
-                                logger.warning(
-                                    f"Machine {machine.id} failed to start"
-                                )
-
-                            # Rate limit
-                            await asyncio.sleep(1)
-                        except Exception as e:
-                            logger.error(f"Failed to start cold machine: {e}")
-                            break
-
-                await db.commit()
+            await run_once(machine_svc, session_factory)
         except Exception as e:
-            logger.error(f"Replenisher error: {e}")
+            logger.error(f"Replenisher error: {e!r}")
 
-        await asyncio.sleep(10)
+        await asyncio.sleep(INTERVAL_SECONDS)
+

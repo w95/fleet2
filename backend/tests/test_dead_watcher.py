@@ -458,23 +458,34 @@ async def test_a_pass_skips_a_machine_that_moved_on_after_the_snapshot(
     ids=["ours", "already-released", "pending", "bound-elsewhere"],
 )
 async def test_only_the_bound_live_session_is_lost(factory, status, bound_to, ends_as):
-    await commit(
-        factory,
+    rows = [
         machine("m1", "assigned", session_id="s1"),
         session("s1", bound_to, status),
-        # Live and on this machine, but not the one it is linked to.
+        # Live and on this machine, but not the one it is linked to: the
+        # repair leaves it alone; the sweep of unbound sessions ends it.
         session("s_unlinked", "m1"),
-    )
+    ]
+    listed = [fly("m1", "stopped")]
+    if bound_to != "m1":
+        # s1 is exactly bound to another assigned machine, so neither the
+        # sweep nor m1's repair may end it.
+        rows.append(machine("m_other", "assigned", session_id="s1"))
+        listed.append(fly("m_other", "started"))
+    await commit(factory, *rows)
 
-    await run_once(fly_service([fly("m1", "stopped")]), factory)
+    await run_once(fly_service(listed), factory)
 
     after = await row(factory, "m1")
     # The link is cleared whenever the machine moved.
     assert (after.pool, after.session_id) == ("cold", None)
     assert (await session_row(factory, "s1")).status == ends_as
-    assert (await session_row(factory, "s_unlinked")).status == "live"
+    unlinked = await session_row(factory, "s_unlinked")
+    assert (unlinked.status, unlinked.release_reason) == ("lost", "unbound")
     lost = [e for e in await events(factory) if e[0] == "session_lost"]
-    assert lost == ([("session_lost", "m1", "s1")] if ends_as == "lost" else [])
+    # The sweep runs first; only a session the repair ends is lost with m1's s1.
+    assert lost == [("session_lost", "m1", "s_unlinked")] + (
+        [("session_lost", "m1", "s1")] if ends_as == "lost" else []
+    )
 
 
 async def test_a_refused_move_leaves_the_session_live(factory):
@@ -704,7 +715,12 @@ async def test_a_failed_read_skips_only_that_machine(factory):
 
 
 @pytest.mark.parametrize("pool", ["destroy_queue", "destroying"])
-async def test_finalising_a_linked_machine_ends_its_session(factory, pool):
+async def test_finalising_a_linked_machine_ends_its_session(
+    factory, pool, monkeypatch
+):
+    # The sweep of unbound sessions would end s1 first (its machine is not
+    # assigned); this test is about the repair's own ending of it.
+    monkeypatch.setattr(dead_watcher, "sweep_unbound_sessions", AsyncMock(return_value=[]))
     await commit(
         factory,
         machine("m1", pool, session_id="s1", state_changed_at=ago(100)),
@@ -717,6 +733,24 @@ async def test_finalising_a_linked_machine_ends_its_session(factory, pool):
     assert (after.pool, after.session_id) == ("destroyed", None)
     ended = await session_row(factory, "s1")
     assert (ended.status, ended.release_reason) == ("lost", "machine_destroyed")
+
+
+@pytest.mark.parametrize("pool", ["destroy_queue", "destroying"])
+async def test_the_sweep_ends_a_live_session_on_a_machine_that_is_not_assigned(
+    factory, pool
+):
+    """Without the repair's own ending, a pass still ends it: lost/unbound."""
+    await commit(
+        factory,
+        machine("m1", pool, session_id="s1", state_changed_at=ago(100)),
+        session("s1", "m1"),
+    )
+
+    await dead_watcher.sweep_unbound_sessions(factory)
+
+    ended = await session_row(factory, "s1")
+    assert (ended.status, ended.release_reason) == ("lost", "unbound")
+    assert (await row(factory, "m1")).pool == pool
 
 
 async def test_a_fresh_provisioning_row_is_left_alone(factory):
