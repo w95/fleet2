@@ -28,13 +28,14 @@ Lock order: a transaction that locks more than one of these rows locks the
 ``pool_config`` row first, then the session, then the machine.
 """
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import ceil
 from typing import Any, NamedTuple
 
-from sqlalchemy import DateTime, case, delete, func, literal, or_, select, text, update
+from sqlalchemy import DateTime, case, delete, event, func, literal, or_, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -125,7 +126,8 @@ async def db_utc_now(db: AsyncSession) -> datetime:
 # --- Lock waits ---
 
 # How long a short transaction waits for any one row lock before it gives up.
-LOCK_TIMEOUT = "5s"
+LOCK_TIMEOUT_SECONDS = 5
+LOCK_TIMEOUT = f"{LOCK_TIMEOUT_SECONDS}s"
 
 # Postgres SQLSTATE for lock_not_available (a lock_timeout or NOWAIT).
 _LOCK_NOT_AVAILABLE = "55P03"
@@ -163,6 +165,56 @@ async def set_idle_in_transaction_timeout(db: AsyncSession, timeout: str) -> Non
         await db.execute(
             text(f"SET LOCAL idle_in_transaction_session_timeout = '{timeout}'")
         )
+
+
+def bounded_sessions(
+    factory: Callable[[], Any],
+    *,
+    statement_timeout: str,
+    idle_timeout: str,
+) -> Callable[[], Any]:
+    """A session factory like ``factory`` whose every transaction, on
+    Postgres, starts with ``SET LOCAL statement_timeout`` and
+    ``idle_in_transaction_session_timeout``: the server cancels a statement
+    that runs longer, and ends a transaction its client leaves idle (gone
+    between a statement and its commit), so no transaction opened from it
+    can hold its rows for ever. They are set as each transaction begins,
+    before its first statement, so code that opens its own sessions from the
+    factory (the shared flows, the claim re-checks) is bounded without
+    knowing it; a later ``SET LOCAL`` in the same transaction still wins.
+    Nothing on SQLite.
+
+    ``statement_timeout`` must exceed the lock timeout, so that a lock wait
+    that runs out is still reported as one (``is_lock_timeout``).
+
+    These bound the database's side only: a server that stops answering
+    altogether (a stall, a partition) enforces nothing, so callers bound the
+    application's side too.
+
+    Like every factory the flows take, the result is used as ``async with
+    factory() as db``. ``factory`` may return an ``AsyncSession`` or an
+    async context manager that yields one; a transaction it has already
+    begun is bounded at once."""
+    statements = (
+        f"SET LOCAL statement_timeout = '{statement_timeout}'",
+        f"SET LOCAL idle_in_transaction_session_timeout = '{idle_timeout}'",
+    )
+
+    def _bound(_session, _transaction, connection) -> None:
+        if connection.dialect.name == "postgresql":
+            for statement in statements:
+                connection.exec_driver_sql(statement)
+
+    @asynccontextmanager
+    async def make():
+        async with factory() as db:
+            event.listen(db.sync_session, "after_begin", _bound)
+            if db.in_transaction() and _dialect(db) == "postgresql":
+                for statement in statements:
+                    await db.execute(text(statement))
+            yield db
+
+    return make
 
 
 def is_lock_timeout(exc: BaseException) -> bool:
@@ -650,6 +702,38 @@ async def read_machine_state(
         )
     ).one_or_none()
     return (row.pool, row.generation) if row else None
+
+
+async def wait_for_machine_writers(db: AsyncSession, machine_id: str) -> None:
+    """Return once no other transaction holds the machine's row for a write
+    (``FOR SHARE``, under the transaction's lock timeout). Every transaction
+    that assigns a machine to a session writes its row, so once this returns,
+    any such transaction that was in flight has committed or rolled back for
+    good. Locks only this row, and only until the transaction ends: end it
+    at once. SQLite has no row locks; there it only reads."""
+    await db.execute(
+        select(Machine.id).where(Machine.id == machine_id).with_for_update(read=True)
+    )
+
+
+async def last_transition(
+    db: AsyncSession, machine_id: str
+) -> tuple[str, str, str | None] | None:
+    """The machine's latest logged state change, as ``(from_state,
+    to_state, reason)``, or None when none is logged."""
+    row = (
+        await db.execute(
+            select(
+                MachineStateTransition.from_state,
+                MachineStateTransition.to_state,
+                MachineStateTransition.reason,
+            )
+            .where(MachineStateTransition.machine_id == machine_id)
+            .order_by(MachineStateTransition.id.desc())
+            .limit(1)
+        )
+    ).one_or_none()
+    return (row.from_state, row.to_state, row.reason) if row else None
 
 
 class MachineBinding(NamedTuple):

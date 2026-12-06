@@ -5,7 +5,9 @@ primary_region = "iad"
 # a DELETE /sessions/{id} still waiting for its machine to stop (about 50
 # seconds at most) and the worker lease release, so the next leader waits out
 # the lease. Covers app/serve.py's GRACEFUL_SHUTDOWN_SECONDS plus the bounded
-# lifespan shutdown; tests/test_shutdown.py checks the arithmetic.
+# lifespan shutdown (the workers' join alongside the wait for session
+# creation's clean-ups, the lease release, the engine's dispose);
+# tests/test_shutdown.py checks the arithmetic.
 kill_timeout = 90
 
 [build]

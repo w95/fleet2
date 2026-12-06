@@ -22,7 +22,7 @@ import pytest
 
 from app.db import engine as db_engine
 from app.db import operations
-from app.main import WORKER_JOIN_SECONDS, cancel_and_join
+from app.main import CREATION_CLEANUP_SECONDS, WORKER_JOIN_SECONDS, cancel_and_join
 from app.serve import GRACEFUL_SHUTDOWN_SECONDS, build_config
 from app.services.machine_flows import RELEASE_LIMIT_SECONDS
 from app.workers import leader
@@ -47,7 +47,8 @@ def test_kill_timeout_covers_the_whole_shutdown():
     config = tomllib.loads((ROOT / "fly.toml").read_text())
     kill_timeout = config["kill_timeout"]
     lifespan_shutdown = (
-        WORKER_JOIN_SECONDS
+        # The workers' join and the wait for creation clean-ups run together.
+        max(WORKER_JOIN_SECONDS, CREATION_CLEANUP_SECONDS)
         + leader.RELEASE_CALL_SECONDS
         + leader.SHUTDOWN_CLOSE_WAIT_SECONDS
         + db_engine.DISPOSE_SECONDS

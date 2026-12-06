@@ -1,6 +1,6 @@
 """Session API routes (public, API key auth)."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import verify_api_key
@@ -18,6 +18,8 @@ from app.services.pool_manager import (
     ALREADY_ENDED,
     NOT_FOUND,
     AllocationFailed,
+    ClientGone,
+    CreateTimedOut,
     ExtendRefused,
     LockBusy,
     NoMachines,
@@ -77,6 +79,13 @@ _CREATE_REFUSALS = {
     NoMachines: (503, "pool_exhausted"),
     LockBusy: (503, "lock_timeout"),
     AllocationFailed: (502, "allocation_failed"),
+    # Past CREATE_DEADLINE_SECONDS: the server gave up waiting on what it
+    # depends on (the database, Fly), unlike the 503s above, which are
+    # refusals answered at once with nothing changed.
+    CreateTimedOut: (504, "session_create_timeout"),
+    # The client disconnected: nobody reads this answer, it is for the log
+    # line (499, as the proxy records a client that went away).
+    ClientGone: (499, "client_gone"),
 }
 
 CREATE_FAILED = "Failed to create session"
@@ -107,13 +116,21 @@ def release_response(result: ReleaseResult) -> dict:
 @router.post("", response_model=dict)
 async def create_session(
     req: CreateSessionRequest,
+    request: Request,
     api_key: str = Depends(verify_api_key),
 ):
     """Create a new browser session. Committed before the response; uses no
-    request transaction, so nothing is held during the Fly calls."""
+    request transaction, so nothing is held during the Fly calls. Bounded by
+    ``CREATE_DEADLINE_SECONDS`` (504 past it); a client that disconnects
+    before the session is handed out leaves no live session."""
     pm = get_pool_manager()
     try:
-        return await pm.create_session(ttl=req.ttl, api_key=api_key, region=req.region)
+        return await pm.create_session(
+            ttl=req.ttl,
+            api_key=api_key,
+            region=req.region,
+            is_disconnected=request.is_disconnected,
+        )
     except Exception as e:
         raise create_session_error(e) from e
 
