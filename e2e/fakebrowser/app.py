@@ -1,0 +1,213 @@
+"""Fake Steel browser for the end-to-end harness, on port 3000.
+
+Every browser machine of the fake Fly has this service's address as its
+private IP, and the proxy's FLYCAST_ADDR points here, so this one process
+plays every machine. Which machine a request was meant for is the
+``fly-force-instance-id`` header the proxy sets.
+
+Before answering a pinned request it asks the fake Fly whether Fly's proxy
+would deliver it (the machine is started and not cordoned) and answers 503,
+as a stand-in for Fly's proxy, when it would not.
+
+* ``GET /v1/health``: Steel's health check.
+* ``POST /v1/sessions``, ``GET`` and ``DELETE /v1/sessions/{id}``: the Steel
+  endpoints ``app/services/session_service.py`` defines (the control plane
+  does not call them today).
+* Any other path: an HTTP echo of the machine, method, path, query, headers
+  and body; or, for a WebSocket upgrade, a WebSocket that first sends a hello
+  naming the machine and path, then echoes every message. An open WebSocket
+  is closed as soon as the fake Fly reports its machine no longer started,
+  as a machine's stop severs its connections on Fly (a cordon does not: it
+  only stops new requests being routed).
+* ``/_hang?seconds=N`` (pinned): answers only after N seconds (30 by
+  default), a browser that does not answer.
+* ``/_fake/requests`` (GET, ``?since=``) and ``/_fake/reset`` (POST): the
+  harness's view of what reached the browser, for requests that are not
+  pinned to a machine (the harness calls them directly).
+"""
+
+import asyncio
+import itertools
+import json
+import logging
+import os
+import time
+import uuid
+
+import aiohttp
+from aiohttp import web
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s fakebrowser %(message)s")
+log = logging.getLogger("fakebrowser")
+
+FAKEFLY_URL = os.environ.get("FAKEFLY_URL", "http://fakefly:4280")
+PINNED = "fly-force-instance-id"
+
+seq = itertools.count(1)
+seen: list[dict] = []
+steel_sessions: dict[str, dict] = {}
+
+
+def record(request: web.Request, kind: str, routed: bool, reason: str = "") -> dict:
+    entry = {
+        "seq": next(seq),
+        "t": time.time(),
+        "kind": kind,
+        "machine_id": request.headers.get(PINNED),
+        "method": request.method,
+        "path": request.path,
+        "query": request.query_string,
+        "host": request.host,
+        "headers": {k.lower(): v for k, v in request.headers.items()},
+        "routed": routed,
+        "reason": reason,
+        "messages": [],
+    }
+    seen.append(entry)
+    return entry
+
+
+async def routable(app: web.Application, machine_id: str) -> tuple[bool, str]:
+    try:
+        async with app["http"].get(f"{FAKEFLY_URL}/_fake/flycast/{machine_id}") as resp:
+            data = await resp.json()
+            return bool(data["routable"]), data.get("reason", "")
+    except Exception as e:  # the fake Fly is down: Fly's proxy would fail too
+        return False, f"fake fly unreachable: {e!r}"
+
+
+async def handle(request: web.Request) -> web.StreamResponse:
+    machine_id = request.headers.get(PINNED)
+    is_ws = request.headers.get("Upgrade", "").lower() == "websocket"
+
+    if machine_id is None:
+        if request.path == "/_fake/requests" and request.method == "GET":
+            since = int(request.query.get("since", "0"))
+            return web.json_response([e for e in seen if e["seq"] > since])
+        if request.path == "/_fake/reset" and request.method == "POST":
+            seen.clear()
+            steel_sessions.clear()
+            return web.json_response({"ok": True})
+        if request.path == "/_fake/health":
+            return web.json_response({"ok": True})
+    else:
+        ok, reason = await routable(request.app, machine_id)
+        if not ok:
+            record(request, "ws" if is_ws else "http", False, reason)
+            return web.json_response(
+                {"error": f"fake fly proxy: machine {machine_id} not routable: {reason}"},
+                status=503,
+            )
+
+    if request.path == "/v1/health" and request.method == "GET":
+        record(request, "health", True)
+        return web.json_response({"status": "ok"})
+
+    if is_ws:
+        return await websocket(request)
+
+    if request.path.startswith("/v1/sessions"):
+        return await steel(request)
+
+    if request.path == "/_hang":
+        entry = record(request, "hang", True)
+        await asyncio.sleep(float(request.query.get("seconds", "30")))
+        entry["answered"] = time.time()
+        return web.json_response({"machine_id": machine_id, "hung": True})
+
+    entry = record(request, "http", True)
+    body = await request.text()
+    return web.json_response(
+        {
+            "machine_id": machine_id,
+            "method": request.method,
+            "path": request.path,
+            "query": request.query_string,
+            "host": request.host,
+            "headers": entry["headers"],
+            "body": body,
+        }
+    )
+
+
+async def machine_running(app: web.Application, machine_id: str) -> bool:
+    try:
+        async with app["http"].get(f"{FAKEFLY_URL}/_fake/machines/{machine_id}") as resp:
+            return resp.status == 200 and (await resp.json())["state"] == "started"
+    except Exception:
+        return True  # unknown: keep the connection
+
+
+async def sever_when_stopped(request: web.Request, ws: web.WebSocketResponse, entry: dict) -> None:
+    machine_id = entry["machine_id"]
+    while not ws.closed:
+        await asyncio.sleep(0.5)
+        if machine_id and not await machine_running(request.app, machine_id):
+            entry["severed"] = time.time()
+            log.info(f"machine {machine_id} stopped: closing its WebSocket")
+            await ws.close(code=aiohttp.WSCloseCode.GOING_AWAY, message=b"machine stopped")
+            return
+
+
+async def websocket(request: web.Request) -> web.WebSocketResponse:
+    entry = record(request, "ws", True)
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    watcher = asyncio.get_running_loop().create_task(sever_when_stopped(request, ws, entry))
+    hello = {"hello": True, "machine_id": entry["machine_id"], "path": request.path}
+    try:
+        await ws.send_str(json.dumps(hello))
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                entry["messages"].append(msg.data)
+                await ws.send_str(json.dumps({"echo": msg.data, "machine_id": entry["machine_id"]}))
+            elif msg.type == aiohttp.WSMsgType.BINARY:
+                entry["messages"].append(f"<{len(msg.data)} bytes>")
+                await ws.send_bytes(msg.data)
+    finally:
+        watcher.cancel()
+    return ws
+
+
+async def steel(request: web.Request) -> web.Response:
+    record(request, "steel", True)
+    parts = request.path.rstrip("/").split("/")
+    if request.method == "POST" and len(parts) == 3:
+        session_id = str(uuid.uuid4())
+        steel_sessions[session_id] = {
+            "id": session_id,
+            "status": "live",
+            "websocketUrl": f"ws://{request.host}/",
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        return web.json_response(steel_sessions[session_id])
+    if len(parts) == 4:
+        session = steel_sessions.get(parts[3])
+        if session is None:
+            return web.json_response({"error": "session not found"}, status=404)
+        if request.method == "GET":
+            return web.json_response(session)
+        if request.method == "DELETE":
+            steel_sessions.pop(parts[3], None)
+            return web.json_response({"success": True})
+    return web.json_response({"error": "not found"}, status=404)
+
+
+async def startup(app: web.Application) -> None:
+    app["http"] = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3))
+
+
+async def cleanup(app: web.Application) -> None:
+    await app["http"].close()
+
+
+def make_app() -> web.Application:
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handle)
+    app.on_startup.append(startup)
+    app.on_cleanup.append(cleanup)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(make_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "3000")), access_log=None)

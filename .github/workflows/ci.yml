@@ -183,3 +183,27 @@ jobs:
       # port (8080, unprivileged).
       - name: Check the proxy image runs as a non-root user
         run: .github/scripts/check-proxy-image.sh fleet-proxy:ci
+
+  # The real control-plane and proxy images, built here from their
+  # Dockerfiles, with Postgres, a fake Fly Machines API and a fake browser in
+  # Docker Compose (e2e/). The tests run in a container on the compose
+  # network: nothing is published on the host, and nothing calls Fly.
+  e2e:
+    name: E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      # Builds, starts the stack, runs the tests, always tears it down.
+      - name: End-to-end tests
+        run: make e2e
+
+      - name: Logs of the stack
+        if: failure()
+        run: |
+          for f in e2e/.logs/*; do
+            echo "::group::$f"
+            cat "$f"
+            echo "::endgroup::"
+          done
