@@ -580,3 +580,56 @@ async def test_bounded_sessions_change_nothing_on_sqlite(session_factory):
     )
     async with bounded() as db:
         assert (await db.execute(select(Machine.id))).all() == []
+
+
+@pytest.mark.parametrize("who_cancels", ["server-drain", "the-wait-itself"])
+async def test_the_shutdown_wait_covers_clean_ups_started_while_it_runs(who_cancels):
+    """A creation cut off (by the server's drain, or by the wait itself at
+    its bound) starts its clean-up only as it unwinds, after the wait
+    began: that clean-up is waited for too."""
+    done = asyncio.Event()
+
+    async def clean_up():
+        await asyncio.sleep(0.1)
+        done.set()
+
+    async def creation():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pool_manager._spawn(clean_up(), name="clean-up")
+            raise
+
+    task = pool_manager._keep(asyncio.create_task(creation(), name="creation"))
+    await asyncio.sleep(0)
+    if who_cancels == "server-drain":
+        task.cancel()
+    cancelled = await pool_manager.drain_background(0.8)
+
+    assert done.is_set()
+    assert cancelled == (1 if who_cancels == "the-wait-itself" else 0)
+    assert pool_manager.background_tasks() == set()
+
+
+async def test_ending_finishes_the_stop_a_failed_allocations_clean_up_left(
+    db_session, session_factory, seed_machines, seed_sessions, mock_machine_svc,
+    mock_session_svc, mock_proxy_svc,
+):
+    """A failed allocation's own clean-up (_abandon) committed its phase 1
+    (session released, allocation_failed; machine stopping) and was cut off
+    by the deadline before the stop: the creation's clean-up finishes it."""
+    await db_session.commit()
+    pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
+    start = await pm.begin_release("sess_test1", pool_manager.ALLOCATION_FAILED)
+    assert start.claim is not None
+    mock_machine_svc.stop_machine.assert_not_called()
+
+    outcome = await pm._end_orphan(
+        "sess_test1", "m_assigned", CREATE_DEADLINE, commit_unknown=False, ttl=600
+    )
+
+    assert outcome == pool_manager.RELEASED
+    mock_machine_svc.stop_machine.assert_called_once_with("m_assigned")
+    async with session_factory() as db:
+        machine = await get_machine(db, "m_assigned")
+        assert (machine.pool, machine.session_id) == (states.COLD, None)

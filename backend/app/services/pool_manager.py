@@ -152,6 +152,8 @@ CLIENT_GONE = "client_gone"  # the client disconnected
 CREATE_DEADLINE = "create_deadline"  # the request ran past its deadline
 CREATE_CANCELLED = "create_cancelled"  # the request was cancelled (shutdown)
 CREATE_FAILED = "create_failed"  # an unexpected error after the commit
+# The release reason of a failed allocation's own clean-up (``_abandon``).
+ALLOCATION_FAILED = "allocation_failed"
 
 # Ending such a session runs in the background, so the answer is not held
 # up: each attempt (wait for the commit's outcome, then the release's phase
@@ -274,24 +276,40 @@ async def drain_background(seconds: float) -> int:
     any still running, so none runs on after the HTTP client and the
     database engine are closed. Returns within ``seconds`` in all, the last
     ``_CANCEL_GRACE_SECONDS`` of it for cancelled tasks to unwind. Returns
-    how many were cancelled. Never raises an ``Exception``."""
-    pending = background_tasks()
-    if not pending:
+    how many were cancelled. Never raises an ``Exception``.
+
+    The set is read again each time a task ends: a creation cut off by the
+    server's drain, or cancelled here, starts its clean-up only as it
+    unwinds, after the wait began, and that clean-up is waited for too."""
+    if not background_tasks():
         return 0
+    loop = asyncio.get_running_loop()
     grace = min(_CANCEL_GRACE_SECONDS, seconds / 2)
-    logger.info(f"Waiting up to {seconds:g}s for {len(pending)} creation clean-up(s)")
-    _, left = await asyncio.wait(pending, timeout=seconds - grace)
-    for task in left:
+    end = loop.time() + seconds - grace
+    logger.info(
+        f"Waiting up to {seconds:g}s for {len(background_tasks())} creation clean-up(s)"
+    )
+    while (pending := background_tasks()) and (left := end - loop.time()) > 0:
+        await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+    cancelled = background_tasks()
+    for task in cancelled:
         task.cancel()
-    if left:
+    if cancelled:
         logger.warning(
-            f"{len(left)} creation clean-up(s) still running after {seconds:g}s "
-            f"were cancelled: {sorted(t.get_name() for t in left)}; a session "
-            f"they had not ended stays live until its TTL, and a machine left "
-            f"in flight is recovered by the dead watcher"
+            f"{len(cancelled)} creation clean-up(s) still running after "
+            f"{seconds - grace:g}s were cancelled: "
+            f"{sorted(t.get_name() for t in cancelled)}; a session they had not "
+            f"ended stays live until its TTL, and a machine left in flight is "
+            f"recovered by the dead watcher"
         )
-        await asyncio.wait(left, timeout=grace)
-    return len(left)
+        # Cancelled creations may start clean-ups as they unwind: those are
+        # given what is left of the grace too, then cancelled in turn.
+        grace_end = loop.time() + grace
+        while (pending := background_tasks()) and (left := grace_end - loop.time()) > 0:
+            await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+        for task in background_tasks():
+            task.cancel()
+    return len(cancelled)
 
 
 class MachineNotFound(LookupError):
@@ -627,12 +645,14 @@ class PoolManager:
             if claim is None:
                 logger.info(f"Session {session_id} was no longer live ({found})")
                 return start.outcome
-            # An earlier attempt of this clean-up ended the session and
+            # A release made by this creation (an earlier attempt of this
+            # clean-up, or the failed allocation's) ended the session and
             # claimed its machine, then was cut off before it could stop it.
             machine = await self.finish_release(claim, reason)
             logger.warning(
-                f"Session {session_id} ended ({reason}) by an earlier attempt that "
-                f"was cut off before its stop; machine {machine_id}: {machine}"
+                f"Session {session_id} was ended ({found}) by a release of this "
+                f"creation that was cut off before its stop; machine "
+                f"{machine_id}: {machine}"
             )
             return RELEASED
         else:
@@ -648,13 +668,15 @@ class PoolManager:
     async def _own_stop_left(
         self, session_id: str, machine_id: str | None, reason: str
     ) -> tuple[Claim | None, str]:
-        """For a session found no longer live: the machine claim an earlier
-        attempt of this clean-up left, if any. That is the case when the
-        session was released with this clean-up's ``reason`` and its machine
-        is ``stopping``, moved there last by that release (its phase 1
-        writes ``session_released: <reason>``), so the machine's generation
-        is the one that move produced. Returns the claim (or None) and a
-        description of what was found, for the log."""
+        """For a session found no longer live: the machine claim a release
+        made by this creation left, if any. That is the case when the
+        session was released with this clean-up's ``reason``, or with
+        ``allocation_failed`` by the creation's own failed-allocation
+        clean-up (``_abandon``, cut off by the deadline after its phase 1),
+        and its machine is ``stopping``, moved there last by that release
+        (its phase 1 writes ``session_released: <reason>``), so the
+        machine's generation is the one that move produced. Returns the
+        claim (or None) and a description of what was found, for the log."""
         async with self.creation_sessions() as db:
             session = await ops.get_session(db, session_id)
             found = (
@@ -662,9 +684,11 @@ class PoolManager:
                 if session is not None
                 else "missing"
             )
-            if session is None or session.release_reason != reason or machine_id is None:
+            own = (reason, ALLOCATION_FAILED)
+            if session is None or session.release_reason not in own or machine_id is None:
                 await db.rollback()
                 return None, found
+            released_with = session.release_reason
             state = await ops.read_machine_state(db, machine_id)
             last = await ops.last_transition(db, machine_id)
             await db.rollback()
@@ -672,7 +696,7 @@ class PoolManager:
             state is None
             or state[0] != states.STOPPING
             or last is None
-            or last[1:] != (states.STOPPING, f"session_released: {reason}")
+            or last[1:] != (states.STOPPING, f"session_released: {released_with}")
         ):
             return None, found
         return Claim(machine_id, states.STOPPING, state[1]), found
@@ -747,7 +771,7 @@ class PoolManager:
         for attempt in range(1, CLEANUP_ATTEMPTS + 1):
             try:
                 result = await self.release_session(
-                    session_id, reason="allocation_failed"
+                    session_id, reason=ALLOCATION_FAILED
                 )
             except LockBusy as e:
                 if attempt < CLEANUP_ATTEMPTS:
