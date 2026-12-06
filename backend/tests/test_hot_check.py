@@ -271,7 +271,7 @@ async def test_no_further_cold_start_without_room_for_it(
     await seed(db_session, ("c1", "cold"), ("c2", "cold"))
 
     async def slow_failure(machine_id):
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.6)
         raise RuntimeError("Fly answered 500")
 
     mock_machine_svc.start_machine.side_effect = slow_failure
@@ -326,3 +326,32 @@ async def test_a_client_gone_before_the_commit_returns_the_checked_machine_to_ho
         ("starting", "hot", "client_gone"),
     ]
     mock_machine_svc.stop_machine.assert_not_called()
+
+
+async def test_a_cold_start_that_hangs_to_its_bound_still_leaves_room_for_another(
+    db_session, session_factory, mock_machine_svc, mock_session_svc, mock_proxy_svc,
+    monkeypatch,
+):
+    """The deadline in small: a first cold start that fails only at its
+    start request's bound leaves a full cold start's budget for the next
+    machine, which is tried and handed out."""
+    for name, value in (
+        ("HOT_ATTEMPT_SECONDS", 0.3), ("COLD_ATTEMPT_SECONDS", 0.5),
+        ("REGISTRATION_SECONDS", 0.1), ("CREATE_DEADLINE_SECONDS", 1.2),
+    ):
+        monkeypatch.setattr(pool_manager, name, value)
+    await seed(db_session, ("c1", "cold"), ("c2", "cold"))
+    starts = []
+
+    async def first_hangs(machine_id):
+        starts.append(machine_id)
+        if len(starts) == 1:
+            await asyncio.sleep(0.3)
+            raise TimeoutError("start request bound")
+
+    mock_machine_svc.start_machine.side_effect = first_hangs
+    pm = _pm(mock_machine_svc, mock_session_svc, mock_proxy_svc, session_factory)
+
+    view = await pm.create_session(ttl=600)
+
+    assert len(starts) == 2 and view["machine_id"] == starts[1]

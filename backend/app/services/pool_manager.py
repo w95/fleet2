@@ -161,11 +161,15 @@ class NoMachines(RuntimeError):
 #
 # Any attempt after the first of its kind (another hot machine, another cold
 # start) begins only while what is left of the deadline still holds its
-# whole budget and everything after it (``_room_for``). So every path the
-# code takes fits the deadline, whatever each phase takes within its
-# budget: a slow attempt never leaves a cold start to be cut off part-way,
-# stranding a started machine in ``starting``. In the normal case attempts
-# take milliseconds, and every one the attempt limits allow fits.
+# whole budget, and for another hot machine a cold start's after it
+# (``_room_for``): a slow attempt never leaves a cold start to be cut off
+# part-way, stranding a started machine in ``starting``. The two hot
+# attempts and the cold start fit with registration's 10 seconds to spare,
+# and so does a cold start that hangs to its 30-second start bound followed
+# by another; only a compound of slow attempts can leave registration to be
+# cut at the deadline, and the session is then ended in the background like
+# any other cut off after its commit. In the normal case attempts take
+# milliseconds, and every one the attempt limits allow fits.
 HOT_ATTEMPT_SECONDS = (
     ops.LOCK_TIMEOUT_SECONDS  # the claim
     + HOT_CHECK_SECONDS  # the read from Fly
@@ -405,9 +409,9 @@ class ReleaseResult:
 
 
 def _room_for(creation: "_Creation", seconds: float) -> bool:
-    """Whether what is left of the creation's deadline still holds an
-    attempt taking ``seconds`` and the registration after it."""
-    return creation.time_left() >= seconds + REGISTRATION_SECONDS
+    """Whether what is left of the creation's deadline still holds
+    ``seconds``: an attempt's whole budget, and what must follow it."""
+    return creation.time_left() >= seconds
 
 
 async def _rollback_on_lock_timeout(coro, message: str | None = None):
