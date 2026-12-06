@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -9,6 +10,21 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db.models import Base, Machine, PoolConfig, Session
+
+_PG_TIER_DIR = (Path(__file__).parent / "pg").resolve()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Every test under tests/pg/ belongs to the postgres tier.
+
+    Runs before marker selection, so `-m postgres` selects these tests and
+    the default `-m "not ... postgres"` leaves them out, whether or not a
+    module remembers to set the marker itself.
+    """
+    for item in items:
+        if item.path.resolve().is_relative_to(_PG_TIER_DIR):
+            item.add_marker(pytest.mark.postgres)
 
 
 @pytest.fixture(scope="session")

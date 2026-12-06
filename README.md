@@ -244,6 +244,7 @@ fleet2/
 │   │       └── api.py             # Pydantic request/response models
 │   ├── tests/
 │   │   ├── conftest.py            # Fixtures (in-memory SQLite, mocks)
+│   │   ├── pg/                    # Postgres tier: fixtures, safety guard, interleaving helpers
 │   │   ├── test_operations.py     # DB operation tests (15 tests)
 │   │   ├── test_pool_manager.py   # Pool manager logic tests
 │   │   ├── test_api.py            # API endpoint tests
@@ -254,7 +255,7 @@ fleet2/
 │   │   ├── test_hot_time.py       # Hot-time tracking accuracy stress tests (10 tests)
 │   │   ├── test_replenisher.py    # Replenisher pause guard stress tests (6 tests)
 │   │   └── test_integration.py   # Real Fly.io machine deployment integration tests (4 tests)
-│   ├── Dockerfile                 # Production container
+│   ├── Dockerfile                 # Production container (multi-stage, builds the dashboard)
 │   └── requirements.txt           # Python dependencies
 ├── frontend/                      # React admin dashboard
 │   ├── src/
@@ -274,12 +275,13 @@ fleet2/
 │   │   └── lib/
 │   │       └── api.ts             # API client (fetch + Bearer auth)
 │   ├── package.json
-│   └── dist/                      # Pre-built production bundle
+│   └── dist/                      # Production bundle (npm run build; gitignored)
 ├── proxy/                        # Go reverse proxy (session-aware)
 │   ├── main.go                   # HTTP proxy: session validation, caching, Flycast routing
 │   ├── Dockerfile                # Multi-stage Go build
 │   ├── fly.toml                  # Fly.io deployment config (fleet-proxy)
 │   └── go.mod                    # Go module (stdlib only, no external deps)
+├── .github/workflows/ci.yml       # CI: backend, Postgres tier, proxy, frontend, images
 ├── docker-compose.yml             # Local PostgreSQL for development
 ├── fly.toml                       # Fly.io deployment config (fleet-control)
 ├── Makefile                       # Dev/test/build shortcuts
@@ -537,15 +539,13 @@ fly secrets set --app fleet-control \
   BROWSER_IMAGE=ghcr.io/steel-dev/steel-browser-api:latest \
   BROWSER_PROXY_DOMAIN=vibesite.app
 
-# 7. Build frontend and deploy
-cd frontend && npm run build && cd ..
+# 7. Deploy (the image builds the dashboard itself)
 fly deploy --app fleet-control
 ```
 
 ### Subsequent Deploys
 ```bash
-# Control plane
-cd frontend && npm run build && cd ..
+# Control plane (the image builds the dashboard itself)
 fly deploy --app fleet-control
 
 # Proxy (only if proxy code changed)
@@ -557,7 +557,7 @@ cd proxy && fly deploy --app fleet-proxy && cd ..
 # 1. Start PostgreSQL via Docker Compose
 make db-up
 
-# 2. Install Python + frontend dependencies
+# 2. Install Python + frontend dependencies (the backend needs Python 3.11)
 make install
 make install-frontend
 
@@ -567,17 +567,24 @@ make dev
 # 4. Start frontend dev server with HMR (http://localhost:5173)
 make dev-frontend
 
-# Run unit + stress tests (fast, no credentials)
+# Run unit + stress tests (fast, no credentials, never touches Fly)
 make test
 
-# Run integration tests (requires FLY_API_TOKEN, costs ~$0.001)
-cd backend && pytest -m integration -v
+# Run the Postgres tier against the Compose database (creates fleet_test)
+make test-pg
+
+# Run integration tests (creates real Fly machines: requires FLY_API_TOKEN, costs ~$0.001)
+make test-integration
 
 # Stop PostgreSQL
 make db-down
 ```
 
 Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, matching the proxy's) before starting the backend. The default `DATABASE_URL` points to the Docker Compose PostgreSQL instance.
+
+If port 5432 is already taken on your machine, move the Compose database to another host port with `FLEET_DB_PORT`, for example `make test-pg FLEET_DB_PORT=55432` (the same variable works with `make db-up`).
+
+The control-plane image builds the dashboard itself, so `docker build -f backend/Dockerfile .` works from a clean checkout with no local frontend build.
 
 ---
 
@@ -627,7 +634,7 @@ Copy `backend/.env` and fill in your `FLY_API_TOKEN` (and `INTERNAL_API_TOKEN`, 
 - [x] **Stale URL protection** — Requests for released/expired sessions return HTTP 410 Gone, preventing Fly.io from auto-starting stopped machines.
 
 ### Infrastructure — Complete
-- [x] **Dockerfile** — Vendored pip packages + pre-built frontend as static files
+- [x] **Dockerfile** — Multi-stage: a Node stage builds the dashboard, the Python stage serves it as static files. Builds from a clean checkout
 - [x] **fly.toml** — Control plane deployment config (always-on, health checks, concurrency limits)
 - [x] **docker-compose.yml** — Local PostgreSQL 16 for development (`make db-up`)
 - [x] **Makefile** — Dev/test/build/deploy shortcuts including `db-up`, `db-down`, `install`, `install-frontend`
@@ -650,19 +657,41 @@ Each stress test simulates a specific real-world scenario with an in-memory SQLi
 - [x] **Hot-time tracking** (`test_hot_time.py` — 10 tests) — Tests every state transition's effect on `hot_since` and `total_hot_seconds`: cold→hot (starts timer), hot→cold (accumulates), hot→assigned (no change — both running), assigned→cold (accumulates), hot→destroyed (final accumulation), cold→cold (no change), full lifecycle accumulation across multiple transitions, and legacy data with null `hot_since`.
 - [x] **Replenisher pause guard** (`test_replenisher.py` — 6 tests) — Tests that the replenisher respects the pause flag: paused pool → no creation/starts, pause set mid-creation → stops creating immediately, pause set mid-warmup → stops starting immediately, normal creation when below desired size, normal warm-up of cold machines, and fallback to settings defaults when no pool config exists.
 
-#### Integration Tests (4 tests — real Fly.io deployments)
-These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run.
+#### Test tiers and markers
+`backend/pytest.ini` runs only the unit tier by default: it deselects the `integration` and `postgres` markers. A `-m` on the command line replaces that default, so each other tier runs only when asked for by name.
+
+| Tier | Make target | Selection | Needs |
+|------|-------------|-----------|-------|
+| Unit (SQLite, mocks) | `make test` | default (`-m "not integration and not postgres"`) | nothing |
+| Postgres | `make test-pg` | `-m postgres` | `TEST_DATABASE_URL` naming a database that ends in `_test` |
+| Integration (real Fly) | `make test-integration` | `-m integration` | `FLY_API_TOKEN`; creates billed machines |
+
+`make test` passes its marker filter explicitly as well, so it never creates Fly machines, whatever `FLY_API_TOKEN` the environment or `backend/.env` holds.
 
 ```bash
-# Run only integration tests
-cd backend && pytest -m integration -v
-
-# Run only unit/stress tests (fast, no credentials needed)
-cd backend && pytest -m "not integration" -v
-
-# Run everything
+# Unit tier, by hand
 cd backend && pytest -v
+
+# Postgres tier against any Postgres you choose (the name must end in _test)
+cd backend && TEST_DATABASE_URL=postgresql+asyncpg://fleet:fleet@localhost:5432/fleet_test pytest -m postgres -v
+
+# Only integration tests
+cd backend && pytest -m integration -v
 ```
+
+#### Postgres Tier (`tests/pg/`)
+The unit tier runs on in-memory SQLite, which compiles `FOR UPDATE` away, and its tests often share one session, so locking and concurrency go untested there. The Postgres tier runs against a real Postgres with independent connections and committed data. Every test under `tests/pg/` is marked `postgres` automatically.
+
+- **Safety guard** — the fixtures drop, create and truncate tables, so they refuse any database whose name does not end in `_test`. The name is checked before connecting (on the database the driver will actually be given, so a `?database=` override counts) and again on `current_database()` after connecting. Without `TEST_DATABASE_URL` the tier skips.
+- **Fixtures** (`tests/pg/conftest.py`) — `pg_engine` (clean database per test; schema from `Base.metadata.create_all` for now), `pg_sessions` (session factory, one connection per session), `pg_seed` (inserts rows and commits them).
+- **Helpers** (`tests/pg/helpers.py`) — `make_machine` row builder; `Gate` and `gated` to hold a call at a chosen point while the test arranges an interleaving; `run_together` to start N callers at the same moment.
+- `make test-pg` starts the Compose database, creates `fleet_test` in it if missing and runs the tier.
+
+#### CI
+`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`: the backend unit suite and the Postgres tier (against a `postgres:16` service container), `go vet` and `go test -race` for the proxy, `npm ci` and `npm run build` for the frontend, and a build of both images from the checkout (no push). Deploys stay manual.
+
+#### Integration Tests (4 tests — real Fly.io deployments)
+These tests create **real Fly machines**, deploy the Steel Browser image, and exercise the full lifecycle against the live Fly.io Machines API. They require `FLY_API_TOKEN` and cost ~$0.001 per run. They run only with `make test-integration` (or `pytest -m integration`).
 
 - [x] **Create and destroy** (`test_create_and_destroy`) — Creates a machine and immediately force-destroys it. Verifies the machine is gone (404 or state=destroyed). Never starts the machine, so it's nearly free.
 - [x] **Full machine lifecycle** (`test_fly_machine_lifecycle`) — Create → wait for auto-start → verify state=started → stop (with 10s kill grace) → start from cold → verify restarted → stop again → destroy. Tests the complete hot/cold cycle.

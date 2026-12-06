@@ -1,3 +1,21 @@
+# Control-plane image. Build from the repository root:
+#   docker build -f backend/Dockerfile .
+# The dashboard is built in the first stage, so a clean checkout builds
+# without any local frontend build step.
+
+# --- Dashboard bundle ---
+FROM node:22-slim AS frontend
+
+WORKDIR /frontend
+
+# Install dependencies first so they are cached until the lock file changes
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+COPY frontend/ ./
+RUN npm run build
+
+# --- Control plane ---
 FROM python:3.11-slim
 
 WORKDIR /app
@@ -9,8 +27,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY backend/app/ app/
 
-# Copy pre-built frontend
-COPY frontend/dist/ ./static/
+# Copy the dashboard bundle built above
+COPY --from=frontend /frontend/dist/ ./static/
 
 EXPOSE 8080
 
