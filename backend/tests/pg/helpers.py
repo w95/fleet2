@@ -5,6 +5,9 @@ import functools
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from app.db.models import Machine
 
 T = TypeVar("T")
@@ -110,3 +113,38 @@ async def run_together(
         return await fn(i)
 
     return await asyncio.wait_for(asyncio.gather(*(one(i) for i in range(n))), timeout)
+
+
+async def backend_pid(db: AsyncSession) -> int:
+    """The Postgres backend of the session's connection. It stays the same
+    until the session's transaction ends."""
+    return await db.scalar(text("SELECT pg_backend_pid()"))
+
+
+async def wait_until_blocked(
+    pg_sessions: async_sessionmaker[AsyncSession],
+    task: asyncio.Task,
+    waiter_pids: list[int],
+    holder_pid: int,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> None:
+    """Return once ``task``'s backend is waiting for a lock ``holder_pid`` holds.
+
+    ``waiter_pids`` is filled by the task itself when it has a connection; the
+    last entry is the one watched. Fails if the task finishes first: it then
+    never had to wait.
+    """
+
+    async def poll() -> None:
+        async with pg_sessions() as db:
+            while True:
+                assert not task.done(), f"did not wait: {task.result()}"
+                if waiter_pids and await db.scalar(
+                    text("SELECT :holder = ANY(pg_blocking_pids(:waiter))"),
+                    {"holder": holder_pid, "waiter": waiter_pids[-1]},
+                ):
+                    return
+                await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(poll(), timeout)

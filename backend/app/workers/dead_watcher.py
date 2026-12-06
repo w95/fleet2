@@ -6,16 +6,20 @@ the DB state against the Fly Machines API and fixes any drift.
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
 ORPHAN_GRACE_SECONDS = 60  # ignore Fly machines younger than this before destroying
 
+from app.db import states
 from app.db.engine import async_session_factory
 from app.db.operations import (
-    get_machine,
+    TransitionResult,
+    finalize_destroyed,
     list_machines,
+    lock_session,
     record_pool_event,
-    update_machine_pool,
+    transition_machine,
     update_session_status,
 )
 from app.services.machine_service import MachineService
@@ -23,21 +27,42 @@ from app.services.machine_service import MachineService
 logger = logging.getLogger(__name__)
 
 
-async def _mark_session_lost(
-    db, machine, reason: str
-) -> None:
-    """Mark a machine's session as lost and clear the bidirectional link."""
+async def _move_and_end_session(
+    db,
+    machine,
+    move: Callable[[], Awaitable[TransitionResult]],
+    reason: str,
+) -> bool:
+    """Move a machine that may be serving a session, ending that session as
+    lost and clearing the link. Returns whether the machine moved.
+
+    Lock order is the session row, then the machine row (inside ``move``).
+    The session is changed only if it is still live and bound to this
+    machine, and only if the machine's transition applied.
+    """
+    session = None
     if machine.session_id:
-        await update_session_status(db, machine.session_id, "lost", reason)
-        session_id = machine.session_id
-        machine.session_id = None
+        session = await lock_session(db, machine.session_id)
+        if session is not None and not (
+            session.status == "live" and session.machine_id == machine.id
+        ):
+            session = None  # no longer this machine's live session
+
+    if not await move():
+        return False
+
+    if session is not None:
+        await update_session_status(db, session.id, "lost", reason)
         await record_pool_event(
             db,
             event_type="session_lost",
             machine_id=machine.id,
-            session_id=session_id,
+            session_id=session.id,
             details=reason,
         )
+    if machine.session_id:
+        machine.session_id = None
+    return True
 
 
 async def dead_watcher_loop(machine_svc: MachineService) -> None:
@@ -89,6 +114,30 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                 for db_machine in db_machines:
                     fly_data = fly_states.get(db_machine.id)
 
+                    # Every write below is guarded on the state and generation
+                    # read above, so a machine that moved on since is skipped.
+                    snapshot_pool = db_machine.pool
+                    snapshot_generation = db_machine.generation
+
+                    async def move(to_state: str, reason: str):
+                        return await transition_machine(
+                            db,
+                            db_machine.id,
+                            to_state,
+                            {snapshot_pool},
+                            expected_generation=snapshot_generation,
+                            reason=reason,
+                        )
+
+                    async def finalize(reason: str):
+                        return await finalize_destroyed(
+                            db,
+                            db_machine.id,
+                            {snapshot_pool},
+                            expected_generation=snapshot_generation,
+                            reason=reason,
+                        )
+
                     # Machine exists in DB but not on Fly — it's gone
                     if not fly_data:
                         if db_machine.pool not in ("destroyed", "destroying", "destroy_queue"):
@@ -96,13 +145,13 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                                 f"Machine {db_machine.id} missing from Fly API, "
                                 f"marking as destroyed"
                             )
-                            await _mark_session_lost(db, db_machine, "machine_disappeared")
-                            await update_machine_pool(
+                            if not await _move_and_end_session(
                                 db,
-                                db_machine.id,
-                                "destroyed",
-                                "missing_from_fly_api",
-                            )
+                                db_machine,
+                                lambda: finalize("missing_from_fly_api"),
+                                "machine_disappeared",
+                            ):
+                                continue
                             await record_pool_event(
                                 db,
                                 event_type="machine_lost",
@@ -117,17 +166,13 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                     # The destroy_processor failed; re-queue for retry.
                     if db_machine.pool == "destroying":
                         if fly_state == "destroyed":
-                            await update_machine_pool(
-                                db, db_machine.id, "destroyed", "confirmed_destroyed"
-                            )
+                            await finalize("confirmed_destroyed")
                         else:
                             logger.warning(
                                 f"Machine {db_machine.id} stuck in destroying "
                                 f"(Fly: {fly_state}), re-queuing"
                             )
-                            await update_machine_pool(
-                                db, db_machine.id, "destroy_queue", "retry_destroy"
-                            )
+                            await move(states.DESTROY_QUEUE, "retry_destroy")
                         continue
 
                     # --- "starting" machines: backend may have reloaded mid-warmup ---
@@ -137,34 +182,26 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                                 f"Machine {db_machine.id} stuck in starting, "
                                 f"Fly says started -> promoting to hot"
                             )
-                            await update_machine_pool(
-                                db, db_machine.id, "hot", "dead_watcher_reconcile"
-                            )
+                            await move(states.HOT, "dead_watcher_reconcile")
                         elif fly_state in ("stopped", "stopping"):
                             logger.info(
                                 f"Machine {db_machine.id} stuck in starting, "
                                 f"Fly says {fly_state} -> resetting to cold"
                             )
-                            await update_machine_pool(
-                                db, db_machine.id, "cold", "dead_watcher_reconcile"
-                            )
+                            await move(states.COLD, "dead_watcher_reconcile")
                         continue
 
                     # --- "stopping" machines: reconcile to actual Fly state ---
                     if db_machine.pool == "stopping":
                         if fly_state in ("stopped", "created"):
-                            await update_machine_pool(
-                                db, db_machine.id, "cold", "dead_watcher_reconcile"
-                            )
+                            await move(states.COLD, "dead_watcher_reconcile")
                         elif fly_state == "started":
                             # Stop didn't take effect; try again
                             try:
                                 await machine_svc.stop_machine(db_machine.id)
                             except Exception:
                                 pass
-                            await update_machine_pool(
-                                db, db_machine.id, "cold", "retry_stop"
-                            )
+                            await move(states.COLD, "retry_stop")
                         continue
 
                     # --- "cold" machine that is actually running on Fly ---
@@ -181,9 +218,8 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                                 f"Failed to stop leaked machine {db_machine.id}: {e}"
                             )
                             # If we can't stop it, queue for destruction
-                            await update_machine_pool(
-                                db, db_machine.id, "destroy_queue",
-                                "cannot_stop_leaked_machine"
+                            await move(
+                                states.DESTROY_QUEUE, "cannot_stop_leaked_machine"
                             )
                         await record_pool_event(
                             db,
@@ -202,9 +238,8 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                             f"Machine {db_machine.id} is hot in DB but "
                             f"{fly_state} on Fly -> resetting to cold"
                         )
-                        await update_machine_pool(
-                            db, db_machine.id, "cold", "dead_watcher_reconcile"
-                        )
+                        if not await move(states.COLD, "dead_watcher_reconcile"):
+                            continue
                         await record_pool_event(
                             db,
                             event_type="machine_state_reconciled",
@@ -223,20 +258,16 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                             f"Machine {db_machine.id} unexpectedly {fly_state}, "
                             f"session {db_machine.session_id} lost"
                         )
-                        await _mark_session_lost(
-                            db, db_machine, f"machine_{fly_state}"
-                        )
-                        new_pool = (
-                            "destroyed"
-                            if fly_state == "destroyed"
-                            else "cold"
-                        )
-                        await update_machine_pool(
-                            db,
-                            db_machine.id,
-                            new_pool,
-                            f"unexpected_{fly_state}",
-                        )
+                        if fly_state == "destroyed":
+                            do_move = lambda: finalize(f"unexpected_{fly_state}")
+                        else:
+                            do_move = lambda: move(
+                                states.COLD, f"unexpected_{fly_state}"
+                            )
+                        if not await _move_and_end_session(
+                            db, db_machine, do_move, f"machine_{fly_state}"
+                        ):
+                            continue
                         await record_pool_event(
                             db,
                             event_type="machine_unexpected_state",
@@ -257,15 +288,15 @@ async def dead_watcher_loop(machine_svc: MachineService) -> None:
                             logger.warning(
                                 f"Machine {db_machine.id} failing health checks"
                             )
-                            await _mark_session_lost(
-                                db, db_machine, "health_check_failed"
-                            )
-                            await update_machine_pool(
+                            if not await _move_and_end_session(
                                 db,
-                                db_machine.id,
-                                "destroy_queue",
+                                db_machine,
+                                lambda: move(
+                                    states.DESTROY_QUEUE, "health_check_failed"
+                                ),
                                 "health_check_failed",
-                            )
+                            ):
+                                continue
                             await record_pool_event(
                                 db,
                                 event_type="machine_unhealthy",

@@ -1,0 +1,44 @@
+"""Machine states (the values of ``machines.pool``) and the groups the
+transition rules use.
+
+Every change of state goes through ``app.db.operations.transition_machine``
+or one of the functions beside it; see the module docstring there.
+"""
+
+# Not yet set up: the Fly machine exists but is not ready to be claimed.
+# Defined for the counts and the dashboard; nothing writes it yet.
+PROVISIONING = "provisioning"
+COLD = "cold"
+STARTING = "starting"
+HOT = "hot"
+ASSIGNED = "assigned"
+STOPPING = "stopping"
+DESTROY_QUEUE = "destroy_queue"
+DESTROYING = "destroying"
+DESTROYED = "destroyed"
+
+ALL = frozenset(
+    {
+        PROVISIONING,
+        COLD,
+        STARTING,
+        HOT,
+        ASSIGNED,
+        STOPPING,
+        DESTROY_QUEUE,
+        DESTROYING,
+        DESTROYED,
+    }
+)
+
+# Entering one of these starts the running-time clock (hot_since) unless it
+# is already running.
+RUNNING = frozenset({HOT, ASSIGNED})
+
+# Entering one of these closes the running-time clock: the machine is stopped
+# or gone. Time spent in stopping, destroy_queue and destroying still counts,
+# because the machine can still be running then.
+CLOCK_CLOSING = frozenset({COLD, DESTROYED})
+
+# Every state a machine can still leave.
+NOT_DESTROYED = ALL - {DESTROYED}

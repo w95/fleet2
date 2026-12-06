@@ -16,7 +16,6 @@ from app.db.operations import (
     get_machine,
     get_session,
     list_machines,
-    update_machine_pool,
 )
 
 

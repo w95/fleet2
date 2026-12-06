@@ -18,7 +18,7 @@ from app.db.operations import (
     pop_destroy_queue,
     record_pool_event,
     record_state_transition,
-    update_machine_pool,
+    transition_machine,
     update_session_status,
 )
 from app.db.models import Machine
@@ -61,16 +61,19 @@ async def test_get_machine(db_session):
 
 @pytest.mark.asyncio
 async def test_claim_hot_machine(db_session, seed_machines):
-    machine = await claim_hot_machine(db_session)
-    assert machine is not None
+    claim = await claim_hot_machine(db_session)
+    assert claim is not None
+    machine = claim.machine
+    assert claim.generation == machine.generation == 1
     assert machine.pool == "assigned"
     assert machine.id in ("m_hot1", "m_hot2")
 
 
 @pytest.mark.asyncio
 async def test_claim_cold_machine(db_session, seed_machines):
-    machine = await claim_cold_machine(db_session)
-    assert machine is not None
+    claim = await claim_cold_machine(db_session)
+    assert claim is not None
+    machine = claim.machine
     assert machine.pool == "starting"
     assert machine.id == "m_cold1"
 
@@ -84,12 +87,14 @@ async def test_count_machines_by_pool(db_session, seed_machines):
 
 
 @pytest.mark.asyncio
-async def test_update_machine_pool(db_session, seed_machines):
-    machine = await update_machine_pool(
-        db_session, "m_hot1", "assigned", "test"
+async def test_transition_machine(db_session, seed_machines):
+    result = await transition_machine(
+        db_session, "m_hot1", "assigned", {"hot"}, reason="test"
     )
-    assert machine is not None
+    assert result.applied
+    machine = await get_machine(db_session, "m_hot1")
     assert machine.pool == "assigned"
+    assert machine.generation == result.generation == 1
 
 
 @pytest.mark.asyncio
@@ -103,8 +108,9 @@ async def test_pop_destroy_queue(db_session):
         image="test:latest",
         pool="destroy_queue",
     )
-    machine = await pop_destroy_queue(db_session)
-    assert machine is not None
+    claim = await pop_destroy_queue(db_session)
+    assert claim is not None
+    machine = claim.machine
     assert machine.id == "m_destroy"
     assert machine.pool == "destroying"
 

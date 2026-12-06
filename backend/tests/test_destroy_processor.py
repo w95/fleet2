@@ -86,21 +86,21 @@ async def test_pop_sets_destroying_state(db_session):
     db_session.add(_machine("m1", "destroy_queue"))
     await db_session.flush()
 
-    m = await pop_destroy_queue(db_session)
-    assert m is not None
+    claim = await pop_destroy_queue(db_session)
+    assert claim is not None
+    m = claim.machine
     assert m.pool == "destroying"
     assert m.destroyed_at is None  # not yet final
 
 
 @pytest.mark.asyncio
-async def test_pop_also_picks_up_destroying(db_session):
-    """pop_destroy_queue picks up stuck 'destroying' machines too."""
+async def test_pop_skips_destroying(db_session):
+    """pop_destroy_queue takes only destroy_queue rows. A stuck 'destroying'
+    machine is the dead watcher's to requeue."""
     db_session.add(_machine("m1", "destroying"))
     await db_session.flush()
 
-    m = await pop_destroy_queue(db_session)
-    assert m is not None
-    assert m.id == "m1"
+    assert await pop_destroy_queue(db_session) is None
 
 
 @pytest.mark.asyncio
@@ -170,7 +170,7 @@ async def test_cost_calculation_uses_hot_seconds(db_session, session_factory):
     svc = MagicMock()
     svc.destroy_machine = AsyncMock()
 
-    with patch("app.workers.destroy_processor.settings") as mock_settings:
+    with patch("app.db.operations.settings") as mock_settings:
         mock_settings.hourly_rate = 0.0092
         await _run_destroy_processor_once(session_factory, svc)
 

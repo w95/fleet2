@@ -5,14 +5,16 @@ import logging
 import uuid
 
 from app.config import settings
+from app.db import states
 from app.db.engine import async_session_factory
 from app.db.operations import (
+    claim_cold_machine,
     count_machines_by_pool,
     create_machine_record,
     get_pool_config,
     record_pool_event,
     record_state_transition,
-    update_machine_pool,
+    transition_machine,
 )
 from app.services.machine_service import MachineService
 
@@ -39,7 +41,11 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                 region = config.default_region if config else settings.default_region
 
                 counts = await count_machines_by_pool(db)
-                total = sum(counts.values())
+                # The counts include machines being destroyed; they have never
+                # counted towards the pool size here.
+                total = sum(
+                    n for pool, n in counts.items() if pool != states.DESTROYING
+                )
                 hot_count = counts.get("hot", 0)
                 cold_count = counts.get("cold", 0)
 
@@ -123,11 +129,12 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                         if config and config.paused:
                             break
                         try:
-                            from app.db.operations import claim_cold_machine
-
-                            machine = await claim_cold_machine(db)
-                            if not machine:
+                            claim = await claim_cold_machine(
+                                db, reason="replenisher_warm"
+                            )
+                            if not claim:
                                 break
+                            machine, generation = claim
 
                             await machine_svc.start_machine(machine.id)
                             started = await machine_svc.wait_for_state(
@@ -135,13 +142,23 @@ async def replenisher_loop(machine_svc: MachineService) -> None:
                             )
 
                             if started:
-                                await update_machine_pool(
-                                    db, machine.id, "hot", "replenisher_warm"
+                                await transition_machine(
+                                    db,
+                                    machine.id,
+                                    states.HOT,
+                                    {states.STARTING},
+                                    expected_generation=generation,
+                                    reason="replenisher_warm",
                                 )
                                 logger.info(f"Started cold machine {machine.id} -> hot")
                             else:
-                                await update_machine_pool(
-                                    db, machine.id, "cold", "start_timeout"
+                                await transition_machine(
+                                    db,
+                                    machine.id,
+                                    states.COLD,
+                                    {states.STARTING},
+                                    expected_generation=generation,
+                                    reason="start_timeout",
                                 )
                                 logger.warning(
                                     f"Machine {machine.id} failed to start"

@@ -27,5 +27,7 @@ async def pool_status(
         assigned=counts.get("assigned", 0),
         stopping=counts.get("stopping", 0),
         destroy_queue=counts.get("destroy_queue", 0),
+        destroying=counts.get("destroying", 0),
+        provisioning=counts.get("provisioning", 0),
         paused=config.paused if config else False,
     )

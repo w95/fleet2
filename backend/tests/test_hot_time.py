@@ -11,7 +11,21 @@ from datetime import datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db.models import Base, Machine
-from app.db.operations import get_machine, update_machine_pool
+from app.db.operations import finalize_destroyed, get_machine, transition_machine
+
+
+async def update_machine_pool(db, machine_id, new_pool, reason=None):
+    """Move a machine from whatever state it is in, through the guarded
+    functions (the tests here are about running time, not the guard)."""
+    machine = await get_machine(db, machine_id)
+    if new_pool == "destroyed":
+        result = await finalize_destroyed(db, machine_id, {machine.pool}, reason=reason)
+    else:
+        result = await transition_machine(
+            db, machine_id, new_pool, {machine.pool}, reason=reason
+        )
+    assert result.applied, result
+    return await get_machine(db, machine_id)
 
 
 # ---------------------------------------------------------------------------
@@ -120,12 +134,13 @@ async def test_assigned_to_cold_accumulates(db_session):
 
 
 # ---------------------------------------------------------------------------
-# 5. assigned → destroy_queue accumulates
+# 5. assigned → destroy_queue keeps the clock running
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_assigned_to_destroy_queue_accumulates(db_session):
-    """assigned → destroy_queue: should accumulate before queue."""
+async def test_assigned_to_destroy_queue_keeps_clock_running(db_session):
+    """assigned → destroy_queue: the machine may still be running until it is
+    destroyed, so running time is not closed yet."""
     hot_since = datetime.utcnow() - timedelta(seconds=45)
     db_session.add(_machine("m1", "assigned", hot_since=hot_since, total_hot_seconds=100))
     await db_session.flush()
@@ -133,8 +148,8 @@ async def test_assigned_to_destroy_queue_accumulates(db_session):
     await update_machine_pool(db_session, "m1", "destroy_queue", "health_check_failed")
 
     m = await get_machine(db_session, "m1")
-    assert m.hot_since is None
-    assert m.total_hot_seconds >= 144  # 100 + ~45
+    assert m.hot_since == hot_since
+    assert m.total_hot_seconds == 100
 
 
 # ---------------------------------------------------------------------------
