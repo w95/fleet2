@@ -32,6 +32,18 @@ async def verify_api_key(
     return token
 
 
+def is_admin(credentials: HTTPAuthorizationCredentials | None) -> bool:
+    """Whether ``credentials`` carry the admin token. The one comparison
+    for it: ``verify_admin_token`` refuses on it, and a route that answers
+    everyone and tells the admin more (``/ready``) asks it directly. False
+    while no admin token is configured. Compared in constant time, so the
+    time taken says nothing about how much of a guess was right."""
+    expected = settings.admin_token
+    if not expected or credentials is None:
+        return False
+    return secrets.compare_digest(credentials.credentials.encode(), expected.encode())
+
+
 async def verify_admin_token(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> str:
@@ -43,14 +55,13 @@ async def verify_admin_token(
             "Missing authorization header",
         )
 
-    token = credentials.credentials
-    if token != settings.admin_token:
+    if not is_admin(credentials):
         raise ApiError(
             status.HTTP_403_FORBIDDEN,
             "invalid_admin_token",
             "Invalid admin token",
         )
-    return token
+    return credentials.credentials
 
 
 async def verify_internal_token(

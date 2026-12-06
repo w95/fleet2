@@ -1,6 +1,7 @@
 """Pydantic models for API requests and responses."""
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -134,3 +135,37 @@ class SessionAnalyticsResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str = "ok"
     version: str = "1.0.0"
+
+
+# --- Readiness (GET /ready, app/routers/ready.py) ---
+
+
+class ReadyLease(BaseModel):
+    holder: str | None = Field(description="Holder of the workers lease row; null when there is no row")
+    expires_at: datetime | None = Field(
+        description="When the row expires, by the database clock, in UTC; null when there is no row"
+    )
+    holder_is_this_instance: bool = Field(description="Whether the row names this instance")
+
+
+class ReadyResponse(BaseModel):
+    """``reason``, ``detail``, ``code`` and ``request_id`` are present only
+    on a 503 (the error format of ``app.errors``); ``lease``, ``leading``
+    and ``seconds_since_last_cycle`` only with the admin token."""
+
+    status: Literal["ready", "not_ready"]
+    reason: Literal["database"] | None = Field(default=None, description="Why not ready")
+    detail: str | None = Field(default=None, description="What happened, for people")
+    code: Literal["not_ready"] | None = Field(default=None, description="Stable error code")
+    request_id: str | None = Field(
+        default=None, description="This request's ID, as in the X-Request-ID header and the logs"
+    )
+    lease: ReadyLease | None = Field(
+        default=None, description="The workers lease; null when it could not be read"
+    )
+    leading: bool | None = Field(default=None, description="Whether this instance leads now")
+    seconds_since_last_cycle: dict[str, float | None] | None = Field(
+        default=None,
+        description="Per worker loop, seconds since its last completed cycle in this "
+        "process; null if none has completed here",
+    )

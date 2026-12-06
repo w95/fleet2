@@ -23,7 +23,7 @@ from app.errors import (
     reject_control_characters,
 )
 from app.models.api import HealthResponse
-from app.routers import analytics, internal, pool, sessions, ui
+from app.routers import analytics, internal, pool, ready, sessions, ui
 from app.services.browser_image import warn_if_browser_image_unpinned
 from app.services.machine_service import MachineService
 from app.services.pool_manager import PoolManager
@@ -220,10 +220,17 @@ app.include_router(analytics.router)
 app.include_router(internal.router)
 
 
+# Liveness, and Fly's routing check (fly.toml): never touches the database,
+# so a database outage does not take every instance out of routing.
 @app.get("/health", response_model=HealthResponse)
 async def health():
     """Health check endpoint."""
     return HealthResponse(status="ok", version="1.0.0")
+
+
+# Readiness: whether this instance can use the database now (bounded), and
+# for the admin, the worker lease and the workers' last cycles.
+app.include_router(ready.router)
 
 
 # The dashboard bundle. The image builds it into /app/static. A checkout has
