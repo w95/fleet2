@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship
 
@@ -56,6 +57,11 @@ class Machine(Base):
     # Hot-time tracking for unit economics
     hot_since = Column(DateTime, nullable=True)  # When machine last became hot/assigned (running)
     total_hot_seconds = Column(Integer, nullable=False, default=0)  # Accumulated running time
+    # When pool last changed. Null for rows written before it existed.
+    state_changed_at = Column(DateTime, nullable=True)
+    # Incremented on every state transition. The server default keeps inserts
+    # from code that does not know the column valid.
+    generation = Column(Integer, nullable=False, default=0, server_default=text("0"))
 
     state_transitions = relationship(
         "MachineStateTransition", back_populates="machine", lazy="dynamic"
@@ -133,3 +139,13 @@ class BootTimeMetric(Base):
     health_ok_at = Column(DateTime, nullable=True)
     total_ms = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False, default=func.now())
+
+
+class WorkerLease(Base):
+    """A named lease that one control-plane process holds at a time."""
+
+    __tablename__ = "worker_leases"
+
+    name = Column(String(50), primary_key=True)
+    holder = Column(String(100), nullable=False)
+    expires_at = Column(DateTime, nullable=False)

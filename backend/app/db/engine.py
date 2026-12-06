@@ -1,17 +1,12 @@
 """Database engine and session management."""
 
-import ssl as _ssl
-
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
+from app.db.url import normalize_database_url
 
-# Strip query params that asyncpg doesn't understand and disable SSL
-# for Fly.io internal connections.
-_db_url = settings.database_url.split("?")[0]
-_connect_args: dict = {}
-if "flycast" in _db_url or ".internal" in _db_url:
-    _connect_args["ssl"] = False
+# Same URL handling as the migrations (alembic/env.py).
+_db_url, _connect_args = normalize_database_url(settings.database_url)
 
 engine = create_async_engine(
     _db_url,
