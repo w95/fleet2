@@ -138,10 +138,12 @@ def test_a_browser_that_never_answers_is_not_handed_out_and_is_replaced(settled,
                       STARTING_DEADLINE_SECONDS + 2 * WATCHER_PASS + 20,
                       what="the machine whose browser never answered is destroyed", interval=1.0)
     assert gone
-    reasons = [t["reason"] for t in db.transitions(bad)]
+    # This test's transitions only: the machine was hot in earlier tests.
+    since = [t for t in db.transitions(bad) if _epoch(t["created_at"]) >= began - 1]
+    reasons = [t["reason"] for t in since]
     assert "start_unhealthy" in reasons, reasons
-    assert "starting" in [t["from_state"] for t in db.transitions(bad) if t["to_state"] == "destroy_queue"]
-    assert "hot" not in [t["to_state"] for t in db.transitions(bad)]
+    assert ("starting", "destroy_queue") in [(t["from_state"], t["to_state"]) for t in since], since
+    assert "hot" not in [t["to_state"] for t in since], since
     for sid in (s["id"], s2["id"]):
         assert control.release(sid).status_code == 200
     wait_until(lambda: len([r for r in db.machines() if r["pool"] != "destroyed"]) == 3
