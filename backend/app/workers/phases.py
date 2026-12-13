@@ -109,18 +109,19 @@ assert FLY_PHASE_SECONDS + DEADLINE_MARGIN_SECONDS < DEADLINE_SECONDS
 # signal.
 
 # ``steel_health`` is not enough: Steel's API answers ``/v1/health`` (and
-# every other route on port 3000) about 7 seconds after the start, before it
-# launches Chromium; Chromium's DevTools port 9222 opens about 25 seconds
-# after the start, and a WebSocket upgrade through Steel works about 3
-# seconds after that (measured inside a booting machine on real Fly). So a
-# second check, ``chrome_cdp`` (TCP on 9222), is required too, and once both
-# pass the machine is given ``READY_SETTLE_SECONDS`` more.
+# most routes on port 3000) about 7 seconds after the start, before it
+# launches Chromium; a WebSocket upgrade through Steel works about 28
+# seconds after the start (measured inside a booting machine on real Fly).
+# So a second check, ``chrome_cdp``, is required too: an HTTP GET of
+# ``/v1/sessions/current/live-details``, which answers 500 until the browser
+# is up and 200 from the second the upgrade works. Once both pass, the
+# machine is given ``READY_SETTLE_SECONDS`` more.
 
 # How long a start waits for Fly's checks to pass and settle once Fly has
 # reported the machine started: ``chrome_cdp`` passes on a read within about
-# 25s (port open) + 10s (the check's interval) + 1s (our read) of the start,
-# plus the 5s settle: about 41s. 90s keeps more than twice the expected
-# time over that worst case of the one boot measured.
+# 28s (browser up) + 10s (the check's interval) + 1s (our read) of the
+# start, plus the 5s settle: about 44s. 90s is about twice that, on the two
+# boots measured.
 BROWSER_HEALTH_SECONDS = 90
 
 # One read of the machine is given at most this long.

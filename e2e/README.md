@@ -51,8 +51,9 @@ delete. State changes are asynchronous: a boot takes 0.5 to 2 seconds
 The browser boots after that in steps, as measured on real Fly on 13
 December 2026 (`started` about a second after the start request; Steel's
 HTTP routes, `/v1/health` included, about 7 seconds after the start;
-Chromium's DevTools port 9222 about 25 seconds after; a WebSocket upgrade
-through Steel about 3 seconds after that). Here, shortened: Steel answers
+Chromium about 25 seconds after; a WebSocket upgrade through Steel, and
+`/v1/sessions/current/live-details`, the route the `chrome_cdp` check reads,
+at about 28 seconds). Here, shortened: Steel answers
 `FAKEFLY_STEEL_BOOT_SECONDS` (1) after `started`, Chromium's port opens
 `FAKEFLY_BROWSER_BOOT_SECONDS` (3 to 5) after, and upgrades work
 `FAKEFLY_CDP_UPGRADE_SECONDS` (2) after that. The fake browser answers 502 to

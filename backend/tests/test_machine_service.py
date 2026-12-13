@@ -253,8 +253,8 @@ async def test_list_machines_returns_the_array():
 
 @pytest.mark.asyncio
 async def test_create_machine_configures_both_health_checks(machine_svc):
-    """steel_health (Steel's API, HTTP on 3000) and chrome_cdp (Chromium's
-    DevTools port, TCP on 9222): starts wait for both."""
+    """steel_health (Steel's API, HTTP on 3000) and chrome_cdp (a Steel
+    route that needs the browser, HTTP on 3000): starts wait for both."""
     machine_svc.client.post.return_value = _mock_response(200, {"id": "m_new"})
 
     await machine_svc.create_machine(region="iad", image="test:latest", name="browser-abc")
@@ -265,8 +265,12 @@ async def test_create_machine_configures_both_health_checks(machine_svc):
             "type": "http", "port": 3000, "method": "GET", "path": "/v1/health",
             "interval": "10s", "timeout": "5s", "grace_period": "30s",
         },
+        # A Steel route that answers 200 only once the browser is up. Not a
+        # TCP check of port 9222: Chromium binds it to loopback, where Fly's
+        # checker cannot reach it (tried on real Fly; it never passed).
         "chrome_cdp": {
-            "type": "tcp", "port": 9222,
+            "type": "http", "port": 3000, "method": "GET",
+            "path": "/v1/sessions/current/live-details",
             "interval": "10s", "timeout": "5s", "grace_period": "30s",
         },
     }

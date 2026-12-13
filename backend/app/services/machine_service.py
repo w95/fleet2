@@ -23,19 +23,24 @@ STEEL_HEALTH_INTERVAL_SECONDS = 10
 STEEL_HEALTH_TIMEOUT_SECONDS = 5
 STEEL_HEALTH_GRACE_SECONDS = 30
 
-# Fly's ``chrome_cdp`` check: a TCP connect to Chromium's DevTools port.
-# Steel's API answers on port 3000 (``/v1/health`` included) before it
-# launches Chromium; Chromium, launched with
-# ``--remote-debugging-address=0.0.0.0 --remote-debugging-port=9222``, opens
-# that port about 25 seconds after the start, and only then can a session's
-# WebSocket reach it. TCP rather than an HTTP check of ``/json/version``:
-# Chromium refuses a request whose ``Host`` is not an IP address or
-# ``localhost``, and which ``Host`` Fly's checker sends is not documented.
+# Fly's ``chrome_cdp`` check: an HTTP GET of a Steel route that needs the
+# browser. Steel's API answers on port 3000 (``/v1/health`` included) about
+# 7 seconds after the start, before it launches Chromium; a session's
+# WebSocket works only once Chromium is up, about 28 seconds after the start.
+# Measured inside a booting machine on real Fly, this route answers 500
+# until then and 200 from the same second the WebSocket upgrade answers 101
+# (``/v1/sessions/current/context`` behaves the same).
+#
+# Not a TCP check of Chromium's DevTools port 9222: that was tried on real
+# Fly and never passed. Chromium binds the port to 127.0.0.1 only, whatever
+# ``--remote-debugging-address`` says, and Fly's checker connects to the
+# machine's own address, where the port is refused.
+#
 # Same interval, timeout and grace period as ``steel_health``, values Fly is
 # known to accept on these machines; a shorter interval would ready a
 # machine sooner but is not verified here. Applies to machines created
 # after this change only.
-CHROME_CDP_PORT = 9222
+CHROME_CDP_PATH = "/v1/sessions/current/live-details"
 CHROME_CDP_INTERVAL_SECONDS = STEEL_HEALTH_INTERVAL_SECONDS
 CHROME_CDP_TIMEOUT_SECONDS = STEEL_HEALTH_TIMEOUT_SECONDS
 CHROME_CDP_GRACE_SECONDS = STEEL_HEALTH_GRACE_SECONDS
@@ -142,8 +147,10 @@ class MachineService:
                         "grace_period": f"{STEEL_HEALTH_GRACE_SECONDS}s",
                     },
                     "chrome_cdp": {
-                        "type": "tcp",
-                        "port": CHROME_CDP_PORT,
+                        "type": "http",
+                        "port": settings.steel_port,
+                        "method": "GET",
+                        "path": CHROME_CDP_PATH,
                         "interval": f"{CHROME_CDP_INTERVAL_SECONDS}s",
                         "timeout": f"{CHROME_CDP_TIMEOUT_SECONDS}s",
                         "grace_period": f"{CHROME_CDP_GRACE_SECONDS}s",
