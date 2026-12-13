@@ -234,6 +234,10 @@ def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
         return svc
     svc.browser_boot_default = probes
     svc.browser_boot = {}
+    # Per machine: "dead" (Chromium has died, Steel up: not ready), "ready",
+    # "unknown" (the exec call says nothing: ReadinessUnknown), or a list of
+    # those, one per probe, then the boot's own answers.
+    svc.browser_override = {}
     svc.health_reads = []
     starts: dict[str, tuple[int, float]] = {}
     probed: dict[tuple[str, int], int] = {}
@@ -274,8 +278,29 @@ def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
         return {**found, **shape}
 
     async def ready(machine_id):
+        override = svc.browser_override.get(machine_id)
+        if isinstance(override, list) and override:
+            override = override.pop(0)
+        if override == "dead":
+            # Chromium has died while Steel's API stays up.
+            svc.health_reads.append((machine_id, "reset"))
+            return False
+        if override == "ready":
+            svc.health_reads.append((machine_id, "ready"))
+            return True
+        if override == "unknown":
+            from app.services.machine_service import ReadinessUnknown
+
+            svc.health_reads.append((machine_id, "unknown"))
+            raise ReadinessUnknown(f"exec on machine {machine_id} answered 500")
         count = sent(machine_id)
-        if count == 0 or last_power_call(svc, machine_id) != "start_machine":
+        power = last_power_call(svc, machine_id)
+        if count == 0 and power is None:
+            # Never started or stopped through this mock: a hot machine,
+            # running and booted long ago.
+            svc.health_reads.append((machine_id, "ready"))
+            return True
+        if power != "start_machine":
             svc.health_reads.append((machine_id, "not_started"))
             return False
         start_time(machine_id)

@@ -163,8 +163,8 @@ async def test_an_admin_start_answers_only_once_the_browser_is_ready(factory):
 
 async def test_the_fake_boots_as_real_fly_did():
     svc = flow_service()
-    assert await svc.browser_ready("m1") is False  # never started
-    assert svc.health_reads[-1] == ("m1", "not_started")
+    # Never started or stopped through the mock: a hot machine, booted long ago.
+    assert await svc.browser_ready("m0") is True
     svc.browser_boot["m1"] = 2
     await svc.start_machine("m1")
     assert [await svc.browser_ready("m1") for _ in range(3)] == [False, False, True]

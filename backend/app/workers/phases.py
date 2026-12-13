@@ -122,6 +122,12 @@ BROWSER_HEALTH_PROBE_SECONDS = 8
 # Pause between two probes that did not answer ready.
 BROWSER_HEALTH_INTERVAL_SECONDS = 1.0
 
+# Where one "not ready" would take a machine out of service (the dead
+# watcher's ``starting`` rows, a session's hot claim), a second probe this
+# long after the first must say not ready too: a browser just coming up, or
+# one briefly busy, gets a second look.
+READY_RECHECK_PAUSE_SECONDS = 3.0
+
 # The check every browser machine carries (``MachineService.create_machine``):
 # liveness, read by the dead watcher and a session's hot claim. Not a
 # readiness signal (above).

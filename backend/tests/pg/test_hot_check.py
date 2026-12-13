@@ -169,7 +169,10 @@ async def test_the_outcome_is_guarded_on_the_claim(pg_sessions, pg_seed, fly):
     assert view["machine_id"] == "c1"
     assert (await machines(pg_sessions))["h1"] == (states.DESTROY_QUEUE, None)
     assert fly.reads() == ["h1"]
-    assert not [c for c in fly.calls if c[1] == "h1" and c[0] != "find_machine"]
+    # Read and probed (reads only), nothing sent to it.
+    assert not [
+        c for c in fly.calls if c[1] == "h1" and c[0] not in ("find_machine", "browser_ready")
+    ]
 
 
 async def show_timeouts(db) -> tuple:

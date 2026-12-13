@@ -72,6 +72,9 @@ CDP_UPGRADE_SECONDS = float(os.environ.get("FAKEFLY_CDP_UPGRADE_SECONDS", "0"))
 # Seconds a check still reads critical once its part is up: Fly evaluates
 # checks on an interval, not continuously.
 CHECK_LAG_SECONDS = float(os.environ.get("FAKEFLY_CHECK_LAG_SECONDS", "0"))
+# How long the readiness probe takes on a hung Chromium before it gives up
+# (the script's own request timeout; about 3 seconds on real Fly).
+HUNG_PROBE_SECONDS = float(os.environ.get("FAKEFLY_HUNG_PROBE_SECONDS", "3"))
 # Longest wait Fly accepts (its documented maximum is 60 seconds).
 MAX_WAIT_SECONDS = 60
 
@@ -89,6 +92,7 @@ ASSUMPTIONS = [
     "OBSERVED on real Fly (13 December 2026): a machine reads 'started' about 1 second after a start request; the steel_health check reads 'critical' while the browser boots (grace_period 30s notwithstanding) and 'passing' about 7 seconds after the start event (Fly evaluates it every 10 seconds). The fake boots the browser FAKEFLY_BROWSER_BOOT_SECONDS after 'started' and reports the check critical until then and for FAKEFLY_CHECK_LAG_SECONDS after, its updated_at being the start while critical and the instant it passed once passing.",
     "A booting browser refuses requests: Fly's proxy delivers a pinned request to the started machine but nothing answers it; the fake browser answers 502 for it.",
     "OBSERVED on real Fly (13 December 2026), probed once a second inside a booting machine on the pinned Steel image (seconds since boot: /v1/health, /v1/sessions, /v1/sessions/debug, 127.0.0.1:9222/json/version, WebSocket upgrade on :3000/): 11s: 200 200 200 ECONNREFUSED ECONNRESET; 25s: 200 200 200 200 ECONNRESET; 28s: 200 200 200 200 101. Steel's HTTP routes answer before Chromium is launched; Chromium's DevTools port opens at about 25s, on 127.0.0.1 only, and the upgrade through Steel works about 3s later. The fake keeps the order: Steel's HTTP routes after FAKEFLY_STEEL_BOOT_SECONDS, Chromium up after FAKEFLY_BROWSER_BOOT_SECONDS, WebSocket upgrades answered 502 until FAKEFLY_CDP_UPGRADE_SECONDS after that.",
+    "OBSERVED on real Fly (scratch machine, pinned Steel image): a hung Chromium (SIGSTOP to every chromium process) leaves /v1/health answering 200 and steel_health passing, while the readiness probe answers exit_code 5, stdout TIMEOUT, after about 3 seconds, on every look. A crashed Chromium (SIGKILL) is relaunched by Steel at once ('[RetryManager] Browser Launch - Attempt 1/3') and the probe answers READY again within 4 seconds. The fake's /_fake/machines/{id}/chromium models both: 'hung' (exit 5 TIMEOUT after FAKEFLY_HUNG_PROBE_SECONDS, WebSocket upgrades refused, steel_health passing) and 'crashed' (exit 4 ECONNRESET until relaunched).",
     "OBSERVED on real Fly (13 December 2026): POST /v1/apps/{app}/machines/{id}/exec with {'command': [...], 'timeout': N} answers 200 {'stdout', 'stderr', 'exit_code', 'exit_signal'} (0.12s for the readiness probe), passes the exit code through (sh -c 'exit 7' -> exit_code 7), and answers 408 {'error': 'deadline_exceeded: ...'} once the timeout passes. The readiness probe answered ERR ECONNREFUSED (Steel not up), then ERR ECONNRESET (Chromium not up), then READY 25 to 28s after boot. The fake answers the same for the probe, recognised by its command, and 408 under the 'hang' fault. NOT verified: what exec answers for a machine that is not started (the fake answers 412).",
     "Every call needs 'Authorization: Bearer <token>' (401 otherwise) and the browser app's name in the path (404 otherwise).",
 ]
@@ -141,6 +145,9 @@ class Store:
         # The browser boots from the moment the machine is started, and
         # stops with it.
         machine["_ready_at"] = time.time() + boot_seconds(machine) if state == "started" else None
+        if state != machine["state"]:
+            # A stop or a new boot brings a fresh Chromium.
+            machine["_chromium"] = None
         if state in ("starting", "started"):
             # Fly's events, newest first, timestamps in milliseconds.
             machine["_events"].insert(
@@ -224,11 +231,26 @@ def steel_ready(machine: dict) -> bool:
     return _up_since(machine, steel_at(machine))
 
 
+def chromium_mode(machine: dict) -> str | None:
+    """What the control API did to the machine's Chromium while Steel stays
+    up: ``hung`` (as SIGSTOP on real Fly: the probe times out, exit 5, every
+    look), ``crashed`` while Steel relaunches it (exit 4 ECONNRESET until
+    ``until``), or None."""
+    chromium = machine.get("_chromium")
+    if not chromium:
+        return None
+    if chromium["mode"] == "crashed" and time.time() >= chromium["until"]:
+        return None  # relaunched
+    return chromium["mode"]
+
+
 def browser_ready(machine: dict) -> bool:
     """Whether a session can use the machine: a WebSocket upgrade through
-    Steel works, ``CDP_UPGRADE_SECONDS`` after Chromium's port opened."""
+    Steel works, ``CDP_UPGRADE_SECONDS`` after Chromium's port opened, and
+    its Chromium has not been hung or crashed through the control API."""
     cdp = cdp_at(machine)
-    return _up_since(machine, None if cdp is None else cdp + CDP_UPGRADE_SECONDS)
+    booted = _up_since(machine, None if cdp is None else cdp + CDP_UPGRADE_SECONDS)
+    return booted and chromium_mode(machine) is None
 
 
 def browser_healthy(machine: dict) -> bool:
@@ -307,6 +329,7 @@ def fake_view(machine: dict) -> dict:
     out["boots"] = machine["_booted"]
     out["vanished"] = machine["_vanished"]
     out["browser_ready"] = browser_ready(machine)
+    out["chromium"] = chromium_mode(machine)
     out["ready_at"] = machine.get("_ready_at") if machine.get("_ready_at") != float("inf") else "never"
     return out
 
@@ -444,6 +467,7 @@ async def create(request: web.Request) -> web.Response:
         "_ready_at": None,
         "_events": [],
         "_health_changed": None,
+        "_chromium": None,
     }
     config.setdefault("metadata", {})
     store.machines[machine_id] = machine
@@ -604,6 +628,11 @@ async def exec_command(request: web.Request) -> web.Response:
         )
     if not steel_ready(machine):
         return exec_answer("ERR ECONNREFUSED\n", 4)
+    if chromium_mode(machine) == "hung":
+        # The upgrade is accepted by nobody: the script's own 3-second
+        # timeout fires (real Fly, Chromium under SIGSTOP).
+        await asyncio.sleep(HUNG_PROBE_SECONDS)
+        return exec_answer("TIMEOUT\n", 5)
     if not browser_ready(machine) or machine["_health"] != "passing":
         return exec_answer("ERR ECONNRESET\n", 4)
     return exec_answer("READY\n", 0)
@@ -689,6 +718,29 @@ async def force_state(request: web.Request) -> web.Response:
     return web.json_response(fake_view(machine))
 
 
+@routes.post("/_fake/machines/{id}/chromium")
+async def set_chromium(request: web.Request) -> web.Response:
+    """Kill the machine's Chromium while Steel's API stays up
+    (``steel_health`` keeps passing): ``{"mode": "hung"}`` for good, as a
+    SIGSTOP; ``{"mode": "crashed", "seconds": N}`` (4 by default) until
+    Steel has relaunched it, as a SIGKILL; ``{"mode": "alive"}`` restores
+    it. Until a new boot, or ``alive``."""
+    machine = store.machines.get(request.match_info["id"])
+    if machine is None:
+        return err(404, "no such machine")
+    body = await request.json()
+    mode = body.get("mode")
+    if mode == "alive":
+        machine["_chromium"] = None
+    elif mode == "hung":
+        machine["_chromium"] = {"mode": "hung"}
+    elif mode == "crashed":
+        machine["_chromium"] = {"mode": "crashed", "until": time.time() + float(body.get("seconds", 4))}
+    else:
+        return err(400, "mode is hung, crashed or alive")
+    return web.json_response(fake_view(machine))
+
+
 @routes.post("/_fake/machines/{id}/health")
 async def set_health(request: web.Request) -> web.Response:
     machine = store.machines.get(request.match_info["id"])
@@ -752,6 +804,7 @@ async def plant(request: web.Request) -> web.Response:
         "_events": [{"type": "start", "status": "started", "timestamp": int(created.timestamp() * 1000)}]
         if state == "started" else [],
         "_health_changed": None,
+        "_chromium": None,
     }
     store.notify()
     return web.json_response(fake_view(store.machines[machine_id]))

@@ -854,7 +854,7 @@ async def test_a_non_leader_creates_extends_and_releases_a_session(
     start = (
         ["start_machine", "wait_for_state", "browser_ready"]
         if path == "cold"
-        else ["find_machine"]
+        else ["find_machine", "browser_ready"]
     )
     assert api.rec.names == start + [
         "uncordon", "set_metadata", "set_metadata", "cordon", "stop_machine", "find_machine",

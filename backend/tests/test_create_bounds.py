@@ -81,14 +81,23 @@ async def test_the_deadline_is_built_from_the_phase_budgets():
         + phases.BROWSER_HEALTH_SECONDS  # the browser's boot
         + ops.LOCK_TIMEOUT_SECONDS
     )
+    # The hot probe: two looks of at most 5 seconds and the 3-second pause.
+    # A hung Chromium makes each look take about 3 seconds on real Fly (the
+    # probe's own request timeout), so 3 + 3 + 3 = 9 fits in it.
+    hot_probe = 2 * pool_manager.HOT_PROBE_SECONDS + pool_manager.HOT_RECHECK_PAUSE_SECONDS
+    assert pool_manager.HOT_PROBE_BUDGET_SECONDS == hot_probe == 13
+    assert 3 + 3 + 3 <= hot_probe
     one_hot_attempt = (
-        ops.LOCK_TIMEOUT_SECONDS + pool_manager.HOT_CHECK_SECONDS + ops.LOCK_TIMEOUT_SECONDS
+        ops.LOCK_TIMEOUT_SECONDS
+        + pool_manager.HOT_CHECK_SECONDS
+        + hot_probe
+        + ops.LOCK_TIMEOUT_SECONDS
     )
-    assert pool_manager.HOT_ATTEMPT_SECONDS == one_hot_attempt == 15
+    assert pool_manager.HOT_ATTEMPT_SECONDS == one_hot_attempt == 28
     assert pool_manager.COLD_ATTEMPT_SECONDS == one_cold_start == 135
     assert pool_manager.CREATE_DEADLINE_SECONDS == (
         2 * one_hot_attempt + one_cold_start + pool_manager.REGISTRATION_SECONDS
-    ) == 175
+    ) == 201
     # The health wait has real margin over the boot seen on real Fly (25 to
     # 30 seconds), and the whole start fits in the starting deadline.
     assert phases.BROWSER_HEALTH_SECONDS >= 2 * 30

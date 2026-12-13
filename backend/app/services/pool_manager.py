@@ -101,6 +101,25 @@ HOT_CLAIM_ATTEMPTS = COLD_START_ATTEMPTS
 # start does.
 HOT_CHECK_SECONDS = 5
 
+# Fly's ``started`` and ``steel_health`` do not show that Chromium still
+# runs: Steel's API stays up when its browser dies. So a hot machine Fly
+# reports started is also probed (``MachineService.browser_ready``, the exec
+# probe a start waits for) before it is handed out. Each look is bounded by
+# ``HOT_PROBE_SECONDS`` (one exec call took 0.05 to 0.12 seconds on real
+# Fly, and the probe's own request gives up after 3); a "not ready" gets a
+# second look ``HOT_RECHECK_PAUSE_SECONDS`` later (the dead watcher's pause,
+# ``phases.READY_RECHECK_PAUSE_SECONDS``), and only "not ready" twice keeps
+# the machine from the session. An answer that is not a definite "not
+# ready" (``ReadinessUnknown``, a transport error, the look running out of
+# time) fails open: the machine is handed out on Fly's ``started``, as every
+# hot machine was before this probe, with a warning. An outage of Fly's
+# exec API must not stop every hot allocation; the cold path's gate would
+# meet the same outage anyway.
+HOT_PROBE_SECONDS = 5
+HOT_RECHECK_PAUSE_SECONDS = phases.READY_RECHECK_PAUSE_SECONDS
+# The probe's whole budget: two looks and the pause between them.
+HOT_PROBE_BUDGET_SECONDS = 2 * HOT_PROBE_SECONDS + HOT_RECHECK_PAUSE_SECONDS  # 13
+
 # What that read found.
 _HOT_STARTED = "started"
 _HOT_STOPPED = "stopped"
@@ -110,6 +129,9 @@ _HOT_OTHER = "other"  # any other state Fly reported
 # Started, but Fly's health check is critical long after its last start
 # (past ``phases.BOOT_GRACE_SECONDS``): a browser that has died.
 _HOT_UNHEALTHY = "unhealthy"
+# Started, steel_health fine, but the readiness probe said "not ready" on two
+# looks: Chromium has died while Steel's API stayed up.
+_HOT_NOT_READY = "not_ready"
 
 # States each admin machine action accepts; anything else answers 409, decided
 # before any Fly call.
@@ -200,8 +222,9 @@ class NoMachines(RuntimeError):
 HOT_ATTEMPT_SECONDS = (
     ops.LOCK_TIMEOUT_SECONDS  # the claim
     + HOT_CHECK_SECONDS  # the read from Fly
+    + HOT_PROBE_BUDGET_SECONDS  # the readiness probe: two looks and a pause
     + ops.LOCK_TIMEOUT_SECONDS  # the outcome, or the skip's write
-)  # 15 seconds
+)  # 28 seconds
 COLD_ATTEMPT_SECONDS = (
     ops.LOCK_TIMEOUT_SECONDS  # the claim
     + phases.START_REQUEST_SECONDS
@@ -213,7 +236,7 @@ COLD_ATTEMPT_SECONDS = (
 REGISTRATION_SECONDS = 10
 CREATE_DEADLINE_SECONDS = (
     2 * HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS + REGISTRATION_SECONDS
-)  # 175 seconds
+)  # 201 seconds
 
 # The database's side of the same bound, on every transaction a creation
 # opens (``ops.bounded_sessions``), besides the lock timeout. The statement
@@ -553,7 +576,9 @@ class PoolManager:
         1. Hot path, three phases: a ``hot`` machine is claimed (``hot →
            starting``) and committed; it is read from Fly once
            (``HOT_CHECK_SECONDS``) with no transaction open; only if Fly
-           reports it ``started`` does one transaction move it ``starting →
+           reports it ``started`` and its browser is not "not ready" on two
+           looks of the readiness probe (``_probe_hot``; an unknown answer
+           fails open) does one transaction move it ``starting →
            assigned`` (guarded on the claim's generation, linked to the
            session) and insert the session ``live``. A machine Fly reports
            ``stopped`` goes to ``cold``, one gone (404, ``destroyed``) to
@@ -1015,7 +1040,7 @@ class PoolManager:
                 await _rollback_on_lock_timeout(
                     self._skip_hot(claim, seen, state), _CLAIMED_THEN_BUSY
                 )
-                if seen not in (_HOT_STOPPED, _HOT_GONE, _HOT_UNHEALTHY):
+                if seen not in (_HOT_STOPPED, _HOT_GONE, _HOT_UNHEALTHY, _HOT_NOT_READY):
                     # Fly's answer was not definite (a failed or timed out
                     # read, often one of a burst): no more hot claims.
                     return None
@@ -1093,8 +1118,11 @@ class PoolManager:
 
     async def _check_hot(self, claim: Claim) -> tuple[str, str | None]:
         """Phase 2 of the hot path: read the machine from Fly, once, within
-        ``HOT_CHECK_SECONDS``. A read only: it changes nothing on Fly.
-        Returns what it found and the state Fly reported."""
+        ``HOT_CHECK_SECONDS``; if Fly reports it started and it is not
+        skipped for a critical check, probe its browser
+        (``_probe_hot``). Reads only: nothing changes on Fly and no
+        transaction is open. Returns what it found and the state Fly
+        reported."""
         try:
             async with asyncio.timeout(HOT_CHECK_SECONDS):
                 fresh = await self.machine_svc.find_machine(claim.machine_id)
@@ -1106,6 +1134,8 @@ class PoolManager:
         if state == "started":
             if _unhealthy_past_grace(fresh):
                 return _HOT_UNHEALTHY, "started, health check critical"
+            if not await self._probe_hot(claim):
+                return _HOT_NOT_READY, "started, browser not taking a WebSocket"
             return _HOT_STARTED, state
         if state == "destroyed":
             return _HOT_GONE, state
@@ -1113,19 +1143,59 @@ class PoolManager:
             return _HOT_STOPPED, state
         return _HOT_OTHER, state
 
+    async def _probe_look(self, machine_id: str) -> bool | None:
+        """One look of the hot probe, within ``HOT_PROBE_SECONDS``: True
+        ready, False not ready (a definite answer: a non-zero exit, or the
+        probe's own 408), None when it says nothing (``ReadinessUnknown``, a
+        transport error, the look running out of time)."""
+        try:
+            async with asyncio.timeout(HOT_PROBE_SECONDS):
+                return await self.machine_svc.browser_ready(machine_id)
+        except Exception as e:
+            logger.warning(
+                f"Hot machine {machine_id}: readiness probe could not be judged "
+                f"({e!r})"
+            )
+            return None
+
+    async def _probe_hot(self, claim: Claim) -> bool:
+        """Whether a hot machine Fly reports started may be handed out: False
+        only when the readiness probe says "not ready" on two looks,
+        ``HOT_RECHECK_PAUSE_SECONDS`` apart. Ready on either look: True. An
+        answer that says nothing fails open: True, with a warning (see
+        ``HOT_PROBE_SECONDS``)."""
+        machine_id = claim.machine_id
+        for look in (1, 2):
+            if look == 2:
+                await asyncio.sleep(HOT_RECHECK_PAUSE_SECONDS)
+            ready = await self._probe_look(machine_id)
+            if ready is True:
+                if look == 2:
+                    logger.info(f"Hot machine {machine_id}: ready on the second look")
+                return True
+            if ready is None:
+                logger.warning(
+                    f"Hot machine {machine_id}: its browser's readiness is unknown; "
+                    f"handing it out on Fly's started (fail open)"
+                )
+                return True
+        return False
+
     async def _skip_hot(self, claim: Claim, seen: str, state: str | None) -> None:
         """Phase 3 of a hot claim whose machine is not handed out.
         ``stopped``: ``starting → cold``. Gone (404, ``destroyed``):
         ``destroyed``, as the dead watcher finalises a machine gone from Fly.
         Unhealthy (a check critical past the boot grace): ``starting →
         destroy_queue`` (``health_check_failed``), as
-        the dead watcher would; the read in hand already proves it. Each is
+        the dead watcher would; the read in hand already proves it. Not
+        ready (the readiness probe said so on two looks): ``starting →
+        destroy_queue`` (``hot_not_ready``). Each is
         guarded on the claim's generation, in its own transaction. A read
         that failed, or any other state: nothing is written, and the machine
         stays ``starting`` until the dead watcher reconciles it past its
         deadline, as after a failed start. Logged either way."""
         machine_id = claim.machine_id
-        if seen not in (_HOT_STOPPED, _HOT_GONE, _HOT_UNHEALTHY):
+        if seen not in (_HOT_STOPPED, _HOT_GONE, _HOT_UNHEALTHY, _HOT_NOT_READY):
             logger.warning(
                 f"Hot machine {machine_id} not handed out: Fly "
                 + (f"could not be read ({state})" if seen == _HOT_UNREADABLE else f"says {state}")
@@ -1153,6 +1223,16 @@ class PoolManager:
                     states.DESTROY_QUEUE,
                     {states.STARTING},
                     reason="health_check_failed",
+                    **guard,
+                )
+                event, details = "machine_unhealthy", f"hot claim: {state}"
+            elif seen == _HOT_NOT_READY:
+                result = await ops.transition_machine(
+                    db,
+                    machine_id,
+                    states.DESTROY_QUEUE,
+                    {states.STARTING},
+                    reason="hot_not_ready",
                     **guard,
                 )
                 event, details = "machine_unhealthy", f"hot claim: {state}"
