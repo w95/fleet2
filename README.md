@@ -23,7 +23,7 @@ Fleet is a control plane that manages a pool of on-demand [Steel Browser](https:
   - [CORS](#cors)
 - [Database Schema](#database-schema)
 - [Configuration](#configuration)
-- [Deployment](#deployment)
+- [Deployment](#deployment) ([runbook](docs/runbook.md))
 - [What Has Been Built](#what-has-been-built)
 - [What Is Left To Do](#what-is-left-to-do)
 
@@ -863,13 +863,18 @@ fly deploy --app fleet-control
 ```
 
 ### Subsequent Deploys
-```bash
-# Control plane (the image builds the dashboard itself)
-fly deploy --app fleet-control
 
-# Proxy (only if proxy code changed)
-cd proxy && fly deploy --app fleet-proxy && cd ..
+Follow the **[runbook](docs/runbook.md)**: the deploy steps and what to check afterwards, pool operations, rolling back, what normal looks like on the live apps, what each symptom means, and backup and restore. In short:
+
+```bash
+# Control plane (the image builds the dashboard itself), from the repository root
+fly deploy --app fleet-control --strategy rolling --image-label "main-$(git rev-parse --short HEAD)"
+
+# Proxy (only if proxy code changed; its restart closes open session connections)
+(cd proxy && fly deploy --app fleet-proxy --image-label "main-$(git rev-parse --short HEAD)")
 ```
+
+The rest of this section is the reasoning behind those steps.
 
 The state-change rework (the guarded transitions, the dead watcher and destroy queue, and the three-phase allocation, creation and release) is one deploy unit with no overlap of old and new code: stop the old instance before the new one starts. Before rolling back past it, queue every `provisioning` row for destroy (`UPDATE machines SET pool = 'destroy_queue' WHERE pool = 'provisioning'`): the older code does not know that state.
 
