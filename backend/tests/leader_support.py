@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 from app.workers import leader
+from tests.worker_support import fly
 
 
 class FakeClock:
@@ -80,12 +81,13 @@ class LeadingFly:
     CALLS = (
         "create_machine", "start_machine", "stop_machine", "destroy_machine",
         "wait_for_state", "cordon", "uncordon", "set_metadata", "update_machine",
-        "find_machine", "list_machines", "browser_healthy",
+        "find_machine", "list_machines",
     )
 
     def __init__(self, is_leader) -> None:
         self.is_leader = is_leader
         self.calls: list[tuple[str, bool]] = []
+        self.args: list[tuple[str, tuple]] = []
         self.hooks: dict[tuple[str, int], object] = {}
         self.read_states: list[str] = []
         self.entries: dict[str, dict] = {}
@@ -94,6 +96,12 @@ class LeadingFly:
         self.svc = MagicMock()
         for name in self.CALLS:
             setattr(self.svc, name, AsyncMock(side_effect=self._call(name)))
+
+    def _last_power(self, machine_id: str) -> str | None:
+        for name, args in reversed(self.args):
+            if name in ("start_machine", "stop_machine") and args[:1] == (machine_id,):
+                return name
+        return None
 
     def after(self, name: str, nth: int, fn) -> None:
         self.hooks[(name, nth)] = fn
@@ -105,10 +113,11 @@ class LeadingFly:
     def _call(self, name):
         async def call(*args, **kwargs):
             self.calls.append((name, self.is_leader()))
+            self.args.append((name, args))
             result = None
             if name == "create_machine":
                 result = {**self.created, "config": {}}
-            elif name in ("wait_for_state", "browser_healthy"):
+            elif name == "wait_for_state":
                 result = True
             elif name == "list_machines":
                 result = list(self.listed)
@@ -116,8 +125,16 @@ class LeadingFly:
                 if args[0] in self.entries:
                     result = self.entries[args[0]]
                 else:
-                    state = self.read_states.pop(0) if self.read_states else "stopped"
-                    result = {"id": args[0], "state": state, "private_ip": "fdaa::1"}
+                    started = any(
+                        n == "start_machine" for n, _ in self.calls
+                    ) and self._last_power(args[0]) == "start_machine"
+                    if started and not self.read_states:
+                        # A machine this mock started: running, its browser
+                        # healthy, as Fly's check says.
+                        result = fly(args[0], "started", started_ago=1)
+                    else:
+                        state = self.read_states.pop(0) if self.read_states else "stopped"
+                        result = {"id": args[0], "state": state}
             hook = self.hooks.get((name, self.names.count(name)))
             if hook is not None:
                 hook()

@@ -88,6 +88,16 @@ class _BreakLoop(BaseException):
     pass
 
 
+@pytest.fixture(autouse=True)
+def _one_warm_up_at_a_time(monkeypatch):
+    """These tests share one in-memory SQLite connection (StaticPool), which
+    cannot serve two transactions at once; concurrent warm-ups are tested in
+    test_replenisher_flows.py and the Postgres tier."""
+    from app.workers import replenisher
+
+    monkeypatch.setattr(replenisher, "WARM_CONCURRENCY", 1)
+
+
 async def _run_replenisher_once(session_factory, machine_svc):
     """Run one iteration of the replenisher loop."""
     from app.workers.replenisher import replenisher_loop

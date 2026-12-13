@@ -28,6 +28,7 @@ from app.workers.dead_watcher import (
     Repair,
     apply_repair,
     decide,
+    nominated,
     orphan_candidate,
     adopt_orphan,
     adopt_if_confirmed,
@@ -81,7 +82,9 @@ def _fly_for(seen: str | None) -> dict | None:
     if seen is None:
         return None
     if seen == "critical":
-        return fly("m1", "started", critical=True)
+        # No events: these table tests time the grace from the row
+        # (``_snap``'s age), Fly's own start being tested below.
+        return fly("m1", "started", critical=True, started_ago=None)
     return fly("m1", seen)
 
 
@@ -231,7 +234,7 @@ def test_the_boot_grace_covers_the_boot_and_one_check_evaluation():
     # The health wait (twice the 25-30s boot seen on real Fly), then Fly's
     # check interval and timeout: the check may read critical until its next
     # evaluation after the browser answers.
-    assert dead_watcher.BOOT_GRACE_SECONDS == 60 + 10 + 5 == 75
+    assert dead_watcher.BOOT_GRACE_SECONDS == phases.BOOT_GRACE_SECONDS == 60 + 10 + 5 == 75
     assert dead_watcher.BOOT_GRACE_SECONDS >= phases.BROWSER_HEALTH_SECONDS + 10
 
 
@@ -276,7 +279,8 @@ async def test_a_session_just_assigned_by_a_cold_start_survives_its_booting_chec
         machine("m1", "assigned", session_id="s1", generation=4, state_changed_at=ago(1)),
         session("s1", "m1"),
     )
-    svc = fly_service([fly("m1", "started", critical=True)])
+    # Fly started the machine two seconds ago.
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=2)])
 
     await run_once(svc, factory)
 
@@ -284,9 +288,8 @@ async def test_a_session_just_assigned_by_a_cold_start_survives_its_booting_chec
     assert (await session_row(factory, "s1")).status == "live"
     assert await transitions(factory, "m1") == []
 
-    async with factory() as db:
-        await db.execute(update(Machine).values(state_changed_at=ago(76)))
-        await db.commit()
+    # Fly's last start now past the grace, and the check still critical.
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=76)])
     await run_once(svc, factory)
 
     assert (await row(factory, "m1")).pool == "destroy_queue"
@@ -298,12 +301,81 @@ async def test_a_machine_just_warmed_survives_its_booting_check(factory):
     """The other half of the deploy's evidence: hot, then destroy_queue five
     seconds later. Inside the grace the pass leaves it hot."""
     await commit(factory, machine("m1", "hot", generation=2, state_changed_at=ago(5)))
-    svc = fly_service([fly("m1", "started", critical=True)])
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=5)])
 
     await run_once(svc, factory)
 
     assert (await row(factory, "m1")).pool == "hot"
     svc.find_machine.assert_not_called()  # not even nominated
+
+
+# ---------------------------------------------------------------------------
+# The grace is timed from Fly's last start, not from the row
+# ---------------------------------------------------------------------------
+
+
+def _started(seconds_before_now: float | None, *, critical: bool = True) -> dict:
+    """A read whose last start was ``seconds_before_now`` before ``NOW``
+    (None: no events), its check critical."""
+    if seconds_before_now is None:
+        return fly("m1", "started", critical=critical, started_ago=None)
+    started = (NOW.replace(tzinfo=timezone.utc) - timedelta(seconds=seconds_before_now)).timestamp()
+    entry = fly("m1", "started", critical=critical, started_ago=None)
+    entry["events"] = [{"type": "start", "status": "started", "timestamp": int(started * 1000)}]
+    return entry
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_an_assignment_does_not_give_a_long_running_machine_a_fresh_grace(pool):
+    """Hot for an hour, then claimed by a session: the row changed a second
+    ago, but Fly last started the machine an hour ago. A critical check
+    counts at once: the session is not left on a dead browser."""
+    repair = decide(_snap(pool, age=1), _started(3600), NOW)
+
+    assert repair is not None and repair.reason == "health_check_failed"
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+@pytest.mark.parametrize(
+    "started, acts",
+    [(0, False), (74.9, False), (75, True), (3600, True)],
+    ids=["just-started", "just-inside", "at-grace", "long-ago"],
+)
+def test_the_grace_counts_from_flys_last_start(pool, started, acts):
+    # The row is old either way: only Fly's start decides.
+    repair = decide(_snap(pool, age=10_000), _started(started), NOW)
+
+    assert (repair is not None) is acts
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_without_events_the_grace_falls_back_to_the_row(pool):
+    assert decide(_snap(pool, age=10), _started(None), NOW) is None
+    assert decide(_snap(pool, age=80), _started(None), NOW) is not None
+
+
+def test_a_starting_row_is_queued_unhealthy_only_past_the_grace_from_flys_start():
+    """Past its deadline, started, check critical: ``start_unhealthy`` only
+    when Fly's last start is older than the grace; a start Fly carried out
+    only just is left for the next pass, its check may still lag."""
+    old_row = _snap("starting", age=1000)
+
+    assert decide(old_row, _started(10), NOW) is None
+    repair = decide(old_row, _started(200), NOW)
+    assert repair is not None and repair.reason == "start_unhealthy"
+    # Passing: hot, whatever the start's age.
+    passing = decide(old_row, _started(10, critical=False), NOW)
+    assert passing is not None and passing.to_state == "hot"
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_a_listed_critical_machine_without_events_is_read_by_id(pool):
+    """The list may leave events out; a row whose own age is inside the
+    grace is still read by ID, so Fly's last start decides."""
+    listed = fly("m1", "started", critical=True, started_ago=None)
+
+    assert nominated(_snap(pool, age=1), listed, NOW)
+    assert decide(_snap(pool, age=1), listed, NOW) is None
 
 
 # ---------------------------------------------------------------------------

@@ -10,10 +10,12 @@ Sizing:
 * The total is every machine not ``destroyed`` and not ``destroying``. It
   includes ``provisioning``, so machines still being set up are not created
   twice, and ``stopping`` and ``destroy_queue``, as before.
-* The warm count is ``hot`` plus ``starting``, read again before each warm
-  claim: a machine already being started is not started again. A cold start for a session in flight also
-  counts, so it can delay a warm-up by one start (at most about a minute);
-  it never causes an extra one.
+* The warm count is ``hot`` plus ``starting``, read after the cycle's
+  creations: a machine already being started is not started again. A cold
+  start for a session in flight also counts, so it can delay a warm-up by
+  one cycle; it never causes an extra one. The shortfall is warmed by up
+  to ``WARM_CONCURRENCY`` warm-ups at once (``_warm_pool``), each with its
+  own claim, so a slow or failing one does not hold up the others.
 
 Creating a machine (``create_machine``):
 
@@ -39,9 +41,9 @@ queues it for destroy past its deadline.
 Warming a machine (``warm_up``): ``cold → starting`` under the shared lock,
 committed; then ``machine_flows.start_claimed`` with ``hot`` as the target,
 the helper session cold starts use too. The machine becomes ``hot`` only once
-Fly reports it started and its browser answers its health check
+Fly reports it started and Fly's ``steel_health`` check on it passes
 (``phases.wait_until_healthy``, up to ``phases.BROWSER_HEALTH_SECONDS``), so
-a hot machine is one a session can use at once. A browser that never answers
+a hot machine is one a session can use at once. A check that never passes
 is a failed start: the cycle gives up on it and the machine stays
 ``starting``; the dead watcher, past the ``starting`` deadline, queues it for
 destroy if Fly's own health check is critical, or makes it ``hot`` if the
@@ -54,7 +56,7 @@ counted may since have been filled by another process. Within a cycle,
 ``is_leader`` is asked before each machine is
 created or claimed for warm-up, and immediately before every Fly call: the
 create, the boot wait, the stop, each poll read, the ``DOMAIN`` update, the
-start, the wait after it and each health probe of the browser. When it answers False the cycle stops with
+start, the wait after it and each read of the machine's health check. When it answers False the cycle stops with
 ``NotLeader`` and leaves rows as they are: a machine being set up stays
 ``provisioning``, one being warmed stays ``starting``, for the leader's dead
 watcher past the deadline.
@@ -63,7 +65,7 @@ watcher past the deadline.
 import asyncio
 import logging
 import uuid
-from asyncio import get_running_loop
+from asyncio import FIRST_COMPLETED, create_task, gather, get_running_loop, wait
 
 from app.config import settings
 from app.db import states
@@ -105,6 +107,13 @@ INTERVAL_SECONDS = 10
 
 # Fly rate limit: at most one machine mutation flow started per second.
 RATE_LIMIT_SECONDS = 1
+
+# Warm-ups a cycle runs at once. Each waits for its machine's health check
+# (up to ``phases.BROWSER_HEALTH_SECONDS``), so one at a time would refill a
+# warm minimum of 5 in five sequential waits, and one browser that never
+# passes would hold up the rest for its whole budget. Their starts are still
+# sent ``RATE_LIMIT_SECONDS`` apart.
+WARM_CONCURRENCY = 5
 
 # How long creation waits for Fly to finish booting a new machine before it
 # sends the stop anyway.
@@ -336,13 +345,24 @@ async def warm_up(
     *,
     is_leader: LeaderCheck | None = None,
 ) -> str:
-    """Claim one cold machine and make it hot once its browser answers its
-    health check. A failed start, or a browser that does not answer in time
+    """Claim one cold machine and make it hot once Fly's health check on it
+    passes. A failed start, or a check that does not pass in time
     (``phases.BrowserUnhealthy``), raises ``FlyCallFailed`` and leaves the
     machine ``starting``; a database error propagates. ``is_leader`` is
     asked before the claim, before the start and the wait, and before each
-    health probe; answering False raises ``NotLeader``, with nothing
+    read of the check; answering False raises ``NotLeader``, with nothing
     claimed, or with the claimed machine left ``starting``."""
+    claim = await _claim_warm(session_factory, is_leader)
+    if isinstance(claim, str):
+        return claim
+    return await _warm_claimed(session_factory, machine_svc, claim, is_leader)
+
+
+async def _claim_warm(
+    session_factory: SessionFactory, is_leader: LeaderCheck | None
+) -> Claim | str:
+    """Phase 1 of a warm-up: ``cold → starting`` under the shared lock,
+    committed. Returns the claim, or ``PAUSED`` / ``NOTHING``."""
     require_leader(is_leader)
     async with session_factory() as db:
         await set_lock_timeout(db)
@@ -354,9 +374,18 @@ async def warm_up(
             await db.rollback()
             return NOTHING
         claim = Claim(claimed.machine.id, states.STARTING, claimed.generation)
-        ip = claimed.machine.ip
         await db.commit()
+    return claim
 
+
+async def _warm_claimed(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    claim: Claim,
+    is_leader: LeaderCheck | None,
+) -> str:
+    """Phases 2 and 3 of a warm-up (``machine_flows.start_claimed`` to
+    ``hot``). See ``warm_up``."""
     try:
         started = await start_claimed(
             session_factory,
@@ -364,7 +393,6 @@ async def warm_up(
             claim,
             states.HOT,
             reason="replenisher_warm",
-            ip=ip,
             is_leader=is_leader,
         )
     except PoolPaused:
@@ -462,27 +490,80 @@ async def run_once(
             break
         await asyncio.sleep(RATE_LIMIT_SECONDS)
 
-    for _ in range(max_burst):
-        # Counted again before each claim: sessions, other workers and the
-        # machines created above change them during the cycle.
-        warm, cold = await _warm_counts(session_factory)
-        if warm >= warm_min or cold == 0:
-            break
-        try:
-            outcome = await warm_up(session_factory, machine_svc, is_leader=is_leader)
-        except NotLeader:
-            raise
-        except FlyCallFailed as e:
+    await _warm_pool(session_factory, machine_svc, warm_min, max_burst, is_leader)
+
+
+async def _warm_pool(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    warm_min: int,
+    max_burst: int,
+    is_leader: LeaderCheck | None,
+) -> None:
+    """Warm cold machines up to the warm minimum: up to ``max_burst`` this
+    cycle, at most ``WARM_CONCURRENCY`` at once.
+
+    The counts are read again before each claim (sessions, other workers
+    and the warm-ups already begun change them). Machines are claimed one
+    after another, each claim its own short transaction, and each claimed
+    machine's start is sent ``RATE_LIMIT_SECONDS`` after the last; the
+    warm-ups then wait for Fly and for their health checks together. Each
+    is its own flow (``_warm_claimed``): re-checked against its own claim
+    before its start, and gated on leadership before every Fly call. One
+    that fails (a failed start, a check that never passes) leaves its
+    machine ``starting`` and does not stop the others. A claim that finds
+    the pool paused or no cold machine, a warm-up that ends so, or
+    ``NotLeader`` ends the claiming; ``NotLeader`` from any flow is raised
+    once all have ended."""
+    running: set[asyncio.Task] = set()
+    tasks: list[asyncio.Task] = []
+    not_leader = False
+    try:
+        for i in range(max_burst):
+            if len(running) >= WARM_CONCURRENCY:
+                done, running = await wait(running, return_when=FIRST_COMPLETED)
+            if any(t.done() and _stops_warming(t) for t in tasks):
+                break
+            if i:
+                await asyncio.sleep(RATE_LIMIT_SECONDS)
+            warm, cold = await _warm_counts(session_factory)
+            if warm >= warm_min or cold == 0:
+                break
+            try:
+                claim = await _claim_warm(session_factory, is_leader)
+            except NotLeader:
+                not_leader = True
+                break
+            if isinstance(claim, str):  # PAUSED or NOTHING
+                break
+            task = create_task(_warm_claimed(session_factory, machine_svc, claim, is_leader))
+            tasks.append(task)
+            running.add(task)
+    finally:
+        outcomes = await gather(*tasks, return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, NotLeader):
+            not_leader = True
+        elif isinstance(outcome, FlyCallFailed):
             logger.error(
-                f"Failed to start cold machine: {e}; it stays starting for the dead watcher"
+                f"Failed to start cold machine: {outcome}; it stays starting for "
+                f"the dead watcher"
             )
-            break
-        except Exception as e:
-            logger.error(f"Failed to start cold machine: {e!r}")
-            break
-        if outcome in (PAUSED, NOTHING):
-            break
-        await asyncio.sleep(RATE_LIMIT_SECONDS)
+        elif isinstance(outcome, BaseException):
+            logger.error(f"Failed to start cold machine: {outcome!r}")
+    if not_leader:
+        raise NotLeader()
+
+
+def _stops_warming(task: asyncio.Task) -> bool:
+    """Whether a finished warm-up says not to begin another this cycle: not
+    the leader, the pool paused, or no cold machine left."""
+    if task.cancelled():
+        return True
+    error = task.exception()
+    if error is not None:
+        return isinstance(error, NotLeader)
+    return task.result() in (PAUSED, NOTHING)
 
 
 async def replenisher_loop(

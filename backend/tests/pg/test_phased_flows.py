@@ -76,7 +76,7 @@ class FlyRecorder:
     CALLS = (
         "create_machine", "start_machine", "stop_machine", "destroy_machine",
         "wait_for_state", "cordon", "uncordon", "set_metadata", "update_machine",
-        "find_machine", "list_machines", "browser_healthy",
+        "find_machine", "list_machines", "find_machine",
     )
 
     def __init__(self, engine):
@@ -95,10 +95,14 @@ class FlyRecorder:
             result = {
                 "create_machine": lambda: dict(self.created),
                 "wait_for_state": lambda: True,
-                # The browser answers once the machine runs.
-                "browser_healthy": lambda: self.read_state(args[0]) == "started",
                 "list_machines": lambda: [],
-                "find_machine": lambda: {"id": args[0], "state": self.read_state(args[0])},
+                # A running machine's browser is healthy, as Fly's check
+                # says (started a second ago, evaluated since).
+                "find_machine": lambda: (
+                    fly(args[0], "started", started_ago=1)
+                    if self.read_state(args[0]) == "started"
+                    else {"id": args[0], "state": self.read_state(args[0])}
+                ),
             }.get(name, lambda: None)()
             hook = self.hooks.get(name)
             if hook is not None:
@@ -344,7 +348,7 @@ async def test_creation_cold_path_holds_no_connection_during_fly_calls(
     await pm.create_session(ttl=600, api_key="k")
 
     assert rec.names == [
-        "start_machine", "wait_for_state", "browser_healthy",
+        "start_machine", "wait_for_state", "find_machine",
         "uncordon", "set_metadata", "set_metadata",
     ]
     assert rec.checked_out() == [0] * 6
@@ -398,7 +402,7 @@ async def test_the_replenisher_holds_no_connection_during_fly_calls(
     assert "stop_machine" in names and "update_machine" in names
     # Warm-up: start, wait, then the browser's health, read with nothing
     # checked out like every Fly call.
-    assert names[-3:] == ["start_machine", "wait_for_state", "browser_healthy"]
+    assert names[-3:] == ["start_machine", "wait_for_state", "find_machine"]
     assert set(names) >= {
         "create_machine", "wait_for_state", "stop_machine", "find_machine",
         "update_machine", "start_machine",
@@ -442,7 +446,7 @@ async def test_admin_actions_hold_no_connection_during_their_fly_calls(
     assert (stopped.json(), started.json()) == ({"status": "stopped"}, {"status": "started"})
     assert rec.names == [
         "cordon", "stop_machine", "find_machine", "start_machine", "wait_for_state",
-        "browser_healthy",
+        "find_machine",
     ]
     assert set(rec.checked_out()) == {0}
 
@@ -569,7 +573,7 @@ async def test_pool_stop_after_the_start_returns_and_before_phase_three(
     request = asyncio.create_task(pm.create_session(ttl=600, api_key="k"))
     try:
         await gate.reached()
-        assert rec.names == ["start_machine", "wait_for_state", "browser_healthy"]
+        assert rec.names == ["start_machine", "wait_for_state", "find_machine"]
         await pool_stop(stop_client)
         gate.open()
         with pytest.raises(PoolPaused):
@@ -581,7 +585,7 @@ async def test_pool_stop_after_the_start_returns_and_before_phase_three(
     assert (machine.pool, machine.session_id) == ("destroy_queue", None)
     assert await _live_session_ids(pg_sessions) == []
     # No uncordon, no metadata, nothing after the takeover.
-    assert rec.names == ["start_machine", "wait_for_state", "browser_healthy"]
+    assert rec.names == ["start_machine", "wait_for_state", "find_machine"]
 
 
 async def test_pool_stop_after_a_creation_registers_and_before_its_stop(

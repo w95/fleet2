@@ -37,11 +37,15 @@ Rules every repair follows:
   for the others); a null ``state_changed_at`` counts as old. Stable states
   are handled at once, with one exception:
 * **Boot grace.** A critical health check on a ``hot`` or ``assigned``
-  machine counts only once the row has been in that state for
-  ``BOOT_GRACE_SECONDS`` (a null ``state_changed_at`` counts as old). Fly
+  machine counts only once Fly last started the machine
+  ``BOOT_GRACE_SECONDS`` ago, by Fly's ``start``/``started`` event; only
+  when Fly's answer has no such event, once the row has been in its state
+  that long (a null ``state_changed_at`` counts as old). A ``starting`` row
+  past its deadline whose check is critical is queued for destroy
+  (``start_unhealthy``) only past the same grace. Fly
   reports the check critical while the browser boots, and for up to one
-  evaluation after it answers. Starts already wait for the browser before
-  making a machine ``hot`` or ``assigned``; the grace is the second line of
+  evaluation after it answers. Starts already wait for that check to pass
+  before making a machine ``hot`` or ``assigned``; the grace is the second line of
   defence, for a machine that reached those states another way (a
   ``starting`` row this watcher reconciles) or whose check lags.
 * **Confirm before acting.** A repair is decided from a fresh read of the
@@ -104,14 +108,10 @@ from app.db.operations import (
     unbound_live_session_ids,
     update_session_status,
 )
-from app.services.machine_service import (
-    STEEL_HEALTH_INTERVAL_SECONDS,
-    STEEL_HEALTH_TIMEOUT_SECONDS,
-    MachineService,
-)
+from app.services.machine_service import MachineService
 from app.workers.cycles import DEAD_WATCHER, worker_cycles
 from app.workers.phases import (
-    BROWSER_HEALTH_SECONDS,
+    BOOT_GRACE_SECONDS,
     LeaderCheck,
     Leadership,
     NotLeader,
@@ -119,6 +119,7 @@ from app.workers.phases import (
     confirm,
     deadline_for,
     fly_phase,
+    last_start,
     require_leader,
     run_bounded,
 )
@@ -130,14 +131,8 @@ INTERVAL_SECONDS = 15
 # ``phases.deadline_for``: how long a row may stay in an in-flight state
 # before the watcher takes it over.
 
-# How long a ``hot`` or ``assigned`` machine is given before a critical health
-# check counts against it: the longest boot a start waits for (60s), plus one
-# evaluation of Fly's check after the browser answers (its 10s interval and
-# 5s timeout). On real Fly the browser answers 25 to 30 seconds after Fly
-# reports the machine started, and the check reads critical until then.
-BOOT_GRACE_SECONDS = (
-    BROWSER_HEALTH_SECONDS + STEEL_HEALTH_INTERVAL_SECONDS + STEEL_HEALTH_TIMEOUT_SECONDS
-)  # 75 seconds
+# BOOT_GRACE_SECONDS (from phases, 75s): how long after a machine's last
+# start on Fly a critical health check is not held against it.
 
 # How long a machine may stay stopping in total, across resent stops, before
 # it is queued for destroy instead.
@@ -195,13 +190,24 @@ def past_deadline(snapshot: MachineSnapshot, now: datetime) -> bool:
     return (now - snapshot.state_changed_at).total_seconds() >= deadline_for(snapshot.pool)
 
 
-def past_boot_grace(snapshot: MachineSnapshot, now: datetime) -> bool:
-    """Whether a ``hot`` or ``assigned`` row has been in its state for
-    ``BOOT_GRACE_SECONDS``, so that a critical health check counts. A null
-    ``state_changed_at`` counts as old, as for the deadline."""
-    if snapshot.state_changed_at is None:
+def past_boot_grace(snapshot: MachineSnapshot, fly: dict | None, now: datetime) -> bool:
+    """Whether a machine was last started long enough ago
+    (``BOOT_GRACE_SECONDS``) that a critical health check counts.
+
+    Timed from Fly's latest ``start``/``started`` event in ``fly`` (Fly's
+    clock, against the database clock ``now``): an assignment changes the
+    row, not the machine, so a machine hot for an hour whose browser has
+    just died gets no fresh grace when a session takes it. Only when Fly's
+    answer carries no such event does it fall back to the row's
+    ``state_changed_at``; a null one counts as old, as for the deadline."""
+    started = last_start(fly)
+    if started is not None:
+        since = datetime.fromtimestamp(started, timezone.utc).replace(tzinfo=None)
+    elif snapshot.state_changed_at is not None:
+        since = snapshot.state_changed_at
+    else:
         return True
-    return (now - snapshot.state_changed_at).total_seconds() >= BOOT_GRACE_SECONDS
+    return (now - since).total_seconds() >= BOOT_GRACE_SECONDS
 
 
 def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
@@ -267,10 +273,14 @@ def decide(
         if gone:
             return lost()
         if fly_state == "started":
+            if _health_critical(fly) and not past_boot_grace(snapshot, fly, now):
+                # Fly started it again only just (a start sent late): its
+                # check may still lag. Left for the next pass.
+                return None
             if _health_critical(fly):
-                # Past the starting deadline the browser has had far longer
-                # than a boot: a start that gave up waiting for it, or one
-                # cut off. Not hot: a hot machine is handed out.
+                # The browser has had longer than a boot since Fly last
+                # started it: a start that gave up waiting for it, or one cut
+                # off. Not hot: a hot machine is handed out.
                 return Repair(
                     MOVE,
                     "start_unhealthy",
@@ -360,7 +370,7 @@ def decide(
             return reconciled(states.COLD)
         if fly_state == "stopping":
             return reconciled(states.STOPPING)
-        if _health_critical(fly) and past_boot_grace(snapshot, now):
+        if _health_critical(fly) and past_boot_grace(snapshot, fly, now):
             return Repair(
                 MOVE,
                 "health_check_failed",
@@ -385,7 +395,7 @@ def decide(
                 event="machine_unexpected_state",
                 details=f"expected=assigned, actual={fly_state}",
             )
-        if _health_critical(fly) and past_boot_grace(snapshot, now):
+        if _health_critical(fly) and past_boot_grace(snapshot, fly, now):
             return Repair(
                 MOVE,
                 "health_check_failed",
@@ -546,6 +556,15 @@ def nominated(snapshot: MachineSnapshot, listed: dict | None, now: datetime) -> 
     if snapshot.pool in states.IN_FLIGHT and not past_deadline(snapshot, now):
         return False
     if listed is not None and not _usable_state(listed):
+        return True
+    if (
+        snapshot.pool in (states.HOT, states.ASSIGNED)
+        and listed is not None
+        and _health_critical(listed)
+        and last_start(listed) is None
+    ):
+        # The list may leave out events; only a read by ID can time the
+        # grace from Fly's last start.
         return True
     return decide(snapshot, listed, now) is not None
 

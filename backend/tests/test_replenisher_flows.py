@@ -408,24 +408,27 @@ async def test_a_pause_during_a_warm_up_queues_the_machine_instead_of_making_it_
 # --- Counts are read again before each warm claim ---
 
 
-async def test_warm_up_recounts_before_each_claim(factory):
+async def test_warm_up_recounts_before_each_claim(factory, monkeypatch):
     """Three warm-ups are needed at the start of the cycle. Two machines
-    become hot while the first one starts (a session was released, another
-    worker warmed them); the stale count would still start three."""
+    become hot just after the first one is claimed (a session was released,
+    another worker warmed them); the stale count would still start three."""
     await commit(
         factory,
         config(desired_pool_size=6, warm_pool_min=3),
         *(machine(f"c{i}", "cold") for i in range(4)),
     )
     svc = flow_service()
-    first = []
+    real_claim = replenisher._claim_warm
+    claims = []
 
-    async def start(machine_id):
-        if not first:
-            first.append(machine_id)
+    async def claim_then_change(*args, **kwargs):
+        claim = await real_claim(*args, **kwargs)
+        claims.append(claim)
+        if len(claims) == 1:
             await commit(factory, machine("h1", "hot"), machine("h2", "hot"))
+        return claim
 
-    svc.start_machine.side_effect = start
+    monkeypatch.setattr(replenisher, "_claim_warm", claim_then_change)
 
     await replenisher.run_once(svc, factory)
 

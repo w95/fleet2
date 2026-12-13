@@ -78,8 +78,8 @@ ASSUMPTIONS = [
     "Metadata writes answer 204 with no body; cordon and uncordon answer 200 {'ok': true}.",
     "A cordoned machine is not routable through the proxy even when pinned by fly-force-instance-id (README: a Fly reply, not verified). Cordon persists across stop and start until uncordon (not verified).",
     "Create answers the machine with state 'created'; without skip_launch it then boots (starting -> started). private_ip is the fake browser's IPv4 address, where Fly gives a 6PN IPv6 one.",
-    "Checks are reported only for started machines, as [{'name', 'status', 'output', 'updated_at'}] (the shape is not documented by Fly). Status 'passing' unless set otherwise through the control API.",
-    "OBSERVED on real Fly (13 December 2026), not assumed: a machine reads 'started' about 1 second after a start request, but the browser answers /v1/health only 25 to 30 seconds later, and during that boot the steel_health check reads 'critical' (grace_period 30s notwithstanding). The fake boots the browser FAKEFLY_BROWSER_BOOT_SECONDS after 'started' (a few seconds in the harness, not 30) and reports the check critical until then, and for FAKEFLY_CHECK_LAG_SECONDS after.",
+    "OBSERVED on real Fly (13 December 2026): a read by ID carries checks as [{'name': 'steel_health', 'status', 'output', 'updated_at'}] (updated_at RFC 3339 with fractional seconds, Fly's clock) and events as [{'type': 'start', 'status': 'started' | 'starting', 'timestamp': <milliseconds>}, ...], newest first. A stopped machine's check reads 'warning', output \"the machine hasn't started\". The fake reports the same shapes, for every machine; the list carries them too (not verified for the list).",
+    "OBSERVED on real Fly (13 December 2026): a machine reads 'started' about 1 second after a start request; the steel_health check reads 'critical' while the browser boots (grace_period 30s notwithstanding) and 'passing' about 7 seconds after the start event (Fly evaluates it every 10 seconds). The fake boots the browser FAKEFLY_BROWSER_BOOT_SECONDS after 'started' and reports the check critical until then and for FAKEFLY_CHECK_LAG_SECONDS after, its updated_at being the start while critical and the instant it passed once passing.",
     "A booting browser refuses requests: Fly's proxy delivers a pinned request to the started machine but nothing answers it; the fake browser answers 502 for it.",
     "Every call needs 'Authorization: Bearer <token>' (401 otherwise) and the browser app's name in the path (404 otherwise).",
 ]
@@ -132,6 +132,12 @@ class Store:
         # The browser boots from the moment the machine is started, and
         # stops with it.
         machine["_ready_at"] = time.time() + boot_seconds(machine) if state == "started" else None
+        if state in ("starting", "started"):
+            # Fly's events, newest first, timestamps in milliseconds.
+            machine["_events"].insert(
+                0, {"type": "start", "status": state, "timestamp": int(time.time() * 1000)}
+            )
+            del machine["_events"][20:]
         machine["state"] = state
         machine["updated_at"] = now_iso()
         machine["_history"].append([time.time(), state])
@@ -199,6 +205,30 @@ def browser_healthy(machine: dict) -> bool:
     return browser_ready(machine) and machine["_health"] == "passing"
 
 
+def iso_ms(epoch: float) -> str:
+    """An instant as Fly writes a check's ``updated_at``."""
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-4] + "Z"
+
+
+def last_started(machine: dict) -> float | None:
+    for event in machine["_events"]:
+        if event["status"] == "started":
+            return event["timestamp"] / 1000
+    return None
+
+
+def check_evaluated(machine: dict) -> float:
+    """When the steel_health check last changed: at the start while the
+    browser boots, then when it passed, or when the control API changed
+    the browser's health, whichever is latest."""
+    started = last_started(machine) or time.time()
+    ready_at = machine.get("_ready_at")
+    when = started
+    if ready_at is not None and ready_at != float("inf") and time.time() >= ready_at + CHECK_LAG_SECONDS:
+        when = max(when, ready_at + CHECK_LAG_SECONDS)
+    return max(when, machine.get("_health_changed") or 0.0)
+
+
 def check_status(machine: dict) -> str:
     """Fly's steel_health check for a started machine: critical while the
     browser boots and for CHECK_LAG_SECONDS after, then what the control API
@@ -213,17 +243,28 @@ def public(machine: dict) -> dict:
     """The machine as Fly's API shows it."""
     out = {k: v for k, v in machine.items() if not k.startswith("_")}
     out["config"] = json.loads(json.dumps(machine["config"]))
+    # The shape captured on real Fly: name, status, output, updated_at.
     if machine["state"] == "started":
+        status = check_status(machine)
         out["checks"] = [
             {
                 "name": "steel_health",
-                "status": check_status(machine),
-                "output": "",
-                "updated_at": machine["updated_at"],
+                "status": status,
+                "output": '{"status":"ok"}' if status == "passing"
+                else "Get \"http://172.19.0.2:3000/v1/health\": dial tcp: connect: connection refused",
+                "updated_at": iso_ms(check_evaluated(machine)),
             }
         ]
     else:
-        out["checks"] = []
+        out["checks"] = [
+            {
+                "name": "steel_health",
+                "status": "warning",
+                "output": "the machine hasn't started",
+                "updated_at": machine["updated_at"],
+            }
+        ]
+    out["events"] = [dict(e) for e in machine["_events"]]
     return out
 
 
@@ -362,6 +403,8 @@ async def create(request: web.Request) -> web.Response:
         "_vanished": False,
         "_timing": {},
         "_ready_at": None,
+        "_events": [],
+        "_health_changed": None,
     }
     config.setdefault("metadata", {})
     store.machines[machine_id] = machine
@@ -565,6 +608,7 @@ async def set_health(request: web.Request) -> web.Response:
     if machine is None:
         return err(404, "no such machine")
     machine["_health"] = (await request.json())["status"]
+    machine["_health_changed"] = time.time()
     return web.json_response(fake_view(machine))
 
 
@@ -618,6 +662,9 @@ async def plant(request: web.Request) -> web.Response:
         "_timing": {},
         # A planted machine has been running for a while: booted.
         "_ready_at": time.time() if state == "started" else None,
+        "_events": [{"type": "start", "status": "started", "timestamp": int(created.timestamp() * 1000)}]
+        if state == "started" else [],
+        "_health_changed": None,
     }
     store.notify()
     return web.json_response(fake_view(store.machines[machine_id]))
@@ -679,9 +726,7 @@ async def flycast(request: web.Request) -> web.Response:
     """Whether Fly's proxy would deliver a request pinned to this machine,
     and whether its browser would answer: ``browser_ready`` (booted) and
     ``healthy`` (what its /v1/health answers). The fake browser asks this
-    for pinned requests and, ignoring ``routable``, for the control plane's
-    direct health probes (the private address bypasses the proxy and the
-    cordon)."""
+    for every pinned request."""
     machine = find(request.match_info["id"])
     if machine is None:
         return web.json_response({"routable": False, "reason": "no such machine",

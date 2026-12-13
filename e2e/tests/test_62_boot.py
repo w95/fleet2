@@ -5,8 +5,9 @@ health check 25 to 30 seconds later, and Fly's ``steel_health`` check reads
 ``FAKEFLY_BROWSER_BOOT_SECONDS``; longer per machine through ``timing``).
 
 * No machine is destroyed as ``health_check_failed`` while it boots: the
-  replenisher makes a machine hot only once its browser answers, and the
-  dead watcher gives a hot or assigned machine a boot grace.
+  replenisher makes a machine hot only once Fly's check on it passes (read
+  through the Machines API), and the dead watcher gives a machine a boot
+  grace from Fly's last start.
 * A session created through a cold start answers a WebSocket at once.
 * A browser that never answers is never handed out, and the machine is
   replaced."""
@@ -61,6 +62,11 @@ def test_no_machine_is_destroyed_as_unhealthy_while_it_boots(settled, control, d
         # Hot only once its browser answered: not when Fly said started.
         assert view["browser_ready"] is True
         assert hot_at >= view["ready_at"] - 0.5, (hot_at, view["ready_at"])
+        # Hot only once Fly's check passed (FAKEFLY_CHECK_LAG_SECONDS, 2s,
+        # after the browser answered), read with its start event.
+        assert hot_at >= view["ready_at"] + 2 - 0.5, (hot_at, view["ready_at"])
+        assert view["checks"][0]["status"] == "passing"
+        assert any(e["status"] == "started" for e in view["events"])
         started_at = max(t for t, state in view["history"] if state == "started")
         assert hot_at - started_at >= 19, "made hot before the browser's 20-second boot"
 

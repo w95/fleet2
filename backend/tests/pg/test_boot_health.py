@@ -17,48 +17,59 @@ machine boots and again once it is assigned.
 
 from unittest.mock import AsyncMock, MagicMock
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from app.db.models import Machine, Session
 from app.services.pool_manager import PoolManager
 from app.services.proxy_service import ProxyService
 from app.workers import dead_watcher, replenisher
 from tests.pg.helpers import make_machine
-from tests.worker_support import ago, boot_browser, fly, flow_service
+from app.workers.phases import steel_health_status
+from tests.worker_support import boot_browser, fly, flow_service
 
 
 class BootingFly:
-    """``flow_service`` with a browser that boots over ``probes`` probes,
-    a Fly list and read that report the steel_health check critical until
-    the browser answers, and a record of the pooled connections checked out
-    at each probe. ``during_boot`` runs at each failing probe."""
+    """``flow_service`` with a browser that boots over ``probes`` reads
+    (``boot_browser``: Fly's check critical until then, with the start
+    event), the Fly list answering what a read answers, and a record of the
+    pooled connections checked out at each read of a started machine.
+    ``during_boot`` runs at each read that sees the check critical."""
 
     def __init__(self, engine, probes: int) -> None:
         self.engine = engine
         self.svc = boot_browser(flow_service(), probes)
         self.checked_out: list[int] = []
         self.during_boot = None
+        self.override = None  # a fixed answer for every read, once set
         self.answered = False
-        answer = self.svc.browser_healthy.side_effect
+        self._watching = False
+        answer = self.svc.find_machine.side_effect
 
-        async def probe(machine_id, ip):
-            self.checked_out.append(engine.pool.checkedout())
-            healthy = await answer(machine_id, ip)
-            if healthy:
+        async def find(machine_id):
+            if self.override is not None:
+                return self.override
+            found = await answer(machine_id)
+            if self._watching:
+                return found
+            status = steel_health_status(found)
+            if status in ("critical", "passing") and found.get("events"):
+                self.checked_out.append(engine.pool.checkedout())
+            if status == "passing":
                 self.answered = True
-            elif self.during_boot is not None:
-                await self.during_boot(machine_id)
-            return healthy
+            elif status == "critical" and self.during_boot is not None:
+                self._watching = True
+                try:
+                    await self.during_boot(machine_id)
+                finally:
+                    self._watching = False
+            return found
 
-        self.svc.browser_healthy.side_effect = probe
+        self.svc.find_machine = AsyncMock(side_effect=find)
 
-        def entry(machine_id):
-            # Critical until the browser answers, then for this test still
-            # critical: the check lags (Fly evaluates it every 10s).
-            return fly(machine_id, "started", critical=True, private_ip="fdaa::1")
+        async def listed():
+            return [await self.svc.find_machine("m1")]
 
-        self.svc.list_machines = AsyncMock(side_effect=lambda: [entry("m1")])
-        self.svc.find_machine = AsyncMock(side_effect=entry)
+        self.svc.list_machines = AsyncMock(side_effect=listed)
 
 
 async def _pool(pg_sessions, machine_id):
@@ -90,25 +101,24 @@ async def test_a_cold_start_session_survives_its_machines_booting_check(
 
     view = await pm.create_session(ttl=600, api_key="k")
 
-    assert watcher_saw == ["starting"] * 3
+    # (The watcher's own reads count towards the fake's boot too.)
+    assert watcher_saw and set(watcher_saw) == {"starting"}
     assert booting.answered
     assert await _pool(pg_sessions, "m1") == "assigned"
-    # The pass right after the assignment, Fly's check still critical (it
-    # lags the browser): the session survives.
+    # Nothing was checked out while the flow waited for the check.
+    assert set(booting.checked_out) == {0}
+    # The pass right after the assignment, Fly's check critical again (it
+    # lags, or turned): Fly started the machine two seconds ago, so the
+    # session survives.
+    booting.override = fly("m1", "started", critical=True, started_ago=2)
     await dead_watcher.run_once(booting.svc, pg_sessions)
     assert await _pool(pg_sessions, "m1") == "assigned"
     assert await _session(pg_sessions, view["id"]) == ("live", None)
-    # Nothing was checked out while the flow waited for the browser.
-    assert set(booting.checked_out) == {0}
 
-    # Past the boot grace, the same critical check ends it.
-    async with pg_sessions() as db:
-        await db.execute(
-            update(Machine)
-            .where(Machine.id == "m1")
-            .values(state_changed_at=ago(dead_watcher.BOOT_GRACE_SECONDS + 1))
-        )
-        await db.commit()
+    # Fly's last start past the boot grace, the check still critical: ended.
+    booting.override = fly(
+        "m1", "started", critical=True, started_ago=dead_watcher.BOOT_GRACE_SECONDS + 1
+    )
     await dead_watcher.run_once(booting.svc, pg_sessions)
     assert await _pool(pg_sessions, "m1") == "destroy_queue"
     assert await _session(pg_sessions, view["id"]) == ("lost", "health_check_failed")
@@ -129,7 +139,47 @@ async def test_a_warmed_machine_survives_its_booting_check(pg_engine, pg_session
 
     assert await replenisher.warm_up(pg_sessions, booting.svc) == replenisher.WARMED
 
-    assert watcher_saw == ["starting"] * 2
+    assert watcher_saw and set(watcher_saw) == {"starting"}
+    assert set(booting.checked_out) == {0}
+    booting.override = fly("m1", "started", critical=True, started_ago=5)
     await dead_watcher.run_once(booting.svc, pg_sessions)
     assert await _pool(pg_sessions, "m1") == "hot"
-    assert set(booting.checked_out) == {0}
+
+
+async def test_warm_ups_run_together(pg_engine, pg_sessions, pg_seed, monkeypatch):
+    """Three cold machines, a warm minimum of three: the replenisher sends
+    the three starts, then the three wait for their checks at once. A read
+    may see one connection checked out, a sibling's claim or commit (no
+    flow holds one during its own reads: the single-flow tests above)."""
+    from app.db.models import PoolConfig
+
+    monkeypatch.setattr(replenisher, "RATE_LIMIT_SECONDS", 0)
+    async with pg_sessions() as db:
+        config = await db.get(PoolConfig, 1)
+        config.desired_pool_size, config.warm_pool_min, config.max_burst_size = 3, 3, 5
+        await db.commit()
+    await pg_seed(*(make_machine(f"c{i}", pool="cold") for i in range(3)))
+    svc = boot_browser(flow_service(), 3)
+    answer = svc.find_machine.side_effect
+    waiting: set[str] = set()
+    most = 0
+    checked_out: list[int] = []
+
+    async def find(machine_id):
+        nonlocal most
+        checked_out.append(pg_engine.pool.checkedout())
+        found = await answer(machine_id)
+        if steel_health_status(found) == "critical":
+            waiting.add(machine_id)
+        else:
+            waiting.discard(machine_id)
+        most = max(most, len(waiting))
+        return found
+
+    svc.find_machine = AsyncMock(side_effect=find)
+
+    await replenisher.run_once(svc, pg_sessions)
+
+    assert {await _pool(pg_sessions, f"c{i}") for i in range(3)} == {"hot"}
+    assert most == 3
+    assert max(checked_out) <= 1

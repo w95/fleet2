@@ -711,14 +711,6 @@ async def read_machine_state(
     return (row.pool, row.generation) if row else None
 
 
-async def read_machine_ip(db: AsyncSession, machine_id: str) -> str | None:
-    """The private address a machine's row holds, without locking it. None
-    when there is no such row; may be empty when Fly gave none."""
-    return (
-        await db.execute(select(Machine.ip).where(Machine.id == machine_id))
-    ).scalar_one_or_none()
-
-
 async def wait_for_machine_writers(db: AsyncSession, machine_id: str) -> None:
     """Return once no other transaction holds the machine's row for a write
     (``FOR SHARE``, under the transaction's lock timeout). Every transaction

@@ -616,7 +616,7 @@ async def test_a_stalled_holder_makes_no_further_fly_call(
 # it short of calls it would otherwise make.
 UNSTALLED = [
     pytest.param("replenisher", setup_create, FULL_CREATION, {"m_new": "cold"}, id="create"),
-    pytest.param("replenisher", setup_warm, ["start_machine", "wait_for_state", "browser_healthy"],
+    pytest.param("replenisher", setup_warm, ["start_machine", "wait_for_state", "find_machine"],
                  {"m1": "hot"}, id="warm"),
     pytest.param("ttl_enforcer", setup_ttl, ["cordon", "stop_machine", "find_machine"],
                  {"m1": "cold"}, id="ttl"),
@@ -852,7 +852,7 @@ async def test_a_non_leader_creates_extends_and_releases_a_session(
     assert await states_of(pg_sessions) == {"m1": "cold"}
     # A cold path starts its machine; a hot one reads it from Fly once.
     start = (
-        ["start_machine", "wait_for_state", "browser_healthy"]
+        ["start_machine", "wait_for_state", "find_machine"]
         if path == "cold"
         else ["find_machine"]
     )
@@ -878,7 +878,7 @@ async def test_a_non_leader_serves_the_admin_actions_and_pool_stop(
     assert await states_of(pg_sessions) == {"m_hot": "cold", "m_cold": "hot"}
     assert api.rec.names == [
         "cordon", "stop_machine", "find_machine", "start_machine", "wait_for_state",
-        "browser_healthy",
+        "find_machine",
     ]
     assert set(api.checks) == {None}
 
@@ -950,11 +950,6 @@ class Process:
         method("uncordon", lambda *a: None)
         method("set_metadata", lambda *a: None)
         method("update_machine", lambda *a, **k: None)
-        # The browser of a machine started through this client answers.
-        method(
-            "browser_healthy",
-            lambda machine_id, ip: shared.machines.get(machine_id, {}).get("state") == "started",
-        )
 
     def made(self, call_name: str) -> int:
         return sum(1 for n, _ in self.calls if n == call_name)

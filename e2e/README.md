@@ -48,14 +48,19 @@ delete. State changes are asynchronous: a boot takes 0.5 to 2 seconds
 (`created`/`stopped` → `starting` → `started`), a stop 1 to 3 (`stopping` →
 `stopped`), a delete 0.2 to 0.5 (`destroying` → `destroyed`).
 
-The browser boots after that, as on real Fly (observed on the first deploy:
-`started` about a second after the start, Steel answering `/v1/health` 25 to
-30 seconds later, the `steel_health` check `critical` meanwhile): a started
+The browser boots after that, as on real Fly (observed on the deploys of 13
+December 2026: `started` about a second after the start request, the
+`steel_health` check `critical` during the boot and `passing` about 7 seconds
+after the start event, Fly evaluating it every 10 seconds): a started
 machine's browser answers `FAKEFLY_BROWSER_BOOT_SECONDS` (3 to 5 here) after
-`started`. Until then the fake browser answers neither the control plane's
-direct health probe (`X-Fleet-Machine-Id`, 503) nor any request the proxy
-pins to the machine (502), and the machine's check reads `critical`, for
-`FAKEFLY_CHECK_LAG_SECONDS` (2) more as Fly's check lags its interval.
+`started`. Until then the fake browser answers no request the proxy pins to
+the machine (502), and the machine's check reads `critical`, for
+`FAKEFLY_CHECK_LAG_SECONDS` (2) more as Fly's check lags its interval. Reads
+carry the check and the events in the shape real Fly gives: `checks` as
+`[{name, status, output, updated_at}]` (`warning`, "the machine hasn't
+started", on a machine that is not started) and `events` with `start` /
+`starting` and `started` timestamps in milliseconds, newest first; the
+control plane's health gate reads exactly these.
 `timing` sets one machine's browser boot (`{"browser": [low, high]}`, or
 `"never"`), from its next start. Every call needs
 the token and the browser app's name. It also answers for Fly's proxy: the
@@ -87,13 +92,15 @@ What it assumes about real Fly where the code's assumptions are not verified
   nothing; start of a stopping machine answers 412.
 - Metadata writes answer 204; cordon and uncordon 200.
 - A machine's stop closes its connections; a cordon does not.
-- `private_ip` is IPv4 (Fly gives 6PN IPv6 addresses), and is the fake
-  browser's for every machine: the control plane's direct health probe names
-  its machine in `X-Fleet-Machine-Id`, and it bypasses the proxy and the
-  cordon as a 6PN request does.
+- `private_ip` is IPv4 (Fly gives 6PN IPv6 addresses). Nothing in the
+  control plane uses it: Steel listens on IPv4 only, so on real Fly its 6PN
+  address refuses the connection.
+- The list carries `checks` and `events` as a read by ID does (only the read
+  by ID was captured on real Fly; the watcher reads by ID before acting).
 
-Observed on real Fly, no longer assumed: the browser's boot after `started`
-and the `critical` check during it (see above).
+Observed on real Fly, no longer assumed: the browser's boot after `started`,
+the check's shape, its `critical` during the boot and `passing` about 7
+seconds after the start, and `warning` on a stopped machine (see above).
 
 ## What it covers
 
