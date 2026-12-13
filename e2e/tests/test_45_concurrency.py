@@ -61,4 +61,4 @@ def test_pool_stop_racing_allocations_leaves_nothing_live(settled, control, db, 
                    what="every machine destroyed")
     finally:
         assert control.post("/api/ui/pool/start", ADMIN).status_code == 200
-    wait_settled(db, fly, timeout=90)
+    wait_settled(db, fly, timeout=100)

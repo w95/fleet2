@@ -166,13 +166,15 @@ async def test_the_helpers_call_fly_with_no_check_or_while_leading(factory, chec
 
     assert await phases.claimed_call(factory, claim, call, **kwargs)
     assert await phases.fly_phase(factory, "m1", claim.state, claim.generation, call, **kwargs)
-    assert await phases.start_and_wait(factory, svc, claim, **kwargs)
+    starter = flow_service()  # its browser is ready once started
+    assert await phases.start_and_wait(factory, starter, claim, **kwargs)
     assert (await phases.poll_until_stopped(svc, "m1", 5, **kwargs)).outcome == phases.STOPPED
     assert await phases.confirm(svc, "m1", **kwargs) == {"id": "m1", "state": "stopped"}
 
     assert call.await_count == 2
-    svc.start_machine.assert_awaited_once_with("m1")
-    svc.wait_for_state.assert_awaited_once()
+    starter.start_machine.assert_awaited_once_with("m1")
+    starter.wait_for_state.assert_awaited_once()
+    starter.browser_ready.assert_awaited_once_with("m1")  # the readiness probe
     assert svc.find_machine.await_count == 2
 
 

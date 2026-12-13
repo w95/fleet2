@@ -1,7 +1,8 @@
 """A control-plane instance killed in the middle of its work: a worker's
 warm-up waiting on a start, and a release waiting for its machine to stop.
 The rows left in flight are recovered by the dead watcher (whichever
-instance leads next) once their 90-second deadline has passed."""
+instance leads next) once their deadline has passed (90 seconds for
+stopping, 150 for starting)."""
 
 import threading
 import time
@@ -13,9 +14,10 @@ from harness import CONTROL, CONTROL2, KEY_A, Control, holder_service, ip_of, wa
 
 pytestmark = pytest.mark.disruptive
 
-# Lease expiry and takeover (about 45 seconds) overlap the 90-second
-# deadline; then one dead-watcher pass, the stop, and the next warm-up.
-RECOVERY_BOUND = 90 + 15 + 15 + 30
+# Lease expiry and takeover (about 45 seconds) overlap the 150-second
+# deadline of the starting row; then one dead-watcher pass, the stop, and the
+# next warm-up (its browser booting for a few seconds).
+RECOVERY_BOUND = 150 + 15 + 15 + 30
 
 
 def test_rows_in_flight_are_recovered_after_a_crash(settled, docker, db, fly):

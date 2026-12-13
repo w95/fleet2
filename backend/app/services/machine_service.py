@@ -11,6 +11,50 @@ logger = logging.getLogger(__name__)
 # Seconds Fly waits after SIGTERM before it kills a stopping machine.
 DEFAULT_STOP_KILL_TIMEOUT = 10
 
+# Fly's ``steel_health`` check on every browser machine (``create_machine``):
+# how often Fly evaluates it, how long one evaluation may take, and how long
+# after a start Fly holds off. Real Fly reported it ``critical`` while the
+# browser booted, grace period or not, ``passing`` about 7 seconds after the
+# start, and ``warning`` ("the machine hasn't started") on a stopped machine.
+# It is liveness only: Steel answers /v1/health before it launches Chromium,
+# so starts wait for ``browser_ready`` instead. The dead watcher's boot grace
+# (``phases.BOOT_GRACE_SECONDS``) is built from these. Changing them affects
+# only machines created afterwards.
+STEEL_HEALTH_INTERVAL_SECONDS = 10
+STEEL_HEALTH_TIMEOUT_SECONDS = 5
+STEEL_HEALTH_GRACE_SECONDS = 30
+
+# The readiness probe a start waits for (``browser_ready``): run inside the
+# machine through Fly's Machines exec API, it makes the very request a
+# session's WebSocket makes, an upgrade against Steel on 127.0.0.1:3000, and
+# prints READY (exit 0) once Steel answers 101. Before Steel listens it
+# prints ``ERR ECONNREFUSED`` (exit 4); while Steel is up but Chromium is not,
+# ``ERR ECONNRESET`` (exit 4); seen on real Fly, READY came 25 to 28 seconds
+# after the boot. It needs no network path from the control plane, ignores
+# the cordon, and runs no script in any page. ``node`` is there: the Steel
+# image is a Node application. The key is RFC 6455's sample nonce.
+READY_PROBE_SCRIPT = (
+    'const h=require("http");const q=h.request({host:"127.0.0.1",port:3000,path:"/",'
+    'timeout:3000,headers:{Connection:"Upgrade",Upgrade:"websocket",'
+    '"Sec-WebSocket-Version":"13","Sec-WebSocket-Key":"dGhlIHNhbXBsZSBub25jZQ=="}});'
+    'q.on("upgrade",(r,s)=>{s.destroy();console.log("READY");process.exit(0)});'
+    'q.on("response",r=>{console.log("HTTP",r.statusCode);process.exit(3)});'
+    'q.on("error",e=>{console.log("ERR",e.code);process.exit(4)});'
+    'q.on("timeout",()=>{console.log("TIMEOUT");process.exit(5)});q.end()'
+)
+READY_PROBE_COMMAND = ["node", "-e", READY_PROBE_SCRIPT]
+
+# The exec's own timeout (Fly answers 408 ``deadline_exceeded`` past it), and
+# the HTTP client's around the call.
+READY_EXEC_TIMEOUT_SECONDS = 5
+READY_EXEC_HTTP_SECONDS = READY_EXEC_TIMEOUT_SECONDS + 3
+
+
+class ReadinessUnknown(Exception):
+    """The readiness probe's exec call did not answer the question (another
+    status, a body in another shape): it says nothing about the browser, so
+    no machine may be judged on it."""
+
 
 class FlyResponseError(Exception):
     """Fly answered with a success status but a body that is not what the
@@ -108,9 +152,9 @@ class MachineService:
                         "port": settings.steel_port,
                         "method": "GET",
                         "path": "/v1/health",
-                        "interval": "10s",
-                        "timeout": "5s",
-                        "grace_period": "30s",
+                        "interval": f"{STEEL_HEALTH_INTERVAL_SECONDS}s",
+                        "timeout": f"{STEEL_HEALTH_TIMEOUT_SECONDS}s",
+                        "grace_period": f"{STEEL_HEALTH_GRACE_SECONDS}s",
                     }
                 },
             },
@@ -272,6 +316,60 @@ class MachineService:
             return True
         except (httpx.TimeoutException, httpx.HTTPStatusError):
             return False
+
+    async def exec_command(self, machine_id: str, command: list[str], timeout: int) -> httpx.Response:
+        """Run ``command`` inside a machine (Fly's Machines exec API) and
+        answer Fly's response as it is: 200 with ``stdout``, ``stderr``,
+        ``exit_code`` and ``exit_signal`` once the command ends; 408
+        ``deadline_exceeded`` when it runs past ``timeout`` seconds."""
+        return await self.client.post(
+            self._url(f"machines/{machine_id}/exec"),
+            json={"command": command, "timeout": timeout},
+            headers=self._headers(),
+            timeout=float(READY_EXEC_HTTP_SECONDS),
+        )
+
+    async def browser_ready(self, machine_id: str) -> bool:
+        """Whether a session's WebSocket would work on this machine now, by
+        the readiness probe (``READY_PROBE_COMMAND``) run inside it. Three
+        answers:
+
+        * True, ready: 200 with an integer exit code of 0 and ``READY`` on
+          stdout.
+        * False, not ready: 200 with an integer non-zero exit code (Steel or
+          Chromium not up: the probe ran and said so), or 408 (the probe ran
+          past its own timeout).
+        * ``ReadinessUnknown`` raised: anything else (another status such as
+          500, 429, 401 or 412, or a body in another shape, an exit code of 0
+          without ``READY`` included). Fly did not answer the question, so it
+          says nothing about the browser. A transport error raises too.
+        """
+        resp = await self.exec_command(
+            machine_id, READY_PROBE_COMMAND, READY_EXEC_TIMEOUT_SECONDS
+        )
+        if resp.status_code == 408:
+            return False
+        if resp.status_code != 200:
+            raise ReadinessUnknown(
+                f"exec on machine {machine_id} answered {resp.status_code}"
+            )
+        try:
+            body = resp.json()
+        except ValueError as e:
+            raise ReadinessUnknown(f"exec on machine {machine_id} answered no JSON") from e
+        exit_code = body.get("exit_code") if isinstance(body, dict) else None
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+            raise ReadinessUnknown(
+                f"exec on machine {machine_id} answered a body without an exit code"
+            )
+        if exit_code != 0:
+            return False
+        stdout = body.get("stdout")
+        if isinstance(stdout, str) and stdout.strip() == "READY":
+            return True
+        raise ReadinessUnknown(
+            f"exec on machine {machine_id} exited 0 without READY ({stdout!r})"
+        )
 
     async def set_metadata(
         self, machine_id: str, key: str, value: str

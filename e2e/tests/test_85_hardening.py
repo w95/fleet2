@@ -1,6 +1,7 @@
 """HSTS on the control plane's responses, and every application container
 running as the unprivileged user its image declares (uid 10001)."""
 
+import time
 import pytest
 
 from harness import ADMIN, HSTS, INTERNAL, KEY_A
@@ -50,10 +51,19 @@ def test_running_containers_are_not_root(docker, service):
         pytest.skip(f"{service} is not running")
     info = docker.inspect(service)
     assert info["Config"]["User"] == "10001:10001"
-    uids = proc_uids(docker, service)
-    assert uids, "no process read"
-    # The exec'd grep runs as the image's user too.
-    assert uids == {10001}, uids
+    # The exec'd grep runs as the image's user too. A process Docker has just
+    # started for a healthcheck or an exec is root for an instant, before it
+    # switches to the image's user, and one sample can catch it. Anything
+    # that really runs as root is there in every sample.
+    samples = []
+    for _ in range(5):
+        uids = proc_uids(docker, service)
+        assert uids, "no process read"
+        samples.append(uids)
+        if uids == {10001}:
+            break
+        time.sleep(0.5)
+    assert samples[-1] == {10001}, samples
 
 
 def test_the_release_command_ran_as_the_image_user(docker):

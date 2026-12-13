@@ -31,9 +31,28 @@ machine with a state skips it for the pass.
 Rules every repair follows:
 
 * **Deadline.** Rows in an in-flight state (``states.IN_FLIGHT``) belong to
-  whoever moved them there until ``state_changed_at`` is
-  ``DEADLINE_SECONDS`` old; a null ``state_changed_at`` counts as old.
-  Stable states are handled at once.
+  whoever moved them there until ``state_changed_at`` is as old as the
+  state's deadline (``phases.deadline_for``: ``STARTING_DEADLINE_SECONDS``
+  for ``starting``, which covers the browser's boot, ``DEADLINE_SECONDS``
+  for the others); a null ``state_changed_at`` counts as old. Stable states
+  are handled at once, with one exception:
+* **Boot grace.** A critical health check on a ``hot`` or ``assigned``
+  machine counts only once Fly last started the machine
+  ``BOOT_GRACE_SECONDS`` ago, by Fly's ``start``/``started`` event; only
+  when Fly's answer has no such event, once the row has been in its state
+  that long (a null ``state_changed_at`` counts as old). A ``starting`` row
+  past its deadline that Fly reports started: ``steel_health`` critical
+  past the same grace → ``destroy_queue`` (``start_unhealthy``); critical
+  inside it → left for the next pass; otherwise readiness probes decide
+  (``_confirm_ready``): ready → ``hot``, not ready on two probes →
+  ``destroy_queue`` (``start_not_ready``), a probe that cannot be judged →
+  skipped for the pass, until ``PROBE_UNAVAILABLE_EXTRA_SECONDS`` past the
+  deadline, when ``steel_health`` alone decides. Fly
+  reports the check critical while the browser boots, and for up to one
+  evaluation after it answers. Starts already wait for that check to pass
+  before making a machine ``hot`` or ``assigned``; the grace is the second line of
+  defence, for a machine that reached those states another way (a
+  ``starting`` row this watcher reconciles) or whose check lags.
 * **Confirm before acting.** A repair is decided from a fresh read of the
   machine by ID, never from the list alone. A read that fails skips the
   machine for this pass; a 404 means gone.
@@ -97,13 +116,16 @@ from app.db.operations import (
 from app.services.machine_service import MachineService
 from app.workers.cycles import DEAD_WATCHER, worker_cycles
 from app.workers.phases import (
-    DEADLINE_SECONDS,
+    BOOT_GRACE_SECONDS,
+    BROWSER_HEALTH_PROBE_SECONDS,
     LeaderCheck,
     Leadership,
     NotLeader,
     SessionFactory,
     confirm,
+    deadline_for,
     fly_phase,
+    last_start,
     require_leader,
     run_bounded,
 )
@@ -112,8 +134,11 @@ logger = logging.getLogger(__name__)
 
 INTERVAL_SECONDS = 15
 
-# DEADLINE_SECONDS (imported from phases): how long a row may stay in an
-# in-flight state before the watcher takes it over.
+# ``phases.deadline_for``: how long a row may stay in an in-flight state
+# before the watcher takes it over.
+
+# BOOT_GRACE_SECONDS (from phases, 75s): how long after a machine's last
+# start on Fly a critical health check is not held against it.
 
 # How long a machine may stay stopping in total, across resent stops, before
 # it is queued for destroy instead.
@@ -168,7 +193,27 @@ def past_deadline(snapshot: MachineSnapshot, now: datetime) -> bool:
     ``now`` and ``state_changed_at`` both come from the database clock."""
     if snapshot.state_changed_at is None:
         return True
-    return (now - snapshot.state_changed_at).total_seconds() >= DEADLINE_SECONDS
+    return (now - snapshot.state_changed_at).total_seconds() >= deadline_for(snapshot.pool)
+
+
+def past_boot_grace(snapshot: MachineSnapshot, fly: dict | None, now: datetime) -> bool:
+    """Whether a machine was last started long enough ago
+    (``BOOT_GRACE_SECONDS``) that a critical health check counts.
+
+    Timed from Fly's latest ``start``/``started`` event in ``fly`` (Fly's
+    clock, against the database clock ``now``): an assignment changes the
+    row, not the machine, so a machine hot for an hour whose browser has
+    just died gets no fresh grace when a session takes it. Only when Fly's
+    answer carries no such event does it fall back to the row's
+    ``state_changed_at``; a null one counts as old, as for the deadline."""
+    started = last_start(fly)
+    if started is not None:
+        since = datetime.fromtimestamp(started, timezone.utc).replace(tzinfo=None)
+    elif snapshot.state_changed_at is not None:
+        since = snapshot.state_changed_at
+    else:
+        return True
+    return (now - since).total_seconds() >= BOOT_GRACE_SECONDS
 
 
 def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
@@ -182,8 +227,8 @@ def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
 
 
 def _health_critical(fly: dict) -> bool:
-    """Whether Fly reports a critical health check. Checks in a shape Fly
-    does not document say nothing, so they never count as critical."""
+    """Whether Fly reports any critical health check (``steel_health``). Checks in a shape Fly does not document say nothing, so
+    they never count as critical."""
     checks = fly.get("checks")
     if not isinstance(checks, list):
         return False
@@ -234,6 +279,21 @@ def decide(
         if gone:
             return lost()
         if fly_state == "started":
+            if _health_critical(fly) and not past_boot_grace(snapshot, fly, now):
+                # Fly started it again only just (a start sent late): its
+                # check may still lag. Left for the next pass.
+                return None
+            if _health_critical(fly):
+                # The browser has had longer than a boot since Fly last
+                # started it: a start that gave up waiting for it, or one cut
+                # off. Not hot: a hot machine is handed out.
+                return Repair(
+                    MOVE,
+                    "start_unhealthy",
+                    to_state=states.DESTROY_QUEUE,
+                    event="machine_unhealthy",
+                    details="started, health checks critical past the start deadline",
+                )
             return reconciled(states.HOT)
         if fly_state == "stopped":
             return reconciled(states.COLD)
@@ -316,7 +376,7 @@ def decide(
             return reconciled(states.COLD)
         if fly_state == "stopping":
             return reconciled(states.STOPPING)
-        if _health_critical(fly):
+        if _health_critical(fly) and past_boot_grace(snapshot, fly, now):
             return Repair(
                 MOVE,
                 "health_check_failed",
@@ -341,7 +401,7 @@ def decide(
                 event="machine_unexpected_state",
                 details=f"expected=assigned, actual={fly_state}",
             )
-        if _health_critical(fly):
+        if _health_critical(fly) and past_boot_grace(snapshot, fly, now):
             return Repair(
                 MOVE,
                 "health_check_failed",
@@ -503,6 +563,15 @@ def nominated(snapshot: MachineSnapshot, listed: dict | None, now: datetime) -> 
         return False
     if listed is not None and not _usable_state(listed):
         return True
+    if (
+        snapshot.pool in (states.HOT, states.ASSIGNED)
+        and listed is not None
+        and _health_critical(listed)
+        and last_start(listed) is None
+    ):
+        # The list may leave out events; only a read by ID can time the
+        # grace from Fly's last start.
+        return True
     return decide(snapshot, listed, now) is not None
 
 
@@ -535,6 +604,22 @@ async def reconcile(
         )
         return False
     repair = decide(snapshot, fresh, now)
+    if (
+        repair is not None
+        and snapshot.pool == states.STARTING
+        and repair.action == MOVE
+        and repair.to_state == states.HOT
+    ):
+        # Fly says started and steel_health is not critical, but Steel
+        # answers /v1/health before Chromium is up: hot only if the
+        # browser takes a WebSocket now (one probe).
+        repair = await _confirm_ready(machine_svc, snapshot, repair, now, is_leader)
+        if repair == _SKIPPED:
+            logger.warning(
+                f"Machine {snapshot.id}: starting past its deadline and started on "
+                f"Fly, but its readiness could not be probed; skipped this pass"
+            )
+            return False
     if repair is None:
         logger.info(
             f"Machine {snapshot.id}: the list was stale "
@@ -544,6 +629,94 @@ async def reconcile(
         return False
     return await apply_repair(
         session_factory, machine_svc, snapshot, repair, is_leader=is_leader
+    )
+
+
+# Two readiness probes, this far apart, must both answer not ready before a
+# ``starting`` row past its deadline is queued for destroy as not ready: a
+# browser that was just coming up is given a second look.
+READY_RECHECK_PAUSE_SECONDS = 3.0
+
+# A ``starting`` row the readiness probe cannot judge (exec unavailable) is
+# skipped pass after pass, counted as warm and billed. Once it has been
+# ``starting`` this much longer than its deadline (300s in all), it is
+# decided on ``steel_health`` alone: passing → ``hot`` (``decide`` already
+# sends a critical one past the grace to ``start_unhealthy``).
+PROBE_UNAVAILABLE_EXTRA_SECONDS = 150
+
+# What ``_confirm_ready`` found when it cannot judge the row.
+_SKIPPED = "skipped"
+
+
+def _probe_unavailable_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
+    """Whether the row has been ``starting`` past its deadline plus
+    ``PROBE_UNAVAILABLE_EXTRA_SECONDS``. A null ``state_changed_at`` counts
+    as old."""
+    if snapshot.state_changed_at is None:
+        return True
+    age = (now - snapshot.state_changed_at).total_seconds()
+    return age >= deadline_for(snapshot.pool) + PROBE_UNAVAILABLE_EXTRA_SECONDS
+
+
+async def _probe_once(
+    machine_svc: MachineService, machine_id: str, is_leader: LeaderCheck | None
+) -> bool | None:
+    """One readiness probe, bounded and gated on leadership: True ready,
+    False not ready, None when it could not be judged (``ReadinessUnknown``,
+    a transport error, running out of time). ``NotLeader`` propagates."""
+    require_leader(is_leader)
+    try:
+        async with asyncio.timeout(BROWSER_HEALTH_PROBE_SECONDS):
+            return await machine_svc.browser_ready(machine_id)
+    except Exception as e:
+        logger.warning(f"Readiness probe of machine {machine_id} could not be judged: {e!r}")
+        return None
+
+
+async def _confirm_ready(
+    machine_svc: MachineService,
+    snapshot: MachineSnapshot,
+    repair: Repair,
+    now: datetime,
+    is_leader: LeaderCheck | None,
+) -> Repair | str:
+    """For a ``starting`` row past its deadline about to be made ``hot``:
+    readiness probes (``MachineService.browser_ready``), each bounded by
+    ``phases.BROWSER_HEALTH_PROBE_SECONDS`` and gated on leadership.
+
+    Ready → the repair stands (``hot``). Not ready → probed once more after
+    ``READY_RECHECK_PAUSE_SECONDS``; not ready both times →
+    ``destroy_queue`` (``start_not_ready``), ready the second time →
+    ``hot``. A probe that cannot be judged (Fly did not answer the
+    question) says nothing: ``_SKIPPED``, the row is left for the next pass,
+    unless it has been ``starting`` past its deadline plus
+    ``PROBE_UNAVAILABLE_EXTRA_SECONDS``, when it is decided on
+    ``steel_health`` alone and the repair stands."""
+    for attempt in (1, 2):
+        if attempt == 2:
+            await asyncio.sleep(READY_RECHECK_PAUSE_SECONDS)
+        ready = await _probe_once(machine_svc, snapshot.id, is_leader)
+        if ready is True:
+            return repair
+        if ready is None:
+            if _probe_unavailable_too_long(snapshot, now):
+                logger.warning(
+                    f"Machine {snapshot.id}: the readiness probe is unavailable and "
+                    f"the row has been starting over "
+                    f"{deadline_for(snapshot.pool) + PROBE_UNAVAILABLE_EXTRA_SECONDS}s; "
+                    f"deciding on steel_health alone (not critical): hot"
+                )
+                return repair
+            return _SKIPPED
+    return Repair(
+        MOVE,
+        "start_not_ready",
+        to_state=states.DESTROY_QUEUE,
+        event="machine_unhealthy",
+        details=(
+            "started past the start deadline, browser not taking a WebSocket "
+            "on two probes"
+        ),
     )
 
 

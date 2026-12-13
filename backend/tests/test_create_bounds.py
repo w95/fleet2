@@ -78,16 +78,24 @@ async def test_the_deadline_is_built_from_the_phase_budgets():
         + phases.START_REQUEST_SECONDS
         + phases.START_WAIT_SECONDS
         + phases._WAIT_CLIENT_SLACK_SECONDS
+        + phases.BROWSER_HEALTH_SECONDS  # the browser's boot
         + ops.LOCK_TIMEOUT_SECONDS
     )
     one_hot_attempt = (
         ops.LOCK_TIMEOUT_SECONDS + pool_manager.HOT_CHECK_SECONDS + ops.LOCK_TIMEOUT_SECONDS
     )
     assert pool_manager.HOT_ATTEMPT_SECONDS == one_hot_attempt == 15
-    assert pool_manager.COLD_ATTEMPT_SECONDS == one_cold_start == 75
+    assert pool_manager.COLD_ATTEMPT_SECONDS == one_cold_start == 135
     assert pool_manager.CREATE_DEADLINE_SECONDS == (
         2 * one_hot_attempt + one_cold_start + pool_manager.REGISTRATION_SECONDS
-    ) == 115
+    ) == 175
+    # The health wait has real margin over the boot seen on real Fly (25 to
+    # 30 seconds), and the whole start fits in the starting deadline.
+    assert phases.BROWSER_HEALTH_SECONDS >= 2 * 30
+    assert (
+        one_cold_start - 2 * ops.LOCK_TIMEOUT_SECONDS
+        < phases.STARTING_DEADLINE_SECONDS - phases.DEADLINE_MARGIN_SECONDS
+    )
     # The worst legitimate path: a first hot attempt that takes all of its
     # budget still leaves room for a second one, which also takes all of
     # it; that leaves exactly a cold start and registration, and no third

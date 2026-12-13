@@ -9,6 +9,10 @@ from harness import DESIRED, KEY_A, proxy_get, wait_until
 # One pass every 15 seconds, reads by ID bounded at 10 seconds each.
 WATCHER_BOUND = 15 + 10 + 5
 
+# A critical health check on a hot or assigned machine counts only once the
+# machine has been in that state this long (dead_watcher.BOOT_GRACE_SECONDS).
+BOOT_GRACE = 75
+
 
 def test_a_machine_deleted_behind_our_back_ends_its_session_as_lost(settled, control, db, fly):
     s = control.create_ok(KEY_A, ttl=300)
@@ -43,8 +47,11 @@ def test_a_machine_reported_destroyed_is_finalised(settled, db, fly):
 def test_an_unhealthy_hot_machine_is_destroyed_and_replaced(settled, db, fly):
     machine_id = settled["hot"][0]
     fly.set_health(machine_id, "critical")
-    wait_until(lambda: db.machine(machine_id)["pool"] == "destroyed", WATCHER_BOUND + 10,
+    # The machine may have become hot just now: its boot grace comes first.
+    wait_until(lambda: db.machine(machine_id)["pool"] == "destroyed", BOOT_GRACE + WATCHER_BOUND + 10,
                what="the unhealthy machine is queued and destroyed")
+    reasons = [t["reason"] for t in db.transitions(machine_id)]
+    assert "health_check_failed" in reasons, reasons
     wait_until(lambda: fly.state(machine_id) == "destroyed", 5, what="destroyed on Fly")
     wait_until(lambda: len(db.machines()) == DESIRED, 30, what="replaced")
 

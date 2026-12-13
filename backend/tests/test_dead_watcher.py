@@ -18,7 +18,7 @@ from app.config import settings
 from app.db import operations as ops
 from app.db import states
 from app.db.models import Machine, MachineStateTransition
-from app.services.machine_service import FlyResponseError
+from app.services.machine_service import FlyResponseError, ReadinessUnknown
 from app.workers import dead_watcher, phases
 from app.workers.dead_watcher import (
     FINALIZE,
@@ -28,6 +28,7 @@ from app.workers.dead_watcher import (
     Repair,
     apply_repair,
     decide,
+    nominated,
     orphan_candidate,
     adopt_orphan,
     adopt_if_confirmed,
@@ -81,7 +82,9 @@ def _fly_for(seen: str | None) -> dict | None:
     if seen is None:
         return None
     if seen == "critical":
-        return fly("m1", "started", critical=True)
+        # No events: these table tests time the grace from the row
+        # (``_snap``'s age), Fly's own start being tested below.
+        return fly("m1", "started", critical=True, started_ago=None)
     return fly("m1", seen)
 
 
@@ -93,6 +96,7 @@ TABLE = [
     ("provisioning", "stopped", MOVE, "destroy_queue", "provisioning_timeout", "machine_lost", "machine_state_reconciled"),
     ("provisioning", None, MOVE, "destroy_queue", "provisioning_timeout", "machine_lost", "machine_state_reconciled"),
     ("starting", "started", MOVE, "hot", "dead_watcher_reconcile", "machine_lost", "machine_state_reconciled"),
+    ("starting", "critical", MOVE, "destroy_queue", "start_unhealthy", "machine_lost", "machine_unhealthy"),
     ("starting", "stopped", MOVE, "cold", "dead_watcher_reconcile", "machine_lost", "machine_state_reconciled"),
     ("starting", "created", MOVE, "destroy_queue", "start_stuck: fly=created", "machine_lost", "machine_state_reconciled"),
     ("starting", None, FINALIZE, "destroyed", GONE, "machine_disappeared", "machine_lost"),
@@ -182,13 +186,25 @@ def test_the_table_covers_every_in_flight_state():
     assert {r[0] for r in IN_FLIGHT_ROWS} == IN_FLIGHT == states.IN_FLIGHT
 
 
+# Written out: starting waits for the browser's boot as well as the start.
+DEADLINES = {"provisioning": 90, "starting": 150, "stopping": 90, "destroying": 90}
+
+
+def test_each_in_flight_state_has_its_deadline():
+    assert {pool: phases.deadline_for(pool) for pool in IN_FLIGHT} == DEADLINES
+
+
 @pytest.mark.parametrize("entry", IN_FLIGHT_ROWS, ids=IN_FLIGHT_IDS)
 @pytest.mark.parametrize(
-    "age, acts",
-    [(0, False), (89, False), (89.999, False), (90, True), (None, True)],
-    ids=["0s", "89s", "just-under", "90s", "null"],
+    "before, acts",
+    [("zero", False), (1, False), (0.001, False), (0, True), (None, True)],
+    ids=["0s", "1s-before", "just-under", "at-deadline", "null"],
 )
-def test_in_flight_rows_wait_for_the_deadline(entry, age, acts):
+def test_in_flight_rows_wait_for_the_deadline(entry, before, acts):
+    """``before``: seconds before the state's deadline (None: a null
+    timestamp; "zero": a row that changed just now)."""
+    deadline = DEADLINES[entry[0]]
+    age = None if before is None else 0 if before == "zero" else deadline - before
     repair = decide(_snap(entry[0], age=age), _fly_for(entry[1]), NOW)
 
     if acts:
@@ -197,11 +213,169 @@ def test_in_flight_rows_wait_for_the_deadline(entry, age, acts):
         assert repair is None
 
 
-@pytest.mark.parametrize("entry", STABLE_ROWS, ids=STABLE_IDS)
+# A critical check on hot or assigned waits for the boot grace (below).
+AT_ONCE_ROWS = [r for r in STABLE_ROWS if r[1] != "critical"]
+AT_ONCE_IDS = [f"{r[0]}-{r[1] or 'missing'}" for r in AT_ONCE_ROWS]
+
+
+@pytest.mark.parametrize("entry", AT_ONCE_ROWS, ids=AT_ONCE_IDS)
 def test_stable_rows_are_handled_at_once(entry):
     repair = decide(_snap(entry[0], age=0), _fly_for(entry[1]), NOW)
 
     assert repair is not None and repair.action == entry[2]
+
+
+# ---------------------------------------------------------------------------
+# The boot grace: a critical check on a machine that has just started
+# ---------------------------------------------------------------------------
+
+
+def test_the_boot_grace_covers_the_boot_and_one_check_evaluation():
+    # The health wait (twice the 25-30s boot seen on real Fly), then Fly's
+    # check interval and timeout: the check may read critical until its next
+    # evaluation after the browser answers.
+    assert dead_watcher.BOOT_GRACE_SECONDS == phases.BOOT_GRACE_SECONDS == 60 + 10 + 5 == 75
+    assert dead_watcher.BOOT_GRACE_SECONDS >= phases.BROWSER_HEALTH_SECONDS + 10
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+@pytest.mark.parametrize(
+    "age, acts",
+    [(0, False), (5, False), (74.999, False), (75, True), (600, True), (None, True)],
+    ids=["0s", "5s", "just-inside", "at-grace", "long-after", "null"],
+)
+def test_a_critical_check_counts_only_after_the_boot_grace(pool, age, acts):
+    repair = decide(_snap(pool, age=age), _fly_for("critical"), NOW)
+
+    if acts:
+        assert repair is not None
+        assert (repair.action, repair.to_state, repair.reason) == (
+            MOVE, "destroy_queue", "health_check_failed"
+        )
+    else:
+        assert repair is None
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_the_boot_grace_does_not_delay_a_machine_gone_or_stopped(pool):
+    # Only the health check waits: what Fly reports about the machine itself
+    # is acted on at once, as before.
+    for seen in (None, "destroyed", "stopped", "stopping"):
+        assert decide(_snap(pool, age=0), _fly_for(seen), NOW) is not None
+
+
+async def test_a_session_just_assigned_by_a_cold_start_survives_its_booting_check(factory):
+    """Seen on the first deploy to real Fly:
+
+        00:21:36 cold -> starting (session_cold_start)
+        00:21:37 starting -> assigned (session_claim)
+        00:21:37 assigned -> destroy_queue (health_check_failed)
+
+    and the session ended lost, health_check_failed, at its creation time.
+    A pass that reads the check critical a second after the assignment
+    changes nothing; once the grace has passed, the same answer ends it."""
+    await commit(
+        factory,
+        machine("m1", "assigned", session_id="s1", generation=4, state_changed_at=ago(1)),
+        session("s1", "m1"),
+    )
+    # Fly started the machine two seconds ago.
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=2)])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "assigned"
+    assert (await session_row(factory, "s1")).status == "live"
+    assert await transitions(factory, "m1") == []
+
+    # Fly's last start now past the grace, and the check still critical.
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=76)])
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "destroy_queue"
+    s1 = await session_row(factory, "s1")
+    assert (s1.status, s1.release_reason) == ("lost", "health_check_failed")
+
+
+async def test_a_machine_just_warmed_survives_its_booting_check(factory):
+    """The other half of the deploy's evidence: hot, then destroy_queue five
+    seconds later. Inside the grace the pass leaves it hot."""
+    await commit(factory, machine("m1", "hot", generation=2, state_changed_at=ago(5)))
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=5)])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "hot"
+    svc.find_machine.assert_not_called()  # not even nominated
+
+
+# ---------------------------------------------------------------------------
+# The grace is timed from Fly's last start, not from the row
+# ---------------------------------------------------------------------------
+
+
+def _started(seconds_before_now: float | None, *, critical: bool = True) -> dict:
+    """A read whose last start was ``seconds_before_now`` before ``NOW``
+    (None: no events), its check critical."""
+    if seconds_before_now is None:
+        return fly("m1", "started", critical=critical, started_ago=None)
+    started = (NOW.replace(tzinfo=timezone.utc) - timedelta(seconds=seconds_before_now)).timestamp()
+    entry = fly("m1", "started", critical=critical, started_ago=None)
+    entry["events"] = [{"type": "start", "status": "started", "timestamp": int(started * 1000)}]
+    return entry
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_an_assignment_does_not_give_a_long_running_machine_a_fresh_grace(pool):
+    """Hot for an hour, then claimed by a session: the row changed a second
+    ago, but Fly last started the machine an hour ago. A critical check
+    counts at once: the session is not left on a dead browser."""
+    repair = decide(_snap(pool, age=1), _started(3600), NOW)
+
+    assert repair is not None and repair.reason == "health_check_failed"
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+@pytest.mark.parametrize(
+    "started, acts",
+    [(0, False), (74.9, False), (75, True), (3600, True)],
+    ids=["just-started", "just-inside", "at-grace", "long-ago"],
+)
+def test_the_grace_counts_from_flys_last_start(pool, started, acts):
+    # The row is old either way: only Fly's start decides.
+    repair = decide(_snap(pool, age=10_000), _started(started), NOW)
+
+    assert (repair is not None) is acts
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_without_events_the_grace_falls_back_to_the_row(pool):
+    assert decide(_snap(pool, age=10), _started(None), NOW) is None
+    assert decide(_snap(pool, age=80), _started(None), NOW) is not None
+
+
+def test_a_starting_row_is_queued_unhealthy_only_past_the_grace_from_flys_start():
+    """Past its deadline, started, check critical: ``start_unhealthy`` only
+    when Fly's last start is older than the grace; a start Fly carried out
+    only just is left for the next pass, its check may still lag."""
+    old_row = _snap("starting", age=1000)
+
+    assert decide(old_row, _started(10), NOW) is None
+    repair = decide(old_row, _started(200), NOW)
+    assert repair is not None and repair.reason == "start_unhealthy"
+    # Passing: hot, whatever the start's age.
+    passing = decide(old_row, _started(10, critical=False), NOW)
+    assert passing is not None and passing.to_state == "hot"
+
+
+@pytest.mark.parametrize("pool", ["hot", "assigned"])
+def test_a_listed_critical_machine_without_events_is_read_by_id(pool):
+    """The list may leave events out; a row whose own age is inside the
+    grace is still read by ID, so Fly's last start decides."""
+    listed = fly("m1", "started", critical=True, started_ago=None)
+
+    assert nominated(_snap(pool, age=1), listed, NOW)
+    assert decide(_snap(pool, age=1), listed, NOW) is None
 
 
 # ---------------------------------------------------------------------------
@@ -291,12 +465,13 @@ async def test_one_pass_leaves_these_untouched(factory, pool, seen):
 
 
 @pytest.mark.parametrize("pool", sorted(IN_FLIGHT))
-@pytest.mark.parametrize("age, acts", [(75, False), (95, True), (None, True)])
+@pytest.mark.parametrize("before, acts", [(15, False), (-5, True), (None, True)])
 async def test_one_pass_measures_the_deadline_from_state_changed_at(
-    factory, pool, age, acts
+    factory, pool, before, acts
 ):
     """The pure tests fix the boundary; this checks the real clock and column
-    reach it."""
+    reach it. ``before``: seconds before the state's deadline."""
+    age = None if before is None else DEADLINES[pool] - before
     await commit(
         factory,
         machine("m1", pool, state_changed_at=None if age is None else ago(age)),
@@ -839,7 +1014,8 @@ async def test_the_fly_phase_gives_up_after_its_time_limit(
 
 def test_the_fly_phase_limit_is_well_inside_the_deadline():
     assert phases.FLY_PHASE_SECONDS == 30
-    assert phases.FLY_PHASE_SECONDS * 2 <= dead_watcher.DEADLINE_SECONDS == 90
+    assert phases.FLY_PHASE_SECONDS * 2 <= phases.DEADLINE_SECONDS == 90
+    assert phases.DEADLINE_SECONDS <= phases.STARTING_DEADLINE_SECONDS == 150
 
 
 # ---------------------------------------------------------------------------
@@ -2075,3 +2251,176 @@ async def test_a_slow_recheck_cannot_stretch_the_claim(
 
     assert svc.stop_machine.await_count == (1 if sent else 0)
     assert (await row(factory, "m1")).pool == "stopping"
+
+
+# ---------------------------------------------------------------------------
+# A starting row past its deadline is made hot only if the browser is ready
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_recheck_pause(monkeypatch):
+    monkeypatch.setattr(dead_watcher, "READY_RECHECK_PAUSE_SECONDS", 0)
+
+
+def _starting(factory, age=200):
+    """Past the 150s starting deadline, inside the 300s fallback."""
+    return commit(factory, machine("m1", "starting", state_changed_at=ago(age)))
+
+
+def _started_svc():
+    return fly_service([fly("m1", "started", started_ago=600)])
+
+
+async def test_a_ready_starting_row_is_made_hot(factory, no_recheck_pause):
+    await _starting(factory)
+    svc = _started_svc()
+
+    await run_once(svc, factory)
+
+    svc.browser_ready.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == "hot"
+
+
+async def test_not_ready_twice_queues_it_for_destroy(factory, no_recheck_pause):
+    await _starting(factory)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(return_value=False)
+
+    await run_once(svc, factory)
+
+    assert svc.browser_ready.await_count == 2
+    assert (await row(factory, "m1")).pool == "destroy_queue"
+    assert (await transitions(factory, "m1"))[-1][2] == "start_not_ready"
+
+
+async def test_not_ready_then_ready_is_made_hot(factory, no_recheck_pause):
+    await _starting(factory)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=[False, True])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "hot"
+
+
+async def test_the_second_probe_waits_the_recheck_pause(factory, monkeypatch):
+    monkeypatch.setattr(dead_watcher, "READY_RECHECK_PAUSE_SECONDS", 0.2)
+    await _starting(factory)
+    svc = _started_svc()
+    times = []
+
+    async def not_ready(machine_id):
+        times.append(asyncio.get_running_loop().time())
+        return False
+
+    svc.browser_ready = AsyncMock(side_effect=not_ready)
+
+    await run_once(svc, factory)
+
+    assert len(times) == 2 and times[1] - times[0] >= 0.2
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [ReadinessUnknown("exec answered 500")],
+        [ReadinessUnknown("exec answered 429")],
+        [ReadinessUnknown("exec answered a body without an exit code")],
+        [RuntimeError("connection reset")],
+        [False, ReadinessUnknown("exec answered 500")],
+    ],
+    ids=["500", "429", "unrecognised-body", "transport", "not-ready-then-500"],
+)
+async def test_a_probe_fly_could_not_answer_never_destroys_the_machine(
+    factory, no_recheck_pause, caplog, answers
+):
+    await _starting(factory)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=answers)
+
+    with caplog.at_level(logging.WARNING):
+        await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "starting"
+    assert await transitions(factory, "m1") == []
+    assert "readiness could not be probed; skipped this pass" in caplog.text
+    assert "the list was stale" not in caplog.text
+
+
+async def test_a_probe_unavailable_for_too_long_falls_back_to_steel_health(
+    factory, no_recheck_pause, caplog
+):
+    """Past the starting deadline plus the extra (300s in all), a row the
+    probe cannot judge is decided on steel_health alone: passing → hot."""
+    limit = phases.STARTING_DEADLINE_SECONDS + dead_watcher.PROBE_UNAVAILABLE_EXTRA_SECONDS
+    assert limit == 300
+    await _starting(factory, age=limit + 5)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=ReadinessUnknown("exec answered 500"))
+
+    with caplog.at_level(logging.WARNING):
+        await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "hot"
+    assert "readiness probe is unavailable" in caplog.text
+
+
+async def test_just_inside_the_extra_it_is_still_skipped(factory, no_recheck_pause):
+    limit = phases.STARTING_DEADLINE_SECONDS + dead_watcher.PROBE_UNAVAILABLE_EXTRA_SECONDS
+    await _starting(factory, age=limit - 5)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=ReadinessUnknown("exec answered 500"))
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "starting"
+
+
+async def test_a_critical_row_past_the_extra_is_still_start_unhealthy(factory):
+    await _starting(factory, age=400)
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=600)])
+
+    await run_once(svc, factory)
+
+    svc.browser_ready.assert_not_called()
+    assert (await transitions(factory, "m1"))[-1][2] == "start_unhealthy"
+
+
+async def test_no_probe_for_a_critical_or_stopped_starting_row(factory):
+    await commit(
+        factory,
+        machine("m1", "starting", state_changed_at=ago(1000)),
+        machine("m2", "starting", state_changed_at=ago(1000)),
+    )
+    svc = fly_service([
+        fly("m1", "started", critical=True, started_ago=600),
+        fly("m2", "stopped"),
+    ])
+
+    await run_once(svc, factory)
+
+    svc.browser_ready.assert_not_called()
+    assert (await row(factory, "m1")).pool == "destroy_queue"  # start_unhealthy
+    assert (await row(factory, "m2")).pool == "cold"
+
+
+async def test_the_probe_is_gated_on_leadership(factory):
+    from tests.leader_support import Switch
+
+    await _starting(factory)
+    svc = _started_svc()
+    switch = Switch()
+    real_find = svc.find_machine.side_effect
+
+    async def find_then_lose(machine_id):
+        found = real_find(machine_id)
+        switch.lose()
+        return found
+
+    svc.find_machine.side_effect = find_then_lose
+
+    await run_once(svc, factory, is_leader=switch)
+
+    svc.browser_ready.assert_not_called()
+    assert (await row(factory, "m1")).pool == "starting"

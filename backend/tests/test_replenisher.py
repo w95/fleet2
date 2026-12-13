@@ -5,6 +5,8 @@ preventing machine creation/start during pool stop.
 """
 
 import pytest
+
+from tests.worker_support import boot_browser
 import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
@@ -84,6 +86,16 @@ class _BreakLoop(BaseException):
     ``except Exception`` guards inside the worker loops.
     """
     pass
+
+
+@pytest.fixture(autouse=True)
+def _one_warm_up_at_a_time(monkeypatch):
+    """These tests share one in-memory SQLite connection (StaticPool), which
+    cannot serve two transactions at once; concurrent warm-ups are tested in
+    test_replenisher_flows.py and the Postgres tier."""
+    from app.workers import replenisher
+
+    monkeypatch.setattr(replenisher, "WARM_CONCURRENCY", 1)
 
 
 async def _run_replenisher_once(session_factory, machine_svc):
@@ -252,6 +264,7 @@ async def test_warms_cold_machines(db_session, session_factory):
     svc.create_machine = AsyncMock()
     svc.start_machine = AsyncMock()
     svc.wait_for_state = AsyncMock(return_value=True)
+    boot_browser(svc)
 
     await _run_replenisher_once(session_factory, svc)
 

@@ -16,6 +16,7 @@ from app.services import pool_manager
 from app.services.pool_manager import NoMachines, PoolManager
 from app.services.proxy_service import ProxyService
 from tests.pg.helpers import make_machine, run_together
+from tests.worker_support import fly as fly_entry
 
 
 class Fly:
@@ -36,6 +37,7 @@ class Fly:
             setattr(self.svc, name, AsyncMock(side_effect=self._record(name)))
         self.svc.wait_for_state = AsyncMock(side_effect=self._record("wait_for_state", True))
         self.svc.find_machine = AsyncMock(side_effect=self._find)
+        self.svc.browser_ready = AsyncMock(side_effect=self._record("browser_ready", True))
 
     def _record(self, name, result=None):
         async def call(machine_id, *args, **kwargs):
@@ -55,10 +57,21 @@ class Fly:
             await asyncio.Event().wait()
         if isinstance(answer, Exception):
             raise answer
+        if answer == "started":
+            # Running, its browser healthy as Fly's check says.
+            return fly_entry(machine_id, "started", started_ago=1)
         return None if answer is None else {"id": machine_id, "state": answer}
 
     def reads(self) -> list[str]:
-        return [c[1] for c in self.calls if c[0] == "find_machine"]
+        """The hot claims' reads: a read of a machine after a start was sent
+        to it is a cold start's wait for its health check, left out."""
+        out, started = [], set()
+        for name, machine_id, _ in self.calls:
+            if name == "start_machine":
+                started.add(machine_id)
+            elif name == "find_machine" and machine_id not in started:
+                out.append(machine_id)
+        return out
 
 
 @pytest.fixture

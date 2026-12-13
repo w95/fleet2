@@ -4,6 +4,7 @@ over HTTP and WebSocket on the machine it was given, extended."""
 import json
 import re
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 from harness import DOMAIN, KEY_A, proxy_get, proxy_ws
 
@@ -15,7 +16,7 @@ def test_session_urls_point_at_the_proxy_domain(settled, control, db, fly):
     assert s["status"] == "live"
     assert s["proxy_url"] == f"https://{sid}.{DOMAIN}"
     assert s["websocket_url"] == f"wss://{sid}.{DOMAIN}"
-    assert s["viewer_url"] == f"https://{sid}.{DOMAIN}/viewer"
+    assert s["viewer_url"] == f"https://{sid}.{DOMAIN}/v1/sessions/debug"
     # A hot machine was free, so the session took it.
     assert s["machine_id"] in settled["hot"]
 
@@ -29,6 +30,20 @@ def test_session_urls_point_at_the_proxy_domain(settled, control, db, fly):
     assert on_fly["cordoned"] is False
     assert on_fly["config"]["metadata"].get("session_id") == sid
     assert on_fly["config"]["metadata"].get("pool") == "assigned"
+
+
+def test_the_viewer_url_answers_through_the_proxy(settled, control):
+    """viewer_url is Steel's live viewer page (/v1/sessions/debug); the
+    Steel image has no /viewer route."""
+    s = control.create_ok(KEY_A, ttl=300)
+    sid = s["id"]
+    path = urlsplit(s["viewer_url"]).path
+    assert path == "/v1/sessions/debug"
+
+    r = proxy_get(sid, path)
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("text/html")
+    assert proxy_get(sid, "/viewer").status_code == 404
 
 
 def test_http_and_websocket_reach_the_sessions_machine(settled, control, browser):

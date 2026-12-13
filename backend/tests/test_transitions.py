@@ -638,6 +638,10 @@ def machine_svc():
     svc.cordon = AsyncMock()
     svc.wait_for_state = AsyncMock(return_value=True)
     svc.find_machine = AsyncMock(return_value={"id": "m1", "state": "stopped"})
+    # The browser answers once the machine was started (see boot_browser).
+    from tests.worker_support import boot_browser
+
+    boot_browser(svc)
     return svc
 
 

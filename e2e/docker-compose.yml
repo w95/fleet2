@@ -131,6 +131,14 @@ services:
       FAKEFLY_APP: fleet-browsers
       FAKEFLY_TOKEN: e2e-fly-token
       FAKEFLY_BROWSER_HOST: fakebrowser
+      # The browser's boot, as real Fly showed it, shortened: Steel's API
+      # (steel_health, which lags by 2s) after 1s, Chromium up after 3-5s,
+      # a WebSocket upgrade through Steel (and the exec readiness probe's
+      # READY) 2s after that.
+      FAKEFLY_STEEL_BOOT_SECONDS: "1"
+      FAKEFLY_BROWSER_BOOT_SECONDS: "3,5"
+      FAKEFLY_CDP_UPGRADE_SECONDS: "2"
+      FAKEFLY_CHECK_LAG_SECONDS: "2"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4280/_fake/health', timeout=3)"]
       interval: 1s

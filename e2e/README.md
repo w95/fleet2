@@ -6,7 +6,7 @@ and a fake Steel browser, in Docker Compose on one machine, and drives them
 from the outside the way a client, an operator and Fly would.
 
 ```sh
-make e2e                                 # build, run everything, tear down (about 20 minutes)
+make e2e                                 # build, run everything, tear down (about 40 minutes)
 make e2e E2E_ARGS="-k lease"             # pytest arguments
 E2E_KEEP=1 make e2e                      # leave the stack up afterwards
 ```
@@ -44,9 +44,40 @@ for. The pool is 3 machines, 1 warm.
 Implements exactly the endpoints `backend/app/services/machine_service.py`
 calls, with the shapes it reads: create (with `skip_launch`), get, list,
 start, stop, wait, update (with `skip_launch`), metadata, cordon, uncordon,
-delete. State changes are asynchronous: a boot takes 0.5 to 2 seconds
+delete, exec. State changes are asynchronous: a boot takes 0.5 to 2 seconds
 (`created`/`stopped` → `starting` → `started`), a stop 1 to 3 (`stopping` →
-`stopped`), a delete 0.2 to 0.5 (`destroying` → `destroyed`). Every call needs
+`stopped`), a delete 0.2 to 0.5 (`destroying` → `destroyed`).
+
+The browser boots after that in steps, as measured on real Fly on 13
+December 2026 (`started` about a second after the start request; Steel's
+HTTP routes, `/v1/health` included, about 7 seconds after the start;
+Chromium about 25 seconds after, its DevTools port bound to 127.0.0.1 only;
+a WebSocket upgrade through Steel at about 28 seconds). Here, shortened:
+Steel answers `FAKEFLY_STEEL_BOOT_SECONDS` (1) after `started`, Chromium is
+up `FAKEFLY_BROWSER_BOOT_SECONDS` (3 to 5) after, and upgrades work
+`FAKEFLY_CDP_UPGRADE_SECONDS` (2) after that. The fake browser answers 502 to
+pinned HTTP requests until Steel is up and to WebSocket upgrades until the
+upgrade works, so a cold-start session handed out before that (no gate, or
+a gate on `steel_health` alone) fails the cold-start WebSocket scenario.
+
+The machine carries one check, `steel_health`, `critical` until Steel is up
+and for `FAKEFLY_CHECK_LAG_SECONDS` (2) more, as Fly's check lags its
+interval. Reads carry it and the events in the shape real Fly gives:
+`checks` as `[{name, status, output, updated_at}]` (`warning`, "the machine
+hasn't started", on a machine that is not started) and `events` with
+`start` / `starting` and `started` timestamps in milliseconds, newest first.
+
+Exec (`POST /machines/{id}/exec`) answers in the shapes seen on real Fly:
+200 `{stdout, stderr, exit_code, exit_signal}`, or 408 `deadline_exceeded`
+under the `hang` fault (after the request's own `timeout`). It understands
+only the control plane's readiness probe, recognised by its command (`node
+-e` with a WebSocket upgrade against 127.0.0.1:3000) and never run: exit 4
+`ERR ECONNREFUSED` before Steel is up, exit 4 `ERR ECONNRESET` until the
+upgrade works (or while the browser's health is set critical), then exit 0
+`READY`. A machine that is not started answers 412 (assumed: not seen on
+real Fly). Any other command exits 127.
+`timing` sets one machine's Chromium boot (`{"browser": [low, high]}`, or
+`"never"`: Steel answers, Chromium never does), from its next start. Every call needs
 the token and the browser app's name. It also answers for Fly's proxy: the
 fake browser asks it whether a request pinned to a machine would be delivered
 (started and not cordoned), and closes a WebSocket once its machine stops.
@@ -76,14 +107,31 @@ What it assumes about real Fly where the code's assumptions are not verified
   nothing; start of a stopping machine answers 412.
 - Metadata writes answer 204; cordon and uncordon 200.
 - A machine's stop closes its connections; a cordon does not.
-- `private_ip` is IPv4 (Fly gives 6PN IPv6 addresses).
+- `private_ip` is IPv4 (Fly gives 6PN IPv6 addresses). Nothing in the
+  control plane uses it: Steel listens on IPv4 only, so on real Fly its 6PN
+  address refuses the connection.
+- The list carries `checks` and `events` as a read by ID does (only the read
+  by ID was captured on real Fly; the watcher reads by ID before acting).
+- Exec on a machine that is not started answers 412.
+
+Observed on real Fly, no longer assumed: the browser's boot after `started`
+(Steel's routes at about 7s, Chromium at about 25s, the upgrade at about
+28s), the check's shape, `critical` during the boot, `warning` on a stopped
+machine, and exec's answers (200 with the exit code passed through, 408 past
+the timeout) (see above). Tried on real Fly and rejected as readiness
+signals: a direct probe of the private address (Steel listens on IPv4 only),
+`steel_health` alone (passes before Chromium launches), a TCP check of 9222
+(bound to loopback), an HTTP check of `live-details` (evaluates script in
+customers' pages every 10 seconds and can time out); see the main README.
 
 ## What it covers
 
 Release command on an empty database and again (nothing to do); the
 replenisher filling the pool; sessions through the proxy over HTTP and
 WebSocket to the right machine; extend; authentication of every surface;
-release (bound, already ended, machine reuse, open WebSocket cut, the stop
+the browser's boot (nothing destroyed as unhealthy while a browser boots, a
+cold-start session answering a WebSocket at once, a browser that never
+answers replaced); release (bound, already ended, machine reuse, open WebSocket cut, the stop
 retried when it fails once and until the bound when it keeps failing, with
 `stop_confirmed` saying which, and an open WebSocket cut by the proxy's
 re-check when the stop never takes); concurrent
@@ -111,5 +159,7 @@ with the finding's ID: they fail today, and will turn the run red when the
 behaviour changes, so the mark can be removed.
 
 Timings are those of the product (dead watcher every 15 seconds, in-flight
-deadline 90 seconds, minimum TTL 60 seconds, lease 30 seconds). Every wait
+deadline 150 seconds for `starting` and 90 for the other in-flight states,
+readiness wait 60 seconds, boot grace 75 seconds, minimum TTL 60
+seconds, lease 30 seconds). Every wait
 polls with a deadline derived from them.

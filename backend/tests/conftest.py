@@ -62,6 +62,16 @@ def _not_on_fly(request, monkeypatch):
         monkeypatch.delenv("FLY_APP_NAME", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _quick_health_probes(monkeypatch):
+    """The pause between two failed browser health probes, shortened so a
+    test whose browser boots over a few probes does not wait seconds of real
+    time. Tests of the pause itself set it back."""
+    from app.workers import phases
+
+    monkeypatch.setattr(phases, "BROWSER_HEALTH_INTERVAL_SECONDS", 0.01)
+
+
 @pytest_asyncio.fixture
 async def db_engine():
     """Create an in-memory SQLite async engine for testing."""
@@ -192,14 +202,20 @@ def mock_machine_svc():
     # never touched (what a session's hot claim checks). Tests override it
     # where they need another answer. An un-mocked find_machine would make a
     # poll spin.
-    from tests.worker_support import last_power_call
+    from tests.worker_support import boot_browser, last_power_call
 
     async def find(machine_id):
         stopped = last_power_call(svc, machine_id) == "stop_machine"
-        return {"id": machine_id, "state": "stopped" if stopped else "started"}
+        return {
+            "id": machine_id,
+            "state": "stopped" if stopped else "started",
+            "private_ip": "fdaa::1",
+        }
 
     svc.find_machine = AsyncMock(side_effect=find)
-    return svc
+    # The browser answers its health check once a start was sent (see
+    # boot_browser for a boot that takes some probes).
+    return boot_browser(svc)
 
 
 @pytest.fixture
@@ -210,7 +226,7 @@ def mock_session_svc():
         return_value={
             "id": "steel_sess_1",
             "websocketUrl": "ws://localhost:3000",
-            "viewerUrl": "http://localhost:3000/viewer",
+            "viewerUrl": "http://localhost:3000/v1/sessions/debug",
         }
     )
     svc.delete_steel_session = AsyncMock()

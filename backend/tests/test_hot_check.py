@@ -11,6 +11,7 @@ import asyncio
 import pytest
 from sqlalchemy import select, update
 
+from tests.worker_support import fly, last_power_call
 from app.db import states
 from app.db.models import Machine, MachineStateTransition, PoolConfig, PoolEvent, Session
 from app.db.operations import create_machine_record, get_machine
@@ -36,10 +37,15 @@ async def seed(db_session, *machines):
 def fly_says(svc, answers: dict):
     """``find_machine`` answers ``answers[machine_id]``: a state, None for a
     404, an exception to raise, or ``"hang"``; ``started`` for any other
-    machine. Records the machines read, in order."""
+    machine. Records the machines read by a hot claim, in order: reads of a
+    machine this mock has started (a cold start's wait for its health
+    check) are not recorded."""
     read = []
 
     async def find(machine_id):
+        if last_power_call(svc, machine_id) == "start_machine":
+            # Started by a cold start: running, its browser healthy.
+            return fly(machine_id, "started", started_ago=1)
         read.append(machine_id)
         answer = answers.get(machine_id, "started")
         if answer == "hang":
@@ -48,6 +54,9 @@ def fly_says(svc, answers: dict):
             raise answer
         if answer is None:
             return None
+        if answer == "started":
+            # Running, its browser healthy as Fly's check says.
+            return fly(machine_id, "started", started_ago=1)
         return {"id": machine_id, "state": answer}
 
     svc.find_machine.side_effect = find
@@ -241,6 +250,9 @@ async def test_no_further_hot_machine_without_room_for_a_cold_start_after_it(
     read = []
 
     async def slow_stopped(machine_id):
+        if last_power_call(mock_machine_svc, machine_id) == "start_machine":
+            # The cold start's wait for its health check: passing at once.
+            return fly(machine_id, "started", started_ago=1)
         read.append(machine_id)
         await asyncio.sleep(0.15)
         return {"id": machine_id, "state": "stopped"}

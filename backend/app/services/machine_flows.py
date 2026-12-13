@@ -5,7 +5,8 @@ it on as a ``Claim``: a machine ID, the state the claim moved the machine to
 and the generation that move produced. No ORM object crosses a phase.
 
 * ``start_claimed``: a claimed ``starting`` machine is started and, once Fly
-  reports it started, moved to the target state. Cold start for a session
+  reports it started and its browser is ready, moved to the target
+  state. Cold start for a session
   (``assigned``), warm-up and admin start (``hot``) all use it. Its phase 3,
   ``commit_started``, is also the outcome of a session's hot claim, once Fly
   reports the claimed machine started.
@@ -114,7 +115,11 @@ async def start_claimed(
     and move it to ``to_state``.
 
     Phase 2 is ``phases.start_and_wait``: the start, re-checked, then the
-    wait, all ending before the claim's deadline. Phase 3 is one transaction:
+    wait for Fly to report it started, then the wait for its
+    browser to be ready (``MachineService.browser_ready``), all ending
+    before the claim's deadline.
+    A machine is never ``hot`` or ``assigned`` before its browser is
+    healthy. Phase 3 is one transaction:
     the shared lock on the configuration row and the pause flag under it,
     then ``starting → to_state`` guarded on the claim's generation, with
     ``session_id`` written in the same guarded write, then ``write_with(db,
@@ -123,14 +128,17 @@ async def start_claimed(
     machine) holds.
 
     Returns None when nothing was sent because the claim no longer held.
-    Raises ``FlyCallFailed`` when the start or the wait failed: the machine
-    stays ``starting``. Raises ``PoolPaused`` when the pool was paused by
+    Raises ``FlyCallFailed`` when the start or the wait failed, and
+    ``phases.BrowserUnhealthy`` (a ``FlyCallFailed``) when the browser did
+    pass in time: the machine stays ``starting`` either way. Raises ``PoolPaused`` when the pool was paused by
     phase 3 (pool stop has then queued the machine). A refused move is
     returned, not raised: the claim was taken over. Raises ``NotLeader``,
     with the machine left ``starting``, when ``is_leader`` (workers only)
     answers False before the start or the wait.
     """
-    if not await start_and_wait(session_factory, machine_svc, claim, is_leader=is_leader):
+    if not await start_and_wait(
+        session_factory, machine_svc, claim, is_leader=is_leader
+    ):
         return None
     return await commit_started(
         session_factory,

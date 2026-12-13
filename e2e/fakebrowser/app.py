@@ -7,12 +7,24 @@ plays every machine. Which machine a request was meant for is the
 
 Before answering a pinned request it asks the fake Fly whether Fly's proxy
 would deliver it (the machine is started and not cordoned) and answers 503,
-as a stand-in for Fly's proxy, when it would not.
+as a stand-in for Fly's proxy, when it would not. It also asks whether the
+machine's browser has booted (the fake Fly models the boot real Fly showed:
+Steel's HTTP routes first, Chromium's DevTools port about 25 seconds after
+the start, a WebSocket upgrade through Steel a few seconds after that) and
+answers 502, as Fly's proxy does when nothing listens behind the machine's
+port or the upgrade is reset: HTTP until Steel is up, a WebSocket until
+Chromium is.
 
-* ``GET /v1/health``: Steel's health check.
+* ``GET /v1/health``: Steel's health check, answered once the browser has
+  booted. The control plane does not call it: Steel listens on IPv4 only,
+  so Fly's private network cannot reach it, and starts read Fly's own
+  ``steel_health`` check instead (the fake Fly reports it).
 * ``POST /v1/sessions``, ``GET`` and ``DELETE /v1/sessions/{id}``: the Steel
   endpoints ``app/services/session_service.py`` defines (the control plane
   does not call them today).
+* ``GET /v1/sessions/debug``: Steel's live viewer page (HTML), where a
+  session's ``viewer_url`` points. ``/viewer`` answers 404, as the pinned
+  Steel image does (``Route GET:/viewer not found``).
 * Any other path: an HTTP echo of the machine, method, path, query, headers
   and body; or, for a WebSocket upgrade, a WebSocket that first sends a hello
   naming the machine and path, then echoes every message. An open WebSocket
@@ -68,13 +80,20 @@ def record(request: web.Request, kind: str, routed: bool, reason: str = "") -> d
     return entry
 
 
-async def routable(app: web.Application, machine_id: str) -> tuple[bool, str]:
+async def flycast(app: web.Application, machine_id: str) -> dict:
+    """The fake Fly's view of the machine: ``routable``, ``reason``,
+    ``browser_ready``, ``healthy``."""
     try:
         async with app["http"].get(f"{FAKEFLY_URL}/_fake/flycast/{machine_id}") as resp:
-            data = await resp.json()
-            return bool(data["routable"]), data.get("reason", "")
+            return await resp.json()
     except Exception as e:  # the fake Fly is down: Fly's proxy would fail too
-        return False, f"fake fly unreachable: {e!r}"
+        return {"routable": False, "reason": f"fake fly unreachable: {e!r}",
+                "browser_ready": False, "healthy": False}
+
+
+async def routable(app: web.Application, machine_id: str) -> tuple[bool, str]:
+    data = await flycast(app, machine_id)
+    return bool(data["routable"]), data.get("reason", "")
 
 
 def devtools_accepts_host(hostport: str) -> bool:
@@ -109,12 +128,30 @@ async def handle(request: web.Request) -> web.StreamResponse:
         if request.path == "/_fake/health":
             return web.json_response({"ok": True})
     else:
-        ok, reason = await routable(request.app, machine_id)
-        if not ok:
+        data = await flycast(request.app, machine_id)
+        if not data["routable"]:
+            reason = data.get("reason", "")
             record(request, "ws" if is_ws else "http", False, reason)
             return web.json_response(
                 {"error": f"fake fly proxy: machine {machine_id} not routable: {reason}"},
                 status=503,
+            )
+        if not data.get("steel_ready"):
+            # Delivered to the machine, but Steel is still booting: nothing
+            # listens on its port yet.
+            record(request, "ws" if is_ws else "http", False, "browser booting")
+            return web.json_response(
+                {"error": f"fake fly proxy: machine {machine_id} refused the connection (browser booting)"},
+                status=502,
+            )
+        if is_ws and not data.get("browser_ready"):
+            # Steel answers HTTP, but Chromium is not up yet: Steel resets
+            # the upgrade, and Fly's proxy answers 502 (seen on real Fly
+            # with a session gated on steel_health alone).
+            record(request, "ws", False, "chromium not up")
+            return web.json_response(
+                {"error": f"fake fly proxy: machine {machine_id} reset the WebSocket upgrade (Chromium not up)"},
+                status=502,
             )
 
     if request.path == "/v1/health" and request.method == "GET":
@@ -133,6 +170,20 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 text="Host header is specified and is not an IP address or localhost.",
             )
         return await websocket(request)
+
+    if request.path == "/v1/sessions/debug" and request.method == "GET":
+        record(request, "viewer", True)
+        return web.Response(
+            text=f"<!doctype html><title>Session debug</title><p>live viewer for {machine_id}</p>",
+            content_type="text/html",
+        )
+
+    if request.path == "/viewer":
+        record(request, "http", True)
+        return web.json_response(
+            {"message": "Route GET:/viewer not found", "error": "Not Found", "statusCode": 404},
+            status=404,
+        )
 
     if request.path.startswith("/v1/sessions"):
         return await steel(request)
