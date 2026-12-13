@@ -32,21 +32,27 @@ STEEL_HEALTH_GRACE_SECONDS = 30
 # ``ERR ECONNRESET`` (exit 4); seen on real Fly, READY came 25 to 28 seconds
 # after the boot. It needs no network path from the control plane, ignores
 # the cordon, and runs no script in any page. ``node`` is there: the Steel
-# image is a Node application. The key is RFC 6455's sample nonce.
-READY_PROBE_SCRIPT = (
-    'const h=require("http");const q=h.request({host:"127.0.0.1",port:3000,path:"/",'
-    'timeout:3000,headers:{Connection:"Upgrade",Upgrade:"websocket",'
-    '"Sec-WebSocket-Version":"13","Sec-WebSocket-Key":"dGhlIHNhbXBsZSBub25jZQ=="}});'
-    'q.on("upgrade",(r,s)=>{s.destroy();console.log("READY");process.exit(0)});'
-    'q.on("response",r=>{console.log("HTTP",r.statusCode);process.exit(3)});'
-    'q.on("error",e=>{console.log("ERR",e.code);process.exit(4)});'
-    'q.on("timeout",()=>{console.log("TIMEOUT");process.exit(5)});q.end()'
-)
+# image is a Node application. The key is RFC 6455's sample nonce. The
+# script gives up on its request after ``timeout_ms`` (exit 5).
+def ready_probe_script(timeout_ms: int) -> str:
+    return (
+        'const h=require("http");const q=h.request({host:"127.0.0.1",port:3000,path:"/",'
+        f'timeout:{timeout_ms},headers:{{Connection:"Upgrade",Upgrade:"websocket",'
+        '"Sec-WebSocket-Version":"13","Sec-WebSocket-Key":"dGhlIHNhbXBsZSBub25jZQ=="}});'
+        'q.on("upgrade",(r,s)=>{s.destroy();console.log("READY");process.exit(0)});'
+        'q.on("response",r=>{console.log("HTTP",r.statusCode);process.exit(3)});'
+        'q.on("error",e=>{console.log("ERR",e.code);process.exit(4)});'
+        'q.on("timeout",()=>{console.log("TIMEOUT");process.exit(5)});q.end()'
+    )
+
+
+READY_PROBE_SCRIPT = ready_probe_script(3000)
 READY_PROBE_COMMAND = ["node", "-e", READY_PROBE_SCRIPT]
 
 # The probe script's own "not ready" exits (above): Steel answered the
 # upgrade with an HTTP response (3), the socket failed: refused or reset (4),
-# the request timed out (5). Only these, and Fly's 408, mean "not ready";
+# the request timed out (5). Only these, and Fly's 408, mean "not ready"
+# (for an assigned machine's look, 408 is unknown: ``assigned_browser_ready``);
 # any other non-zero exit (126 or 127 if ``node`` is missing or not
 # runnable, say) or an exit by signal says nothing about the browser.
 PROBE_EXIT_HTTP_RESPONSE = 3
@@ -55,12 +61,33 @@ PROBE_EXIT_TIMEOUT = 5
 PROBE_NOT_READY_EXITS = frozenset(
     {PROBE_EXIT_HTTP_RESPONSE, PROBE_EXIT_SOCKET_ERROR, PROBE_EXIT_TIMEOUT}
 )
-assert all(f"process.exit({code})" in READY_PROBE_SCRIPT for code in PROBE_NOT_READY_EXITS)
 
 # The exec's own timeout (Fly answers 408 ``deadline_exceeded`` past it), and
 # the HTTP client's around the call.
 READY_EXEC_TIMEOUT_SECONDS = 5
 READY_EXEC_HTTP_SECONDS = READY_EXEC_TIMEOUT_SECONDS + 3
+
+# The same probe as the dead watcher runs it on an assigned machine
+# (``assigned_browser_ready``), slower to give up: a frozen browser never
+# answers, a busy one (a shared CPU throttled after heavy work, node slow to
+# start) eventually does, so a look that ends a session must not mistake
+# slow for hung. The script waits 10 seconds for the upgrade, the exec 12
+# (real Fly accepts it: ``sleep 8`` under a 12-second timeout answered 200
+# after 8.1 seconds), the HTTP client 15.
+ASSIGNED_PROBE_REQUEST_SECONDS = 10
+ASSIGNED_PROBE_SCRIPT = ready_probe_script(ASSIGNED_PROBE_REQUEST_SECONDS * 1000)
+ASSIGNED_PROBE_COMMAND = ["node", "-e", ASSIGNED_PROBE_SCRIPT]
+ASSIGNED_EXEC_TIMEOUT_SECONDS = 12
+ASSIGNED_EXEC_HTTP_SECONDS = ASSIGNED_EXEC_TIMEOUT_SECONDS + 3
+assert ASSIGNED_PROBE_REQUEST_SECONDS < ASSIGNED_EXEC_TIMEOUT_SECONDS
+
+for _script in (READY_PROBE_SCRIPT, ASSIGNED_PROBE_SCRIPT):
+    assert all(f"process.exit({code})" in _script for code in PROBE_NOT_READY_EXITS)
+
+# What one run of the probe found (``MachineService._probe``).
+PROBE_READY = "ready"
+PROBE_NOT_READY = "not_ready"  # the script ran and said so (exit 3, 4, 5)
+PROBE_SLOW = "slow"  # Fly's 408: the script did not finish within the exec's timeout
 
 
 class ReadinessUnknown(Exception):
@@ -373,16 +400,23 @@ class MachineService:
         except (httpx.TimeoutException, httpx.HTTPStatusError):
             return False
 
-    async def exec_command(self, machine_id: str, command: list[str], timeout: int) -> httpx.Response:
+    async def exec_command(
+        self,
+        machine_id: str,
+        command: list[str],
+        timeout: int,
+        http_seconds: float = READY_EXEC_HTTP_SECONDS,
+    ) -> httpx.Response:
         """Run ``command`` inside a machine (Fly's Machines exec API) and
         answer Fly's response as it is: 200 with ``stdout``, ``stderr``,
         ``exit_code`` and ``exit_signal`` once the command ends; 408
-        ``deadline_exceeded`` when it runs past ``timeout`` seconds."""
+        ``deadline_exceeded`` when it runs past ``timeout`` seconds. The HTTP
+        call is bounded by ``http_seconds``."""
         return await self.client.post(
             self._url(f"machines/{machine_id}/exec"),
             json={"command": command, "timeout": timeout},
             headers=self._headers(),
-            timeout=float(READY_EXEC_HTTP_SECONDS),
+            timeout=float(http_seconds),
         )
 
     async def browser_ready(self, machine_id: str) -> bool:
@@ -403,11 +437,44 @@ class MachineService:
           answer the question, so it says nothing about the browser. A
           transport error raises too.
         """
-        resp = await self.exec_command(
-            machine_id, READY_PROBE_COMMAND, READY_EXEC_TIMEOUT_SECONDS
+        found = await self._probe(
+            machine_id, READY_PROBE_COMMAND, READY_EXEC_TIMEOUT_SECONDS, READY_EXEC_HTTP_SECONDS
         )
+        return found == PROBE_READY
+
+    async def assigned_browser_ready(self, machine_id: str) -> bool:
+        """The readiness probe as the dead watcher runs it on an assigned
+        machine, where a "not ready" counts towards ending a session: the
+        slower script and exec (``ASSIGNED_PROBE_COMMAND``, 10 seconds;
+        ``ASSIGNED_EXEC_TIMEOUT_SECONDS``, 12; the HTTP call 15). True ready,
+        False only when the script ran and said not ready (exit 3, 4, 5).
+        Fly's 408 (the script did not even finish within the exec's
+        timeout) says the machine or Fly's exec path is slow, not that the
+        browser is hung, so it raises ``ReadinessUnknown`` here; otherwise
+        as ``browser_ready``."""
+        found = await self._probe(
+            machine_id,
+            ASSIGNED_PROBE_COMMAND,
+            ASSIGNED_EXEC_TIMEOUT_SECONDS,
+            ASSIGNED_EXEC_HTTP_SECONDS,
+        )
+        if found == PROBE_SLOW:
+            raise ReadinessUnknown(
+                f"exec on machine {machine_id} answered 408: the probe did not finish "
+                f"within {ASSIGNED_EXEC_TIMEOUT_SECONDS}s"
+            )
+        return found == PROBE_READY
+
+    async def _probe(
+        self, machine_id: str, command: list[str], timeout: int, http_seconds: float
+    ) -> str:
+        """Run a readiness probe and say what it found: ``PROBE_READY``,
+        ``PROBE_NOT_READY`` (the script's own exits), ``PROBE_SLOW`` (Fly's
+        408); ``ReadinessUnknown`` (or a transport error) for anything else,
+        as ``browser_ready`` describes."""
+        resp = await self.exec_command(machine_id, command, timeout, http_seconds)
         if resp.status_code == 408:
-            return False
+            return PROBE_SLOW
         if resp.status_code != 200:
             raise ReadinessUnknown(
                 f"exec on machine {machine_id} answered {resp.status_code}"
@@ -427,7 +494,7 @@ class MachineService:
                 f"exec on machine {machine_id} ended by signal {exit_signal!r}"
             )
         if exit_code in PROBE_NOT_READY_EXITS:
-            return False
+            return PROBE_NOT_READY
         if exit_code != 0:
             raise ReadinessUnknown(
                 f"exec on machine {machine_id} exited {exit_code}, not one of the "
@@ -435,7 +502,7 @@ class MachineService:
             )
         stdout = body.get("stdout")
         if isinstance(stdout, str) and stdout.strip() == "READY":
-            return True
+            return PROBE_READY
         raise ReadinessUnknown(
             f"exec on machine {machine_id} exited 0 without READY ({stdout!r})"
         )

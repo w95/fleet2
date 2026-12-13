@@ -22,9 +22,11 @@ One pass:
    a repair the fresh answer still calls for is applied, in its own short
    transaction.
 5. Probe assigned browsers (``probe_assigned``), last, once every repair of
-   the pass has finished, so it never delays one: each ``assigned`` row
-   whose machine the list reports ``started`` and that step 4 looked at and
-   left as it was gets one look of the readiness probe. Three not-ready
+   the pass has finished, so it never delays one of this pass (every later
+   pass starts later by the step's duration): each ``assigned`` row whose
+   machine the list reports ``started`` and that step 4 looked at and left
+   as it was gets one look of the slower readiness probe
+   (``MachineService.assigned_browser_ready``). Three not-ready
    answers in a row for the same assignment, the first and the latest at
    least ``NOT_READY_SPAN_SECONDS`` apart, end its session as ``lost``
    (``browser_not_ready``) and queue the machine for destroy
@@ -125,7 +127,7 @@ from app.db.operations import (
     unbound_live_session_ids,
     update_session_status,
 )
-from app.services.machine_service import MachineService
+from app.services.machine_service import ASSIGNED_EXEC_HTTP_SECONDS, MachineService
 from app.workers.cycles import DEAD_WATCHER, worker_cycles
 from app.workers.phases import (
     BOOT_GRACE_SECONDS,
@@ -1001,8 +1003,11 @@ async def sweep_unbound_sessions(
 # A hung Chromium (frozen, not crashed: Steel relaunches a crashed one in
 # about 4 seconds) leaves Steel's /v1/health, and so ``steel_health``,
 # passing. Only the readiness probe sees it: not ready, after the probe
-# script's own 3-second timeout, on every look. A stall can pass, so one
-# look never ends a session:
+# script's own timeout (exit 5), on every look. The looks here run the
+# slower probe (``MachineService.assigned_browser_ready``: the script waits
+# 10 seconds, the exec 12, and Fly's 408 is unknown), so a slow browser is
+# not taken for a hung one. A stall can pass, so one look never ends a
+# session:
 
 # Not-ready answers in a row, for one machine under one assignment, that
 # end the session...
@@ -1012,14 +1017,20 @@ NOT_READY_LOOKS = 3
 # past it; three looks closer together wait for the next.
 NOT_READY_SPAN_SECONDS = 30
 # A streak whose latest not-ready answer is older than this is discarded, so
-# blips minutes apart never add up.
-NOT_READY_STALE_SECONDS = 60
-# Looks run at most this many at once, each bounded by
-# ``BROWSER_HEALTH_PROBE_SECONDS``...
+# blips minutes apart never add up. Above two passes whose looks all ran to
+# their bound, so a machine whose look was skipped or unknown in between is
+# still counted. (A ready answer clears a streak at once.)
+NOT_READY_STALE_SECONDS = 120
+# Looks run at most this many at once, each bounded by this (the slower
+# probe's HTTP call: 15 seconds; a hung browser's look takes about 10)...
 ASSIGNED_PROBE_CONCURRENCY = 5
-# ...and all of a pass's looks by this. Machines not reached are looked at
-# first in the next pass (``NotReadyStreaks.order``).
-ASSIGNED_PROBE_STEP_SECONDS = 20
+ASSIGNED_LOOK_SECONDS = ASSIGNED_EXEC_HTTP_SECONDS
+# ...and all of a pass's looks by this, two rounds of looks at their bound.
+# Machines not reached are looked at first in the next pass
+# (``NotReadyStreaks.order``). Every pass after this one starts later by
+# the step's duration.
+ASSIGNED_PROBE_STEP_SECONDS = 30
+assert ASSIGNED_PROBE_STEP_SECONDS >= 2 * ASSIGNED_LOOK_SECONDS
 
 # What a streak is counted under: machine ID, the generation of its
 # assignment, its session ID. A new assignment of the machine is a new key.
@@ -1101,6 +1112,25 @@ class NotReadyStreaks:
         return streak.count if streak else 0
 
 
+async def _assigned_look(
+    machine_svc: MachineService, machine_id: str, is_leader: LeaderCheck | None
+) -> bool | None:
+    """One look at an assigned machine's browser
+    (``MachineService.assigned_browser_ready``), bounded by
+    ``ASSIGNED_LOOK_SECONDS`` and gated on leadership: True ready, False not
+    ready, None unknown (``ReadinessUnknown``, Fly's 408 included; a
+    transport error; out of time). ``NotLeader`` propagates."""
+    require_leader(is_leader)
+    try:
+        async with asyncio.timeout(ASSIGNED_LOOK_SECONDS):
+            return await machine_svc.assigned_browser_ready(machine_id)
+    except Exception as e:
+        logger.warning(
+            f"Readiness look at assigned machine {machine_id} could not be judged: {e!r}"
+        )
+        return None
+
+
 async def end_not_ready(
     session_factory: SessionFactory,
     machine_svc: MachineService,
@@ -1152,7 +1182,7 @@ async def probe_assigned(
     *,
     is_leader: LeaderCheck | None = None,
 ) -> list[str]:
-    """One look of the readiness probe (``_probe_once``) at the browser of
+    """One look of the readiness probe (``_assigned_look``) at the browser of
     each ``assigned`` row in ``snapshots`` whose ID is in ``eligible`` (the
     list reports it ``started`` and this pass's reconcile left it as it
     was); then, for each streak that has reached the threshold, the session
@@ -1161,11 +1191,11 @@ async def probe_assigned(
 
     Streaks of assignments no longer in ``snapshots`` are dropped first.
     Looks run ``ASSIGNED_PROBE_CONCURRENCY`` at a time, the least recently
-    looked at first, each bounded by ``BROWSER_HEALTH_PROBE_SECONDS``, all
+    looked at first, each bounded by ``ASSIGNED_LOOK_SECONDS``, all
     of them by ``ASSIGNED_PROBE_STEP_SECONDS``: a look cut off by that bound
     is unknown, and a machine not reached waits for the next pass. Unknown
-    (``ReadinessUnknown``, a transport error, a look out of time) neither
-    counts nor clears: it fails open. ``is_leader`` is asked before each
+    (``ReadinessUnknown``, Fly's 408 included; a transport error; a look out
+    of time) neither counts nor clears: it fails open. ``is_leader`` is asked before each
     look and before each session is ended; ``NotLeader`` propagates once
     the looks in progress have returned, with nothing more sent or
     written."""
@@ -1186,7 +1216,7 @@ async def probe_assigned(
                 return
             streaks.looking(key)
             try:
-                ready = await _probe_once(machine_svc, key[0], is_leader)
+                ready = await _assigned_look(machine_svc, key[0], is_leader)
             except NotLeader:
                 lost_lead = True
                 return
@@ -1403,7 +1433,8 @@ async def dead_watcher_loop(
                 )
                 worker_cycles.completed(DEAD_WATCHER)
             except NotLeader:
-                streaks.reset()
+                # The next cycle resets the counts: it does not lead, or this
+                # pass's check, bound to its epoch, fails for good.
                 logger.info("Dead watcher pass stopped: not the worker leader")
             except Exception as e:
                 logger.error(f"Dead watcher error: {e}")

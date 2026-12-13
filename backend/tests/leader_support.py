@@ -81,7 +81,7 @@ class LeadingFly:
     CALLS = (
         "create_machine", "start_machine", "stop_machine", "destroy_machine",
         "wait_for_state", "cordon", "uncordon", "set_metadata", "update_machine",
-        "find_machine", "list_machines", "browser_ready",
+        "find_machine", "list_machines", "browser_ready", "assigned_browser_ready",
     )
 
     def __init__(self, is_leader) -> None:
@@ -117,7 +117,7 @@ class LeadingFly:
             result = None
             if name == "create_machine":
                 result = {**self.created, "config": {}}
-            elif name in ("wait_for_state", "browser_ready"):
+            elif name in ("wait_for_state", "browser_ready", "assigned_browser_ready"):
                 result = True
             elif name == "list_machines":
                 result = list(self.listed)

@@ -49,7 +49,7 @@ async def _state(pg_sessions):
 async def test_three_not_ready_passes_end_the_session_in_one_transaction(pg_seed, pg_sessions):
     await _seed_assigned(pg_seed)
     svc = fly_service([fly("m1", "started")])
-    svc.browser_ready = AsyncMock(return_value=False)
+    svc.assigned_browser_ready = AsyncMock(return_value=False)
     clock = FakeClock()
     streaks = NotReadyStreaks(clock)
 

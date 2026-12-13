@@ -14,12 +14,17 @@ from harness import DESIRED, KEY_A, proxy_get, proxy_ws, wait_until
 # The control plane's numbers (backend/app/workers/dead_watcher.py).
 WATCHER_PASS = 15
 NOT_READY_SPAN_SECONDS = 30
-# A hung look takes the probe script's own 3 seconds (FAKEFLY_HUNG_PROBE_SECONDS).
-HUNG_LOOK = 3
+# A look at an assigned machine runs the slower probe: the script waits 10
+# seconds for the upgrade, the exec 12 (machine_service.ASSIGNED_*); on a
+# hung browser it answers exit 5 after the script's 10 seconds.
+HUNG_LOOK = 10
+EXEC_TIMEOUT = 12
 # From the hang: up to one pass until the first look, two more passes to the
-# third, each pass 15 seconds plus its own time (a hung look, the step's
-# 20-second bound at worst), then the action; generous.
+# third, each pass 15 seconds plus its own time (a hung look, about 10),
+# then the action; generous.
 HANG_BOUND = 3 * (WATCHER_PASS + HUNG_LOOK + 10) + 30
+# One pass, its look at the hung browser included, with room.
+PASS_BOUND = WATCHER_PASS + HUNG_LOOK + 15
 
 
 def _epoch(value) -> float:
@@ -29,10 +34,14 @@ def _epoch(value) -> float:
 
 
 def _looks(fly, machine_id: str, since: int) -> list[dict]:
-    """The readiness looks (exec calls) at ``machine_id`` since ``since``,
-    answered."""
-    return [c for c in fly.calls(since) if c["endpoint"] == "exec"
-            and c["machine_id"] == machine_id and c.get("status") is not None]
+    """The dead watcher's readiness looks (exec calls) at ``machine_id``
+    since ``since``, answered. Each sends the slower probe."""
+    looks = [c for c in fly.calls(since) if c["endpoint"] == "exec"
+             and c["machine_id"] == machine_id and c.get("status") is not None]
+    for c in looks:
+        assert c["body"]["timeout"] == EXEC_TIMEOUT, c["body"]
+        assert "timeout:10000," in c["body"]["command"][2]
+    return looks
 
 
 def _hung_look(call: dict) -> bool:
@@ -79,7 +88,8 @@ def test_a_session_whose_browser_hangs_is_ended_as_lost(settled, control, db, fl
     # Destroyed, not reused, and replaced.
     wait_until(lambda: db.machine(machine_id)["pool"] == "destroyed", 60,
                what="the hung machine is destroyed", interval=1.0)
-    assert fly.state(machine_id) == "destroyed"
+    # The fake's delete completes a moment after Fly accepts it.
+    wait_until(lambda: fly.state(machine_id) == "destroyed", 5, what="destroyed on Fly")
     wait_until(lambda: len([r for r in db.machines() if r["pool"] != "destroyed"]) == DESIRED
                and machine_id not in {m["id"] for m in fly.machines()},
                90, what="the pool is back to its size", interval=1.0)
@@ -94,17 +104,19 @@ def test_one_not_ready_look_does_not_end_the_session(settled, control, db, fly):
     began = time.time()
     fly.chromium(machine_id, "hung")
     try:
-        first = wait_until(lambda: _looks(fly, machine_id, since), WATCHER_PASS + 30,
-                           what="a look at the hung browser", interval=0.3)
+        # A look begun before the hang answers ready: only hung ones count.
+        wait_until(lambda: [c for c in _looks(fly, machine_id, since) if _hung_look(c)],
+                   2 * PASS_BOUND, what="a look at the hung browser", interval=0.3)
     finally:
         fly.chromium(machine_id, "alive")
-    assert _hung_look(first[0]), first
     after = fly.seq()
 
     # Three more looks, all ready: more than the threshold's worth of passes.
-    wait_until(lambda: len(_looks(fly, machine_id, after)) >= 3, 3 * (WATCHER_PASS + 10) + 10,
+    wait_until(lambda: len(_looks(fly, machine_id, after)) >= 3, 3 * PASS_BOUND,
                what="three more looks", interval=1.0)
     assert all(c["status"] == 200 and not _hung_look(c) for c in _looks(fly, machine_id, after))
+    # Exactly one look saw the browser hung.
+    assert len([c for c in _looks(fly, machine_id, since) if _hung_look(c)]) == 1
     assert db.session(sid)["status"] == "live"
     assert db.machine(machine_id)["pool"] == "assigned"
     _not_ended_by_the_watcher(db, machine_id, began)
@@ -125,13 +137,13 @@ def test_looks_fly_cannot_answer_do_not_end_the_session(settled, control, db, fl
     fly.chromium(machine_id, "hung")
     try:
         wait_until(lambda: len([c for c in _looks(fly, machine_id, since) if c["status"] == 500]) >= 4,
-                   4 * (WATCHER_PASS + 10) + 10, what="four looks answered 500", interval=0.3)
+                   4 * PASS_BOUND, what="four looks answered 500", interval=0.3)
     finally:
         fly.chromium(machine_id, "alive")
     assert db.session(sid)["status"] == "live"
     after = fly.seq()
 
-    wait_until(lambda: len(_looks(fly, machine_id, after)) >= 2, 2 * (WATCHER_PASS + 10) + 10,
+    wait_until(lambda: len(_looks(fly, machine_id, after)) >= 2, 2 * PASS_BOUND,
                what="two more looks", interval=1.0)
     assert all(c["status"] == 200 for c in _looks(fly, machine_id, after))
     assert db.session(sid)["status"] == "live"

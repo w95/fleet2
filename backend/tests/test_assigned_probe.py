@@ -19,6 +19,7 @@ import pytest_asyncio
 from sqlalchemy import update
 
 from app.config import settings
+from app.services import machine_service
 from app.db.models import Machine, Session
 from app.services.machine_service import ReadinessUnknown
 from app.workers import dead_watcher
@@ -51,14 +52,24 @@ UNKNOWN = ReadinessUnknown("exec on machine m1 answered 500")
 
 
 def test_the_numbers():
-    assert (NOT_READY_LOOKS, NOT_READY_SPAN_SECONDS, NOT_READY_STALE_SECONDS) == (3, 30, 60)
+    assert (NOT_READY_LOOKS, NOT_READY_SPAN_SECONDS, NOT_READY_STALE_SECONDS) == (3, 30, 120)
     assert dead_watcher.ASSIGNED_PROBE_CONCURRENCY == 5
-    assert dead_watcher.ASSIGNED_PROBE_STEP_SECONDS == 20
+    assert dead_watcher.ASSIGNED_LOOK_SECONDS == 15
+    assert dead_watcher.ASSIGNED_PROBE_STEP_SECONDS == 30
+    # Two rounds of looks at their bound fit in the step; two passes whose
+    # steps ran to their bound fit inside the stale limit.
+    assert dead_watcher.ASSIGNED_PROBE_STEP_SECONDS >= 2 * dead_watcher.ASSIGNED_LOOK_SECONDS
+    assert NOT_READY_STALE_SECONDS > 2 * (
+        dead_watcher.INTERVAL_SECONDS + dead_watcher.ASSIGNED_PROBE_STEP_SECONDS
+    )
     # Two passes apart is past the span: the third look of a hang decides.
     assert 2 * dead_watcher.INTERVAL_SECONDS >= NOT_READY_SPAN_SECONDS
-    # Each look is bounded by what the step allows.
-    assert dead_watcher.BROWSER_HEALTH_PROBE_SECONDS < dead_watcher.ASSIGNED_PROBE_STEP_SECONDS
+    # The look's bound is above the exec's own timeout and its HTTP call.
+    assert dead_watcher.ASSIGNED_LOOK_SECONDS >= machine_service.ASSIGNED_EXEC_HTTP_SECONDS
+    assert machine_service.ASSIGNED_EXEC_HTTP_SECONDS > machine_service.ASSIGNED_EXEC_TIMEOUT_SECONDS
     assert settings.assigned_probe_enabled is True
+    for code in machine_service.PROBE_NOT_READY_EXITS:
+        assert f"process.exit({code})" in machine_service.ASSIGNED_PROBE_SCRIPT
 
 
 @pytest_asyncio.fixture
@@ -85,7 +96,7 @@ def _svc(*answers, machines=("m1",)):
     """Fly lists ``machines`` started and healthy; the readiness probe gives
     ``answers`` in turn (True ready, False not ready, an exception raised)."""
     svc = fly_service([fly(m, "started") for m in machines])
-    svc.browser_ready = AsyncMock(side_effect=list(answers))
+    svc.assigned_browser_ready = AsyncMock(side_effect=list(answers))
     return svc
 
 
@@ -114,7 +125,7 @@ async def test_three_not_ready_looks_30s_apart_end_the_session(factory, clock, c
     with caplog.at_level(logging.WARNING):
         await _passes(svc, factory, streaks, clock, 3)
 
-    assert svc.browser_ready.await_count == 3
+    assert svc.assigned_browser_ready.await_count == 3
     s = await session_row(factory, "s1")
     assert (s.status, s.release_reason) == ("lost", "browser_not_ready")
     m = await row(factory, "m1")
@@ -181,8 +192,8 @@ async def test_an_unknown_answer_neither_counts_nor_clears(factory, clock, unkno
     assert streaks.count(("m1", 4, "s1")) == 2
 
     # The third not-ready answer ends it: the unknown ones did not clear.
-    svc.browser_ready.side_effect = [False]
-    clock.advance(5)  # the latest not-ready answer is 59s old: not stale
+    svc.assigned_browser_ready.side_effect = [False]
+    clock.advance(5)  # the latest not-ready answer is 41s old: not stale
     await run_once(svc, factory, streaks=streaks)
     assert await _ended(factory)
 
@@ -199,7 +210,7 @@ async def test_unknown_answers_alone_never_end_a_session(factory, clock):
 
 
 async def test_a_look_that_outruns_its_bound_is_unknown(factory, clock, monkeypatch):
-    monkeypatch.setattr(dead_watcher, "BROWSER_HEALTH_PROBE_SECONDS", 0.05)
+    monkeypatch.setattr(dead_watcher, "ASSIGNED_LOOK_SECONDS", 0.05)
     await _assigned(factory)
 
     async def slow(machine_id):
@@ -207,12 +218,12 @@ async def test_a_look_that_outruns_its_bound_is_unknown(factory, clock, monkeypa
         return False
 
     svc = _svc()
-    svc.browser_ready = AsyncMock(side_effect=slow)
+    svc.assigned_browser_ready = AsyncMock(side_effect=slow)
     streaks = NotReadyStreaks(clock)
 
     await _passes(svc, factory, streaks, clock, 4)
 
-    assert svc.browser_ready.await_count == 4
+    assert svc.assigned_browser_ready.await_count == 4
     assert streaks.count(("m1", 4, "s1")) == 0
     assert not await _ended(factory)
 
@@ -316,7 +327,7 @@ async def _reassigned(db):
 async def test_a_machine_that_moved_on_before_the_action_is_left_alone(factory, clock, change):
     await _assigned(factory)
     svc = _svc()
-    svc.browser_ready = AsyncMock(side_effect=_after_third_look(factory, change))
+    svc.assigned_browser_ready = AsyncMock(side_effect=_after_third_look(factory, change))
     streaks = NotReadyStreaks(clock)
 
     await _passes(svc, factory, streaks, clock, 3)
@@ -333,7 +344,7 @@ async def test_a_machine_that_moved_on_before_the_action_is_left_alone(factory, 
 
     # The streak is dropped with the assignment it was counted under.
     clock.advance(PASS)
-    svc.browser_ready = AsyncMock(return_value=True)
+    svc.assigned_browser_ready = AsyncMock(return_value=True)
     await run_once(svc, factory, streaks=streaks)
     assert streaks.count(("m1", 4, "s1")) == 0
 
@@ -351,7 +362,7 @@ async def test_the_kill_switch_makes_no_exec_call(factory, clock, monkeypatch):
 
     await _passes(svc, factory, streaks, clock, 4)
 
-    svc.browser_ready.assert_not_called()
+    svc.assigned_browser_ready.assert_not_called()
     assert not await _ended(factory)
 
 
@@ -362,7 +373,7 @@ async def test_a_machine_fly_does_not_list_started_is_not_probed(factory, seen):
 
     await run_once(svc, factory)
 
-    svc.browser_ready.assert_not_called()
+    svc.assigned_browser_ready.assert_not_called()
     assert (await row(factory, "m1")).pool == "assigned"
 
 
@@ -373,7 +384,7 @@ async def test_a_machine_missing_from_the_list_is_not_probed(factory):
 
     await run_once(svc, factory)
 
-    svc.browser_ready.assert_not_called()
+    svc.assigned_browser_ready.assert_not_called()
     assert (await row(factory, "m1")).pool == "assigned"
 
 
@@ -391,7 +402,7 @@ async def test_a_machine_this_pass_repaired_is_not_probed(factory, entry, to_sta
 
     await run_once(svc, factory)
 
-    svc.browser_ready.assert_not_called()
+    svc.assigned_browser_ready.assert_not_called()
     assert (await row(factory, "m1")).pool == to_state
 
 
@@ -405,7 +416,7 @@ async def test_hot_and_starting_machines_are_not_probed_here(factory):
 
     await run_once(svc, factory)
 
-    svc.browser_ready.assert_not_called()
+    svc.assigned_browser_ready.assert_not_called()
 
 
 async def test_a_failed_list_probes_nothing(factory):
@@ -415,7 +426,7 @@ async def test_a_failed_list_probes_nothing(factory):
 
     await run_once(svc, factory)
 
-    svc.browser_ready.assert_not_called()
+    svc.assigned_browser_ready.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -439,11 +450,11 @@ async def test_at_most_five_looks_run_at_once(factory):
         return True
 
     svc = fly_service([fly(m, "started") for m in ids])
-    svc.browser_ready = AsyncMock(side_effect=probe)
+    svc.assigned_browser_ready = AsyncMock(side_effect=probe)
 
     await run_once(svc, factory)
 
-    assert svc.browser_ready.await_count == 12
+    assert svc.assigned_browser_ready.await_count == 12
     assert most == 5
 
 
@@ -462,13 +473,13 @@ async def test_the_step_is_bounded_and_the_machines_not_reached_go_first_next(
         return False
 
     svc = fly_service([fly(m, "started") for m in ids])
-    svc.browser_ready = AsyncMock(side_effect=probe)
+    svc.assigned_browser_ready = AsyncMock(side_effect=probe)
     streaks = NotReadyStreaks(clock)
 
     began = time.monotonic()
     await asyncio.wait_for(run_once(svc, factory, streaks=streaks), 5)
     assert time.monotonic() - began < 2
-    first = [c.args[0] for c in svc.browser_ready.await_args_list]
+    first = [c.args[0] for c in svc.assigned_browser_ready.await_args_list]
     assert len(first) == 5  # five at once; the other two never reached
     # Cut off: unknown, nothing counted.
     assert all(streaks.count((m, 4, f"s{i}")) == 0 for i, m in enumerate(ids))
@@ -476,7 +487,7 @@ async def test_the_step_is_bounded_and_the_machines_not_reached_go_first_next(
     hang = False
     clock.advance(PASS)
     await run_once(svc, factory, streaks=streaks)
-    second = [c.args[0] for c in svc.browser_ready.await_args_list][5:]
+    second = [c.args[0] for c in svc.assigned_browser_ready.await_args_list][5:]
     assert set(second[:2]) == set(ids) - set(first)
     assert len(second) == 7
 
@@ -500,7 +511,7 @@ async def test_not_leader_before_the_exec_propagates_and_sends_nothing(factory):
     with pytest.raises(NotLeader):
         await run_once(svc, factory, is_leader=switch)
 
-    svc.browser_ready.assert_not_called()
+    svc.assigned_browser_ready.assert_not_called()
     assert (await row(factory, "m1")).pool == "assigned"
 
 
@@ -515,7 +526,7 @@ async def test_not_leader_before_the_action_writes_nothing(factory, clock):
         switch.lose()  # just after the exec was sent
         return False
 
-    svc.browser_ready = AsyncMock(side_effect=third)
+    svc.assigned_browser_ready = AsyncMock(side_effect=third)
     clock.advance(PASS)
     with pytest.raises(NotLeader):
         await run_once(svc, factory, is_leader=switch, streaks=streaks)
@@ -592,7 +603,7 @@ async def test_a_pass_not_leading_resets_the_counts(factory, monkeypatch, clock)
         factory, monkeypatch, clock, lease, svc, [_nothing, lose, regain, _nothing]
     )
 
-    assert svc.browser_ready.await_count == 4
+    assert svc.assigned_browser_ready.await_count == 4
     assert not await _ended(factory)
 
 
@@ -608,11 +619,18 @@ async def test_a_lapse_between_passes_resets_the_counts(factory, monkeypatch, cl
 
     await _loop_passes(factory, monkeypatch, clock, lease, svc, [_nothing, lapse])
 
-    assert svc.browser_ready.await_count == 3
+    assert svc.assigned_browser_ready.await_count == 3
     assert not await _ended(factory)
 
 
-async def test_a_pass_stopped_by_not_leader_resets_the_counts(factory, monkeypatch, clock):
+async def test_after_a_pass_stopped_by_not_leader_the_lapse_check_resets_the_counts(
+    factory, monkeypatch, clock
+):
+    """The third look reaches the threshold just as leadership is lost, so
+    the action raises ``NotLeader``. Leadership is back (a new epoch) before
+    the next cycle begins, so ``begin_cycle`` leads again: only the check of
+    the stopped pass, failing for good, tells the loop to drop the counts.
+    Without that, the fourth look would end the session."""
     await _assigned(factory)
     lease = _Lease()
     answers = iter([False, False, "lose", False, False])
@@ -625,7 +643,7 @@ async def test_a_pass_stopped_by_not_leader_resets_the_counts(factory, monkeypat
         return answer
 
     svc = _svc()
-    svc.browser_ready = AsyncMock(side_effect=probe)
+    svc.assigned_browser_ready = AsyncMock(side_effect=probe)
 
     def regain():
         lease.leading = True
@@ -673,3 +691,107 @@ def test_streaks_keep_drops_other_assignments(clock):
     streaks.keep({("m2", 1, "s2")})
     assert streaks.count(("m1", 1, "s1")) == 0
     assert streaks.count(("m2", 1, "s2")) == 1
+
+
+# ---------------------------------------------------------------------------
+# The slower probe, through the real MachineService
+# ---------------------------------------------------------------------------
+
+
+def _real_svc(exec_answer, seen=None):
+    """A real MachineService on a mocked HTTP transport: Fly lists m1
+    started; every exec answers ``exec_answer`` (status, json)."""
+    import httpx
+
+    from app.services.machine_service import MachineService
+
+    def handler(request):
+        if seen is not None:
+            seen.append(request)
+        if request.url.path.endswith("/exec"):
+            status, body = exec_answer
+            return httpx.Response(status, json=body)
+        if request.url.path.endswith("/machines"):
+            return httpx.Response(200, json=[fly("m1", "started")])
+        return httpx.Response(404, json={"error": "not found"})
+
+    svc = MachineService(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    svc._base_url = "http://_api.internal:4280/v1"
+    svc._app = "fleet-browsers"
+    svc._token = "test-token"
+    return svc
+
+
+DEADLINE_408 = (408, {"error": "deadline_exceeded: context deadline exceeded"})
+TIMEOUT_5 = (200, {"stdout": "TIMEOUT\n", "stderr": "", "exit_code": 5, "exit_signal": 0})
+
+
+async def test_fly_408_is_unknown_for_an_assigned_look_and_not_ready_elsewhere():
+    svc = _real_svc(DEADLINE_408)
+    with pytest.raises(ReadinessUnknown):
+        await svc.assigned_browser_ready("m1")
+    # The start gate and the hot path keep their meaning.
+    assert await svc.browser_ready("m1") is False
+
+
+async def test_the_scripts_own_timeout_is_not_ready_for_both():
+    svc = _real_svc(TIMEOUT_5)
+    assert await svc.assigned_browser_ready("m1") is False
+    assert await svc.browser_ready("m1") is False
+
+
+async def test_408s_on_every_look_never_end_a_session(factory, clock):
+    await _assigned(factory)
+    svc = _real_svc(DEADLINE_408)
+    streaks = NotReadyStreaks(clock)
+
+    await _passes(svc, factory, streaks, clock, 5)
+
+    assert streaks.count(("m1", 4, "s1")) == 0
+    assert not await _ended(factory)
+    assert (await row(factory, "m1")).pool == "assigned"
+
+
+async def test_three_probe_timeouts_through_the_real_service_end_it(factory, clock):
+    await _assigned(factory)
+    svc = _real_svc(TIMEOUT_5)
+    streaks = NotReadyStreaks(clock)
+
+    await _passes(svc, factory, streaks, clock, 3)
+
+    assert (await session_row(factory, "s1")).release_reason == "browser_not_ready"
+
+
+async def test_the_assigned_look_sends_the_slower_probe_and_the_others_do_not():
+    import json
+
+    seen = []
+    svc = _real_svc((200, {"stdout": "READY\n", "exit_code": 0, "exit_signal": 0}), seen)
+
+    await svc.assigned_browser_ready("m1")
+    await svc.browser_ready("m1")
+
+    slow, fast = seen
+    slow_body, fast_body = json.loads(slow.content), json.loads(fast.content)
+    assert slow_body == {"command": machine_service.ASSIGNED_PROBE_COMMAND, "timeout": 12}
+    assert "timeout:10000," in slow_body["command"][2]
+    assert slow.extensions["timeout"]["read"] == 15
+    assert fast_body == {"command": machine_service.READY_PROBE_COMMAND, "timeout": 5}
+    assert "timeout:3000," in fast_body["command"][2]
+    assert fast.extensions["timeout"]["read"] == 8
+    # One script, two timeouts: nothing else differs.
+    assert slow_body["command"][2].replace("timeout:10000,", "timeout:3000,") == fast_body["command"][2]
+
+
+async def test_the_dead_watcher_runs_the_slower_probe_on_assigned_machines(factory):
+    import json
+
+    await _assigned(factory)
+    seen = []
+    svc = _real_svc((200, {"stdout": "READY\n", "exit_code": 0, "exit_signal": 0}), seen)
+
+    await run_once(svc, factory)
+
+    (look,) = [r for r in seen if r.url.path.endswith("/exec")]
+    assert json.loads(look.content)["timeout"] == 12
+    assert "timeout:10000," in json.loads(look.content)["command"][2]

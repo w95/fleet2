@@ -149,6 +149,8 @@ def fly_service(
     # The readiness probe the watcher runs before it makes a starting
     # machine hot: ready, unless a test says otherwise.
     svc.browser_ready = AsyncMock(return_value=True)
+    # The slower probe the watcher runs on an assigned machine: ready.
+    svc.assigned_browser_ready = AsyncMock(return_value=True)
     return svc
 
 
