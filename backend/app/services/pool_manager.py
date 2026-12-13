@@ -200,7 +200,7 @@ class NoMachines(RuntimeError):
 # after its client gave up. The deadline is built from the phase budgets of
 # an allocation that goes all the way: two hot attempts (a hot machine Fly
 # reports stopped or gone, then another), then one cold start, then the
-# uncordon and metadata writes of a normal registration.
+# uncordon and metadata write of a normal registration.
 #
 # A cold start includes the wait for the browser to be ready
 # (``phases.BROWSER_HEALTH_SECONDS``): a WebSocket upgrade against Steel,

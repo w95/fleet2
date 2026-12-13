@@ -75,6 +75,39 @@ class FlyResponseError(Exception):
     nothing about the machine."""
 
 
+# Characters of a Fly error answer's body kept in a log line
+# (``fly_answer``). Fly's error bodies are short JSON, ``{"error": "..."}``.
+FLY_ERROR_BODY_CHARS = 500
+
+
+def fly_answer(exc: BaseException) -> str | None:
+    """One line for the logs giving Fly's reason for a refused call, or None.
+
+    When ``exc``, or anything that caused it (``raise ... from``, as
+    ``phases.bounded_fly`` wraps a failed call in ``FlyCallFailed``), is an
+    error answer from Fly (``httpx.HTTPStatusError``):
+    ``Fly answered 422 Unprocessable Entity: {"error": "..."}``, the body's
+    whitespace collapsed to single spaces and cut at
+    ``FLY_ERROR_BODY_CHARS``. Only the response is read: the request, whose
+    headers carry the Fly API token, is never put in the line."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, httpx.HTTPStatusError):
+            resp = current.response
+            try:
+                body = " ".join(resp.text.split())
+            except Exception:  # a streamed body never read, say
+                body = ""
+            if len(body) > FLY_ERROR_BODY_CHARS:
+                body = body[:FLY_ERROR_BODY_CHARS] + "..."
+            reason = f"{resp.status_code} {resp.reason_phrase}".strip()
+            return f"Fly answered {reason}: {body or '(no body)'}"
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _json(resp: httpx.Response):
     try:
         return resp.json()

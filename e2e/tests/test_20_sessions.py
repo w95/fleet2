@@ -28,8 +28,9 @@ def test_session_urls_point_at_the_proxy_domain(settled, control, db, fly):
     on_fly = fly.machine(s["machine_id"])
     assert on_fly["state"] == "started"
     assert on_fly["cordoned"] is False
-    assert on_fly["config"]["metadata"].get("session_id") == sid
-    assert on_fly["config"]["metadata"].get("pool") == "assigned"
+    # One metadata write, the session's ID (real Fly answers 429 to a second
+    # write sent straight after it).
+    assert on_fly["config"]["metadata"] == {"session_id": sid}
 
 
 def test_the_viewer_url_answers_through_the_proxy(settled, control):
