@@ -41,13 +41,13 @@ queues it for destroy past its deadline.
 Warming a machine (``warm_up``): ``cold → starting`` under the shared lock,
 committed; then ``machine_flows.start_claimed`` with ``hot`` as the target,
 the helper session cold starts use too. The machine becomes ``hot`` only once
-Fly reports it started and Fly's ``steel_health`` check on it passes
+Fly reports it started and its browser is ready (a WebSocket upgrade
+against Steel, probed inside the machine)
 (``phases.wait_until_healthy``, up to ``phases.BROWSER_HEALTH_SECONDS``), so
-a hot machine is one a session can use at once. A check that never passes
-is a failed start: the cycle gives up on it and the machine stays
-``starting``; the dead watcher, past the ``starting`` deadline, queues it for
-destroy if Fly's own health check is critical, or makes it ``hot`` if the
-browser came up meanwhile.
+a hot machine is one a session can use at once. A browser that is never
+ready is a failed start: the machine stays ``starting``; the dead watcher,
+past the ``starting`` deadline, queues it for destroy if Fly's
+``steel_health`` is critical past the boot grace, else makes it ``hot``.
 
 Leadership (``app.workers.leader``): the loop runs a cycle only while this
 process leads, with a check bound to the epoch the cycle began in, so a cycle
@@ -56,7 +56,7 @@ counted may since have been filled by another process. Within a cycle,
 ``is_leader`` is asked before each machine is
 created or claimed for warm-up, and immediately before every Fly call: the
 create, the boot wait, the stop, each poll read, the ``DOMAIN`` update, the
-start, the wait after it and each read of the machine's health check. When it answers False the cycle stops with
+start, the wait after it and each readiness probe. When it answers False the cycle stops with
 ``NotLeader`` and leaves rows as they are: a machine being set up stays
 ``provisioning``, one being warmed stays ``starting``, for the leader's dead
 watcher past the deadline.
@@ -109,7 +109,7 @@ INTERVAL_SECONDS = 10
 # Fly rate limit: at most one machine mutation flow started per second.
 RATE_LIMIT_SECONDS = 1
 
-# Warm-ups a cycle runs at once. Each waits for its machine's health check
+# Warm-ups a cycle runs at once. Each waits for its machine's browser
 # (up to ``phases.BROWSER_HEALTH_SECONDS``), so one at a time would refill a
 # warm minimum of 5 in five sequential waits, and one browser that never
 # passes would hold up the rest for its whole budget. Their starts are still
@@ -346,12 +346,12 @@ async def warm_up(
     *,
     is_leader: LeaderCheck | None = None,
 ) -> str:
-    """Claim one cold machine and make it hot once Fly's health check on it
-    passes. A failed start, or a check that does not pass in time
+    """Claim one cold machine and make it hot once its browser is ready.
+    A failed start, or a browser not ready in time
     (``phases.BrowserUnhealthy``), raises ``FlyCallFailed`` and leaves the
     machine ``starting``; a database error propagates. ``is_leader`` is
     asked before the claim, before the start and the wait, and before each
-    read of the check; answering False raises ``NotLeader``, with nothing
+    readiness probe; answering False raises ``NotLeader``, with nothing
     claimed, or with the claimed machine left ``starting``."""
     claim = await _claim_warm(session_factory, is_leader)
     if isinstance(claim, str):
@@ -508,7 +508,7 @@ async def _warm_pool(
     and the warm-ups already begun change them). Machines are claimed one
     after another, each claim its own short transaction, and each claimed
     machine's start is sent ``RATE_LIMIT_SECONDS`` after the last; the
-    warm-ups then wait for Fly and for their health checks together. Each
+    warm-ups then wait for Fly and for their browsers together. Each
     is its own flow (``_warm_claimed``): re-checked against its own claim
     before its start, and gated on leadership before every Fly call. One
     that fails (a failed start, a check that never passes) leaves its

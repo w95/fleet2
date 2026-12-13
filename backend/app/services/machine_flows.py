@@ -5,7 +5,7 @@ it on as a ``Claim``: a machine ID, the state the claim moved the machine to
 and the generation that move produced. No ORM object crosses a phase.
 
 * ``start_claimed``: a claimed ``starting`` machine is started and, once Fly
-  reports it started and its health check passes, moved to the target
+  reports it started and its browser is ready, moved to the target
   state. Cold start for a session
   (``assigned``), warm-up and admin start (``hot``) all use it. Its phase 3,
   ``commit_started``, is also the outcome of a session's hot claim, once Fly
@@ -115,8 +115,9 @@ async def start_claimed(
     and move it to ``to_state``.
 
     Phase 2 is ``phases.start_and_wait``: the start, re-checked, then the
-    wait for Fly to report it started, then the wait for Fly's
-    ``steel_health`` check to pass, all ending before the claim's deadline.
+    wait for Fly to report it started, then the wait for its
+    browser to be ready (``MachineService.browser_ready``), all ending
+    before the claim's deadline.
     A machine is never ``hot`` or ``assigned`` before its browser is
     healthy. Phase 3 is one transaction:
     the shared lock on the configuration row and the pause flag under it,

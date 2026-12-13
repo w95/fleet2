@@ -16,7 +16,7 @@ The browser's boot is modelled as real Fly showed it: Fly reports a machine
 ``/v1/health`` only 25 to 30 seconds later. Here a started machine's browser
 boots in steps, as measured on real Fly: Steel's API (``steel_health``,
 every HTTP route) answers ``FAKEFLY_STEEL_BOOT_SECONDS`` after ``started``;
-Chromium's DevTools port (``chrome_cdp``) opens ``FAKEFLY_BROWSER_BOOT_SECONDS``
+Chromium's DevTools port (loopback only) opens ``FAKEFLY_BROWSER_BOOT_SECONDS``
 after ``started``; a WebSocket upgrade through Steel works
 ``FAKEFLY_CDP_UPGRADE_SECONDS`` after that. Each check reads ``critical``
 until its part is up and for ``FAKEFLY_CHECK_LAG_SECONDS`` more, as Fly
@@ -88,7 +88,8 @@ ASSUMPTIONS = [
     "OBSERVED on real Fly (13 December 2026): a read by ID carries checks as [{'name': 'steel_health', 'status', 'output', 'updated_at'}] (updated_at RFC 3339 with fractional seconds, Fly's clock) and events as [{'type': 'start', 'status': 'started' | 'starting', 'timestamp': <milliseconds>}, ...], newest first. A stopped machine's check reads 'warning', output \"the machine hasn't started\". The fake reports the same shapes, for every machine; the list carries them too (not verified for the list).",
     "OBSERVED on real Fly (13 December 2026): a machine reads 'started' about 1 second after a start request; the steel_health check reads 'critical' while the browser boots (grace_period 30s notwithstanding) and 'passing' about 7 seconds after the start event (Fly evaluates it every 10 seconds). The fake boots the browser FAKEFLY_BROWSER_BOOT_SECONDS after 'started' and reports the check critical until then and for FAKEFLY_CHECK_LAG_SECONDS after, its updated_at being the start while critical and the instant it passed once passing.",
     "A booting browser refuses requests: Fly's proxy delivers a pinned request to the started machine but nothing answers it; the fake browser answers 502 for it.",
-    "OBSERVED on real Fly (13 December 2026), probed once a second inside a booting machine on the pinned Steel image (seconds since boot: /v1/health, /v1/sessions, /v1/sessions/debug, 127.0.0.1:9222/json/version, WebSocket upgrade on :3000/): 11s: 200 200 200 ECONNREFUSED ECONNRESET; 25s: 200 200 200 200 ECONNRESET; 28s: 200 200 200 200 101. Steel's HTTP routes answer before Chromium is launched; Chromium's DevTools port opens at about 25s and the upgrade through Steel works about 3s later. A cold-start session gated on steel_health alone got 502 on its WebSocket. A second probe showed /v1/sessions/current/live-details answering 500 until 28s and 200 from then on, and port 9222 refused on the machine's own address throughout (Chromium binds it to 127.0.0.1): a TCP check of 9222 never passed on real Fly, so chrome_cdp is an HTTP check of that route. The fake keeps the order: Steel's HTTP routes after FAKEFLY_STEEL_BOOT_SECONDS, the chrome_cdp check (TCP 9222) passing after FAKEFLY_BROWSER_BOOT_SECONDS, WebSocket upgrades answered 502 until FAKEFLY_CDP_UPGRADE_SECONDS after that.",
+    "OBSERVED on real Fly (13 December 2026), probed once a second inside a booting machine on the pinned Steel image (seconds since boot: /v1/health, /v1/sessions, /v1/sessions/debug, 127.0.0.1:9222/json/version, WebSocket upgrade on :3000/): 11s: 200 200 200 ECONNREFUSED ECONNRESET; 25s: 200 200 200 200 ECONNRESET; 28s: 200 200 200 200 101. Steel's HTTP routes answer before Chromium is launched; Chromium's DevTools port opens at about 25s, on 127.0.0.1 only, and the upgrade through Steel works about 3s later. The fake keeps the order: Steel's HTTP routes after FAKEFLY_STEEL_BOOT_SECONDS, Chromium up after FAKEFLY_BROWSER_BOOT_SECONDS, WebSocket upgrades answered 502 until FAKEFLY_CDP_UPGRADE_SECONDS after that.",
+    "OBSERVED on real Fly (13 December 2026): POST /v1/apps/{app}/machines/{id}/exec with {'command': [...], 'timeout': N} answers 200 {'stdout', 'stderr', 'exit_code', 'exit_signal'} (0.12s for the readiness probe), passes the exit code through (sh -c 'exit 7' -> exit_code 7), and answers 408 {'error': 'deadline_exceeded: ...'} once the timeout passes. The readiness probe answered ERR ECONNREFUSED (Steel not up), then ERR ECONNRESET (Chromium not up), then READY 25 to 28s after boot. The fake answers the same for the probe, recognised by its command, and 408 under the 'hang' fault. NOT verified: what exec answers for a machine that is not started (the fake answers 412).",
     "Every call needs 'Authorization: Bearer <token>' (401 otherwise) and the browser app's name in the path (404 otherwise).",
 ]
 
@@ -205,7 +206,8 @@ def _up_since(machine: dict, at: float | None) -> bool:
 
 
 def cdp_at(machine: dict) -> float | None:
-    """When Chromium's DevTools port opens (``chrome_cdp``)."""
+    """When Chromium's DevTools port opens (on 127.0.0.1 only, as real
+    Chromium binds it)."""
     return machine.get("_ready_at")
 
 
@@ -273,8 +275,8 @@ def public(machine: dict) -> dict:
     out["config"] = json.loads(json.dumps(machine["config"]))
     # The shape captured on real Fly: name, status, output, updated_at.
     if machine["state"] == "started":
-        steel, cdp = steel_at(machine), cdp_at(machine)
-        steel_status, cdp_status = check_status(machine, steel), check_status(machine, cdp)
+        steel = steel_at(machine)
+        steel_status = check_status(machine, steel)
         out["checks"] = [
             {
                 "name": "steel_health",
@@ -283,23 +285,15 @@ def public(machine: dict) -> dict:
                 else "Get \"http://172.19.0.2:3000/v1/health\": dial tcp: connect: connection refused",
                 "updated_at": iso_ms(check_evaluated(machine, steel)),
             },
-            {
-                "name": "chrome_cdp",
-                "status": cdp_status,
-                "output": "" if cdp_status == "passing"
-                else "500 Internal Server Error",
-                "updated_at": iso_ms(check_evaluated(machine, cdp)),
-            },
         ]
     else:
         out["checks"] = [
             {
-                "name": name,
+                "name": "steel_health",
                 "status": "warning",
                 "output": "the machine hasn't started",
                 "updated_at": machine["updated_at"],
             }
-            for name in ("steel_health", "chrome_cdp")
         ]
     out["events"] = [dict(e) for e in machine["_events"]]
     return out
@@ -344,6 +338,7 @@ ENDPOINTS = [
     ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/cordon$"), "cordon"),
     ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/uncordon$"), "uncordon"),
     ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/metadata/([^/]+)$"), "metadata"),
+    ("POST", re.compile(r"^/v1/apps/([^/]+)/machines/([^/]+)/exec$"), "exec"),
 ]
 
 
@@ -396,6 +391,13 @@ async def _answer(request, handler, endpoint, groups, machine_id, call):
     if fault is not None:
         call["fault"] = fault["mode"]
         log.info(f"fault {fault['id']} ({fault['mode']}) on {endpoint} {machine_id or ''}")
+        if fault["mode"] == "hang" and endpoint == "exec":
+            # A command that runs past its timeout: Fly answers 408 once the
+            # exec's own timeout has passed.
+            body = call.get("body") if isinstance(call.get("body"), dict) else {}
+            limit = body.get("timeout", 30)
+            await asyncio.sleep(min(float(fault.get("seconds", 60)), float(limit)))
+            return err(408, "deadline_exceeded: context deadline exceeded")
         if fault["mode"] == "hang":
             # Holds the call, then fails it: a hung call never takes effect.
             await asyncio.sleep(fault.get("seconds", 60))
@@ -557,6 +559,54 @@ async def cordon(request: web.Request) -> web.Response:
 @routes.post("/v1/apps/{app}/machines/{id}/uncordon")
 async def uncordon(request: web.Request) -> web.Response:
     return await _set_cordon(request, False)
+
+
+def is_ready_probe(command: object) -> bool:
+    """Whether an exec runs the control plane's readiness probe
+    (``MachineService.READY_PROBE_COMMAND``): node, a WebSocket upgrade
+    against Steel on 127.0.0.1:3000. Recognised by its command, never run."""
+    return (
+        isinstance(command, list)
+        and len(command) == 3
+        and command[:2] == ["node", "-e"]
+        and isinstance(command[2], str)
+        and 'host:"127.0.0.1",port:3000' in command[2]
+        and 'Upgrade:"websocket"' in command[2]
+    )
+
+
+def exec_answer(stdout: str, exit_code: int) -> web.Response:
+    return web.json_response({"stdout": stdout, "stderr": "", "exit_code": exit_code, "exit_signal": 0})
+
+
+@routes.post("/v1/apps/{app}/machines/{id}/exec")
+async def exec_command(request: web.Request) -> web.Response:
+    """Fly's Machines exec API, with the shapes seen on real Fly: 200
+    ``{stdout, stderr, exit_code, exit_signal}`` once the command ends (its
+    exit code passed through), 408 ``deadline_exceeded`` past its timeout
+    (the ``hang`` fault). Only the readiness probe is understood: exit 4
+    ``ERR ECONNREFUSED`` before Steel listens, exit 4 ``ERR ECONNRESET``
+    while Steel is up but Chromium is not (or the browser was made
+    unhealthy through the control API), exit 0 ``READY`` once an upgrade
+    would work. A machine that is not started answers 412."""
+    machine = find(request.match_info["id"])
+    if machine is None or machine["state"] == "destroyed":
+        return err(404, "machine not found")
+    body = await request.json()
+    command = body.get("command")
+    if not isinstance(command, list) or not command:
+        return err(400, "command is required")
+    if machine["state"] != "started":
+        return err(412, f"failed_precondition: machine is {machine['state']}, not started")
+    if not is_ready_probe(command):
+        return web.json_response(
+            {"stdout": "", "stderr": f"fake fly: {command[0]}: not understood", "exit_code": 127, "exit_signal": 0}
+        )
+    if not steel_ready(machine):
+        return exec_answer("ERR ECONNREFUSED\n", 4)
+    if not browser_ready(machine) or machine["_health"] != "passing":
+        return exec_answer("ERR ECONNRESET\n", 4)
+    return exec_answer("READY\n", 0)
 
 
 @routes.post("/v1/apps/{app}/machines/{id}/metadata/{key}")

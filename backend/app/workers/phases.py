@@ -46,7 +46,6 @@ from contextvars import ContextVar
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import NamedTuple, Protocol, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -94,71 +93,58 @@ assert FLY_PHASE_SECONDS + DEADLINE_MARGIN_SECONDS < DEADLINE_SECONDS
 # --- The browser's boot ---
 #
 # Fly reports a machine ``started`` about a second after the start request,
-# but the browser (Steel) inside it answers its health check only later:
-# on real Fly, Fly's ``steel_health`` check read ``passing`` about 7 seconds
-# after the start event, and ``critical`` before. A machine is therefore made
-# ``hot`` or ``assigned`` only once that check passes (``wait_until_healthy``
-# with ``fly_health_probe``), and that wait is a part of the start: it runs
-# under the start's claim, in ``starting``.
+# but a session's WebSocket works only once Chromium is up behind Steel,
+# about 25 to 28 seconds after the start on real Fly. A machine is therefore
+# made ``hot`` or ``assigned`` only once a one-time probe, run inside the
+# machine through Fly's Machines exec API, completes a WebSocket upgrade
+# against Steel on localhost (``MachineService.browser_ready``,
+# ``wait_until_healthy``). The wait is a part of the start: it runs under
+# the start's claim, in ``starting``.
 #
-# The control plane cannot ask Steel itself: Steel listens on IPv4 only, and
-# Fly's private network is IPv6, so its private address refuses the
-# connection (seen from the control plane on real Fly). The only other route,
-# Fly's proxy, routes nothing to a cordoned machine, which a machine reused
-# after a release is. Fly's own check, read through the Machines API, is the
-# signal.
+# Tried on real Fly and rejected (README, "The browser's boot"): probing
+# Steel over the private network (Steel listens on IPv4 only, 6PN is IPv6);
+# Fly's ``steel_health`` check alone (Steel answers /v1/health before it
+# launches Chromium); a TCP check of Chromium's port 9222 (bound to
+# 127.0.0.1); an HTTP check of ``/v1/sessions/current/live-details`` (it
+# tracks the browser, but evaluates script in every user page every 10
+# seconds for the machine's life, and a busy page makes it time out).
 
-# ``steel_health`` is not enough: Steel's API answers ``/v1/health`` (and
-# most routes on port 3000) about 7 seconds after the start, before it
-# launches Chromium; a WebSocket upgrade through Steel works about 28
-# seconds after the start (measured inside a booting machine on real Fly).
-# So a second check, ``chrome_cdp``, is required too: an HTTP GET of
-# ``/v1/sessions/current/live-details``, which answers 500 until the browser
-# is up and 200 from the second the upgrade works. Once both pass, the
-# machine is given ``READY_SETTLE_SECONDS`` more.
+# How long a start waits for the probe to answer ready once Fly has
+# reported the machine started: twice the 25 to 28 seconds the upgrade took
+# on the boots measured on real Fly.
+BROWSER_HEALTH_SECONDS = 60
 
-# How long a start waits for Fly's checks to pass and settle once Fly has
-# reported the machine started: ``chrome_cdp`` passes on a read within about
-# 28s (browser up) + 10s (the check's interval) + 1s (our read) of the
-# start, plus the 5s settle: about 44s. 90s is about twice that, on the two
-# boots measured.
-BROWSER_HEALTH_SECONDS = 90
+# One probe is given at most this long: the exec's own timeout
+# (``MachineService.READY_EXEC_TIMEOUT_SECONDS``, 5s) plus a little for the
+# API call around it; the HTTP client allows the same.
+BROWSER_HEALTH_PROBE_SECONDS = 8
 
-# One read of the machine is given at most this long.
-BROWSER_HEALTH_PROBE_SECONDS = 5
-
-# Pause between two reads that did not show the check passing.
+# Pause between two probes that did not answer ready.
 BROWSER_HEALTH_INTERVAL_SECONDS = 1.0
 
-# The checks every browser machine carries (``MachineService.create_machine``);
-# a start waits for all of them. A machine created before ``chrome_cdp`` was
-# added has only ``steel_health``: it is never ready through the gate.
+# The check every browser machine carries (``MachineService.create_machine``):
+# liveness, read by the dead watcher and a session's hot claim. Not a
+# readiness signal (above).
 STEEL_HEALTH_CHECK = "steel_health"
-CHROME_CDP_CHECK = "chrome_cdp"
-REQUIRED_CHECKS = (STEEL_HEALTH_CHECK, CHROME_CDP_CHECK)
 
-# Once every required check reads passing and fresh, reads must keep showing
-# that for this long before the machine counts as ready: Steel accepts the
-# WebSocket upgrade about 3 seconds after Chromium's port opens.
-READY_SETTLE_SECONDS = 5
-
-# How long after a machine's last start on Fly a critical check is not held
-# against it: the longest boot a start waits for (90s), plus one evaluation
-# of Fly's checks after the browser answers (their 10s interval and 5s
+# How long after a machine's last start on Fly a critical ``steel_health``
+# is not held against it: the longest boot a start waits for (60s), plus one
+# evaluation of the check after Steel answers (its 10s interval and 5s
 # timeout). Timed from Fly's ``start``/``started`` event (``last_start``),
 # not from the row's last change, which every assignment resets. Used by the
 # dead watcher and by a session's hot claim.
 BOOT_GRACE_SECONDS = (
     BROWSER_HEALTH_SECONDS + STEEL_HEALTH_INTERVAL_SECONDS + STEEL_HEALTH_TIMEOUT_SECONDS
-)  # 105 seconds
+)  # 75 seconds
 
 # The deadline of a ``starting`` row: the start request (30s), the wait for
 # Fly to report it started (30s, which the HTTP client bounds at 35), then
-# the browser's health wait (90s), all ``DEADLINE_MARGIN_SECONDS`` before the
+# the readiness wait (60s), all ``DEADLINE_MARGIN_SECONDS`` before the
 # deadline, with 20 seconds to spare, as the old 90-second deadline had over
-# the start and the wait alone. Only ``starting`` rows wait this long for the
-# dead watcher; the other in-flight states keep ``DEADLINE_SECONDS``.
-STARTING_DEADLINE_SECONDS = 180
+# the start and the wait alone: 30 + 35 + 60 + 5 + 20. Only ``starting`` rows
+# wait this long for the dead watcher; the other in-flight states keep
+# ``DEADLINE_SECONDS``.
+STARTING_DEADLINE_SECONDS = 150
 
 
 def deadline_for(state: str) -> int:
@@ -471,33 +457,14 @@ async def claimed_call(
 
 
 class BrowserUnhealthy(FlyCallFailed):
-    """Fly reported the machine started, but its ``steel_health`` check did
-    not pass within ``BROWSER_HEALTH_SECONDS`` (or the time the claim had
-    left). Handled as a failed start: the row stays ``starting``, and
+    """Fly reported the machine started, but the readiness probe did not
+    answer ready within ``BROWSER_HEALTH_SECONDS`` (or the time the claim
+    had left). Handled as a failed start: the row stays ``starting``, and
     the dead watcher decides past the deadline from what Fly reports."""
 
 
-# A probe of one machine's browser: True when it is healthy.
+# A probe of one machine's browser: True when it is ready.
 HealthProbe = Callable[[], Awaitable[bool]]
-
-# What one read of a machine says about its ``steel_health`` check.
-FRESH_PASSING = "fresh_passing"  # passing, evaluated since the machine's latest start
-UNDATED_PASSING = "undated_passing"  # passing, but its age cannot be told
-NOT_HEALTHY = "not_healthy"  # anything else
-
-
-def _check_time(value: object) -> float | None:
-    """A check's ``updated_at`` (RFC 3339, Fly's clock) as epoch seconds, or
-    None when it cannot be read."""
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.timestamp()
 
 
 def _latest_start(machine: dict) -> float | None:
@@ -526,124 +493,37 @@ def last_start(machine: dict | None) -> float | None:
     return _latest_start(machine) if isinstance(machine, dict) else None
 
 
-def _named_check(machine: dict | None, name: str) -> dict | None:
-    """The machine's one check called ``name``, or None when the read
-    carries no such check (or several) in a shape Fly documents."""
-    if not isinstance(machine, dict) or not isinstance(machine.get("checks"), list):
-        return None
-    named = [c for c in machine["checks"] if isinstance(c, dict) and c.get("name") == name]
-    if len(named) != 1 or not isinstance(named[0].get("status"), str):
-        return None
-    return named[0]
-
-
-def check_status(machine: dict | None, name: str) -> str | None:
-    """The status of the machine's one check called ``name``, or None."""
-    found = _named_check(machine, name)
-    return found["status"] if found is not None else None
-
-
 def steel_health_status(machine: dict | None) -> str | None:
     """The status of the machine's one ``steel_health`` check, or None when
     the read carries no such check in a shape Fly documents."""
-    return check_status(machine, STEEL_HEALTH_CHECK)
+    if not isinstance(machine, dict) or not isinstance(machine.get("checks"), list):
+        return None
+    named = [
+        c for c in machine["checks"]
+        if isinstance(c, dict) and c.get("name") == STEEL_HEALTH_CHECK
+    ]
+    if len(named) != 1 or not isinstance(named[0].get("status"), str):
+        return None
+    return named[0]["status"]
 
 
 def any_check_critical(machine: dict | None) -> bool:
     """Whether any check on the machine reads ``critical`` (the dead
-    watcher's rule, so ``chrome_cdp`` counts as ``steel_health`` does)."""
+    watcher's rule)."""
     checks = machine.get("checks") if isinstance(machine, dict) else None
     if not isinstance(checks, list):
         return False
     return any(isinstance(c, dict) and c.get("status") == "critical" for c in checks)
 
 
-def lacks_cdp_check(machine: dict | None) -> bool:
-    """Whether the read shows the machine's checks but no ``chrome_cdp``
-    among them: a machine created before that check was added, which only
-    ``steel_health`` could vouch for, and that is never ready. A read with
-    no ``checks`` list at all says nothing either way."""
-    if not isinstance(machine, dict) or not isinstance(machine.get("checks"), list):
-        return False
-    return _named_check(machine, CHROME_CDP_CHECK) is None and any(
-        isinstance(c, dict) and c.get("name") == STEEL_HEALTH_CHECK for c in machine["checks"]
-    )
-
-
-def health_verdict(machine: dict | None) -> str:
-    """What a read of a machine (``find_machine``) says about its browser.
-
-    ``FRESH_PASSING`` only when the machine reads ``started`` and every
-    check in ``REQUIRED_CHECKS`` (``steel_health`` and ``chrome_cdp``) is
-    there exactly once, reads ``passing``, and has an ``updated_at`` not
-    older than the machine's latest ``start`` event with status ``started``:
-    each was evaluated since this boot, not left over from an earlier one.
-    ``UNDATED_PASSING`` when they all read ``passing`` but the start event
-    or any ``updated_at`` is missing or unreadable (and none is readably
-    stale). ``NOT_HEALTHY`` for everything else: either check ``critical``
-    or ``warning`` (what Fly reports for a stopped machine), a required
-    check missing (a machine with ``steel_health`` alone is never ready),
-    no ``checks`` list, any shape Fly does not document, a check older than
-    the start, a machine not ``started``."""
-    if not isinstance(machine, dict) or machine.get("state") != "started":
-        return NOT_HEALTHY
-    found = [_named_check(machine, name) for name in REQUIRED_CHECKS]
-    if any(c is None or c["status"] != "passing" for c in found):
-        return NOT_HEALTHY
-    started = _latest_start(machine)
-    times = [_check_time(c.get("updated_at")) for c in found]
-    if started is not None and any(t is not None and t < started for t in times):
-        return NOT_HEALTHY
-    if started is None or any(t is None for t in times):
-        return UNDATED_PASSING
-    return FRESH_PASSING
-
-
-def fly_health_probe(machine_svc: MachineService, machine_id: str) -> HealthProbe:
-    """One read of ``machine_id`` from Fly (``find_machine``), answering
-    whether its browser is ready by ``health_verdict``. Made right after
-    Fly reported the machine started.
-
-    A read is *passing* when it is ``FRESH_PASSING``, or when it is
-    ``UNDATED_PASSING`` and the read before it was passing too and at least
-    ``STEEL_HEALTH_INTERVAL_SECONDS`` have passed since Fly reported the
-    machine started: Fly has then evaluated the checks at least once during
-    this boot, so a ``passing`` left over from an earlier one would have
-    been replaced (a stopped machine's check reads ``warning``, so one
-    carried over is unlikely in the first place).
-
-    The machine is ready once reads have stayed passing for
-    ``READY_SETTLE_SECONDS`` since the first passing one, the settle: Steel
-    accepts a WebSocket a few seconds after Chromium's port opens. A read
-    that is not passing, or that fails, starts it all again.
-    """
-    loop = asyncio.get_running_loop()
-    began = loop.time()
-    undated_before = False
-    passing_since: float | None = None
+def ready_probe(machine_svc: MachineService, machine_id: str) -> HealthProbe:
+    """One readiness probe of ``machine_id`` (``MachineService.browser_ready``:
+    a WebSocket upgrade against Steel on localhost, run inside the machine
+    through Fly's exec API). No settle follows a ready answer: the probe
+    completed the very upgrade a session's WebSocket makes."""
 
     async def probe() -> bool:
-        nonlocal undated_before, passing_since
-        try:
-            verdict = health_verdict(await machine_svc.find_machine(machine_id))
-        except BaseException:
-            undated_before = False
-            passing_since = None
-            raise
-        now = loop.time()
-        if verdict == FRESH_PASSING:
-            passing = True
-        elif verdict == UNDATED_PASSING:
-            passing = undated_before and now - began >= STEEL_HEALTH_INTERVAL_SECONDS
-        else:
-            passing = False
-        undated_before = verdict == UNDATED_PASSING
-        if not passing:
-            passing_since = None
-            return False
-        if passing_since is None:
-            passing_since = now
-        return now - passing_since >= READY_SETTLE_SECONDS
+        return await machine_svc.browser_ready(machine_id)
 
     return probe
 
@@ -654,7 +534,7 @@ async def wait_until_healthy(
     *,
     is_leader: LeaderCheck | None = None,
 ) -> bool:
-    """Probe until the browser is healthy: True then, False once
+    """Probe until the browser is ready: True then, False once
     ``BROWSER_HEALTH_SECONDS`` have passed or ``end`` (loop clock) is
     reached, whichever comes first. Reads only: nothing is changed on Fly
     and no transaction is opened.
@@ -697,9 +577,9 @@ async def start_and_wait(
     is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Phase 2 of a cold start or a warm-up: ask Fly to start the claimed
-    machine, wait until Fly reports it started, then read the machine until
-    Fly's ``steel_health`` check passes (``wait_until_healthy`` with
-    ``fly_health_probe``).
+    machine, wait until Fly reports it started, then probe the browser
+    until it is ready (``wait_until_healthy`` with ``ready_probe``: a
+    WebSocket upgrade against Steel, run inside the machine).
 
     The start is re-checked like any mutation. The whole phase, re-check,
     start, wait and health wait together, ends ``DEADLINE_MARGIN_SECONDS``
@@ -714,7 +594,7 @@ async def start_and_wait(
     the machine started, or time runs out; ``BrowserUnhealthy`` (a
     ``FlyCallFailed``) when the browser does not answer healthy in time.
     With ``is_leader`` given, it is asked before the start, before the wait
-    and before each read of the check; ``NotLeader`` is raised, with nothing more
+    and before each probe; ``NotLeader`` is raised, with nothing more
     sent or read, when it answers False.
     """
     loop = asyncio.get_running_loop()
@@ -741,14 +621,14 @@ async def start_and_wait(
         raise FlyCallFailed("Fly did not report the machine started in time")
     began = loop.time()
     if not await wait_until_healthy(
-        fly_health_probe(machine_svc, claim.machine_id), end, is_leader=is_leader
+        ready_probe(machine_svc, claim.machine_id), end, is_leader=is_leader
     ):
         raise BrowserUnhealthy(
-            f"Fly's {' and '.join(REQUIRED_CHECKS)} checks did not pass and settle within "
+            f"the browser did not accept a WebSocket within "
             f"{loop.time() - began:.0f}s of Fly reporting the machine started"
         )
     logger.info(
-        f"Machine {claim.machine_id}: browser healthy {loop.time() - began:.1f}s "
+        f"Machine {claim.machine_id}: browser ready {loop.time() - began:.1f}s "
         f"after Fly reported it started"
     )
     return True

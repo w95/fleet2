@@ -146,6 +146,9 @@ def fly_service(
     svc.find_machine = AsyncMock(side_effect=by_id.get)
     svc.stop_machine = AsyncMock()
     svc.destroy_machine = AsyncMock()
+    # The readiness probe the watcher runs before it makes a starting
+    # machine hot: ready, unless a test says otherwise.
+    svc.browser_ready = AsyncMock(return_value=True)
     return svc
 
 
@@ -169,71 +172,63 @@ def fly_time(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def health_shape(
-    state: str,
-    status: str,
-    *,
-    checked: float,
-    started: float | None,
-    cdp: str | None = None,
-    cdp_checked: float | None = None,
-) -> dict:
+def health_shape(state: str, status: str, *, checked: float, started: float | None) -> dict:
     """The fields Fly's read of a machine carries about its health, in the
-    shape captured on real Fly: ``checks`` (``name``, ``status``,
-    ``output``, ``updated_at``) for ``steel_health`` and ``chrome_cdp``
-    (``cdp``, ``cdp_checked``: its status and time, by default those of
-    ``steel_health``; ``cdp="absent"`` leaves it out, as on a machine created
-    before it was added) and ``events`` (newest first, the timestamp in
-    milliseconds)."""
-    outputs = {
+    shape captured on real Fly: ``checks`` (``steel_health``: ``name``,
+    ``status``, ``output``, ``updated_at``) and ``events`` (newest first,
+    the timestamp in milliseconds)."""
+    output = {
         "passing": '{"status":"ok"}',
         "critical": "connect: connection refused",
         "warning": "the machine hasn't started",
-    }
-    output = outputs.get(status, "")
+    }.get(status, "")
     events = []
     if started is not None:
         events = [
             {"type": "start", "status": "started", "timestamp": int(started * 1000)},
             {"type": "start", "status": "starting", "timestamp": int(started * 1000) - 800},
         ]
-    checks = [
-        {"name": "steel_health", "status": status, "output": output,
-         "updated_at": fly_time(checked)}
-    ]
-    cdp = status if cdp is None else cdp
-    if cdp != "absent":
-        checks.append(
-            {"name": "chrome_cdp", "status": cdp, "output": outputs.get(cdp, ""),
-             "updated_at": fly_time(checked if cdp_checked is None else cdp_checked)}
-        )
-    return {"checks": checks, "events": events}
+    return {
+        "checks": [
+            {"name": "steel_health", "status": status, "output": output,
+             "updated_at": fly_time(checked)}
+        ],
+        "events": events,
+    }
+
+
+# What the readiness probe's exec answers on real Fly (``browser_ready``
+# reads these).
+EXEC_REFUSED = {"stdout": "ERR ECONNREFUSED\n", "stderr": "", "exit_code": 4, "exit_signal": 0}
+EXEC_RESET = {"stdout": "ERR ECONNRESET\n", "stderr": "", "exit_code": 4, "exit_signal": 0}
+EXEC_READY = {"stdout": "READY\n", "stderr": "", "exit_code": 0, "exit_signal": 0}
 
 
 def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
     """Give the mocked MachineService ``svc`` a browser with a boot, as on
-    real Fly: Fly reports a machine started at once, but its
-    ``steel_health`` check reads ``critical`` until the browser has booted.
+    real Fly: Fly reports a machine started at once, Steel answers a few
+    seconds later (``steel_health`` passing), and a WebSocket upgrade works
+    only once Chromium is up, later still.
 
-    Wraps ``svc.find_machine`` (whatever it answers for the machine's
-    state) to add Fly's ``checks`` and ``events``:
+    ``svc.browser_ready`` (the readiness probe) answers True only for a
+    machine whose last power call through ``svc`` was ``start_machine``,
+    and only once ``probes`` probes since that start have answered not
+    ready (``svc.browser_boot[machine_id]`` overrides it for one machine;
+    ``None``: never ready). The boot is counted in probes, so no test waits
+    in real time for it. ``svc.health_reads`` records ``(machine_id,
+    outcome)`` for every probe, the outcome being what the exec answered on
+    real Fly: ``refused`` (Steel not up), ``reset`` (Chromium not up),
+    ``ready``, or ``not_started``.
 
-    * a machine started through ``svc``: a ``start``/``started`` event at
-      the start; ``chrome_cdp`` ``critical`` for the first ``probes`` reads
-      after that start (``svc.browser_boot[machine_id]`` overrides it for
-      one machine; ``None``: it never passes), then ``passing``, evaluated
-      after the start; ``steel_health`` passing from half-way through that
-      boot, as Steel answers before Chromium is up. The boot is counted in
-      reads so no test waits in real time for it;
-    * a machine reading ``started`` that was never started through ``svc``
-      (a hot machine): booted long ago, ``passing``;
-    * any other state: ``warning``, "the machine hasn't started".
+    ``svc.find_machine`` is wrapped (whatever it answers for the state) to
+    add Fly's ``checks`` and ``events``: a machine started through ``svc``
+    reads ``steel_health`` ``passing``, evaluated since that start; one
+    reading ``started`` that was never started through ``svc`` (a hot
+    machine) booted long ago, ``passing``; any other state ``warning``. An
+    answer that already carries ``checks`` is left as it is.
 
-    An answer that already carries ``checks`` is left as it is.
-    ``svc.health_reads`` records ``(machine_id, status)`` for every read
-    that answered a started machine. Calling it again on a ``svc`` it has
-    already wrapped only sets the default boot to ``probes``. Returns
-    ``svc``."""
+    Calling it again on a ``svc`` it has already wrapped only sets the
+    default boot to ``probes``. Returns ``svc``."""
     if isinstance(getattr(svc, "health_reads", None), list):
         svc.browser_boot_default = probes
         return svc
@@ -241,10 +236,21 @@ def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
     svc.browser_boot = {}
     svc.health_reads = []
     starts: dict[str, tuple[int, float]] = {}
-    reads: dict[tuple[str, int], int] = {}
+    probed: dict[tuple[str, int], int] = {}
     base = svc.find_machine.side_effect
-
     plain = svc.find_machine.return_value
+
+    def sent(machine_id) -> int:
+        return sum(
+            1 for name, args, _ in svc.mock_calls
+            if name == "start_machine" and args[:1] == (machine_id,)
+        )
+
+    def start_time(machine_id) -> float | None:
+        count = sent(machine_id)
+        if count and starts.get(machine_id, (0, 0.0))[0] != count:
+            starts[machine_id] = (count, time.time() - 0.01)
+        return starts.get(machine_id, (0, None))[1]
 
     async def find(machine_id):
         if base is not None:
@@ -258,37 +264,32 @@ def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
         if not isinstance(found, dict) or "checks" in found:
             return found
         now = time.time()
-        sent = sum(
-            1 for name, args, _ in svc.mock_calls
-            if name == "start_machine" and args[:1] == (machine_id,)
-        )
-        if sent and starts.get(machine_id, (0, 0.0))[0] != sent:
-            starts[machine_id] = (sent, now - 0.01)
+        started_at = start_time(machine_id)
         if found.get("state") != "started":
-            last = starts.get(machine_id, (0, None))[1]
-            return {**found, **health_shape(found.get("state", ""), "warning", checked=now, started=last)}
-        if not sent:
-            status = "passing"
-            shape = health_shape("started", status, checked=now - 590, started=now - 600)
+            shape = health_shape(found.get("state", ""), "warning", checked=now, started=started_at)
+        elif started_at is None:
+            shape = health_shape("started", "passing", checked=now - 590, started=now - 600)
         else:
-            started_at = starts[machine_id][1]
-            count = reads.get((machine_id, sent), 0)
-            reads[(machine_id, sent)] = count + 1
-            boot = svc.browser_boot.get(machine_id, svc.browser_boot_default)
-            cdp = "passing" if boot is not None and count >= boot else "critical"
-            steel = "passing" if boot is None or count >= boot // 2 else "critical"
-            if boot is None:
-                steel = "passing" if count >= 1 else "critical"
-            status = cdp  # what the boot is waiting for
-            shape = health_shape(
-                "started", steel, checked=now if steel == "passing" else started_at,
-                started=started_at, cdp=cdp,
-                cdp_checked=now if cdp == "passing" else started_at,
-            )
-        svc.health_reads.append((machine_id, status))
+            shape = health_shape("started", "passing", checked=now, started=started_at)
         return {**found, **shape}
 
+    async def ready(machine_id):
+        count = sent(machine_id)
+        if count == 0 or last_power_call(svc, machine_id) != "start_machine":
+            svc.health_reads.append((machine_id, "not_started"))
+            return False
+        start_time(machine_id)
+        seen = probed.get((machine_id, count), 0)
+        probed[(machine_id, count)] = seen + 1
+        boot = svc.browser_boot.get(machine_id, svc.browser_boot_default)
+        if boot is not None and seen >= boot:
+            svc.health_reads.append((machine_id, "ready"))
+            return True
+        svc.health_reads.append((machine_id, "refused" if seen == 0 else "reset"))
+        return False
+
     svc.find_machine = AsyncMock(side_effect=find)
+    svc.browser_ready = AsyncMock(side_effect=ready)
     return svc
 
 

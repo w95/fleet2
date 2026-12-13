@@ -1,15 +1,19 @@
-"""The browser's boot, as real Fly showed it on the first deploy: Fly reports
-a machine ``started`` about a second after a start, the browser answers its
-health check 25 to 30 seconds later, and Fly's ``steel_health`` check reads
-``critical`` in between. The fake Fly models that boot (a few seconds here,
-``FAKEFLY_BROWSER_BOOT_SECONDS``; longer per machine through ``timing``).
+"""The browser's boot, as real Fly showed it: Fly reports a machine
+``started`` about a second after a start, Steel answers /v1/health (and
+``steel_health`` passes) a few seconds later, before it launches Chromium,
+and a WebSocket upgrade through Steel works only once Chromium is up (25 to
+28 seconds after the boot). The fake Fly models that boot (a few seconds
+here; longer per machine through ``timing``) and answers the exec readiness
+probe as real Fly did.
 
 * No machine is destroyed as ``health_check_failed`` while it boots: the
-  replenisher makes a machine hot only once Fly's check on it passes (read
-  through the Machines API), and the dead watcher gives a machine a boot
-  grace from Fly's last start.
-* A session created through a cold start answers a WebSocket at once.
-* A browser that never answers is never handed out, and the machine is
+  replenisher makes a machine hot only once the readiness probe answers
+  READY, and the dead watcher gives a machine a boot grace from Fly's last
+  start.
+* A session created through a cold start answers a WebSocket at once. With
+  the gate removed, or on ``steel_health`` alone, it would get 502: Steel is
+  up seconds before the upgrade works.
+* A browser that never comes up is never handed out, and the machine is
   replaced."""
 
 import json
@@ -20,8 +24,8 @@ from faults import only_cold_machines
 from harness import KEY_A, proxy_ws, wait_until
 
 # The control plane's numbers (backend/app/workers/phases.py, dead_watcher.py).
-BROWSER_HEALTH_SECONDS = 90
-STARTING_DEADLINE_SECONDS = 180
+BROWSER_HEALTH_SECONDS = 60
+STARTING_DEADLINE_SECONDS = 150
 WATCHER_PASS = 15
 
 
@@ -62,9 +66,11 @@ def test_no_machine_is_destroyed_as_unhealthy_while_it_boots(settled, control, d
         # Hot only once its browser answered: not when Fly said started.
         assert view["browser_ready"] is True
         assert hot_at >= view["ready_at"] - 0.5, (hot_at, view["ready_at"])
-        # Hot only once Fly's check passed (FAKEFLY_CHECK_LAG_SECONDS, 2s,
-        # after the browser answered), read with its start event.
+        # Hot only once the readiness probe answered READY: the upgrade
+        # works FAKEFLY_CDP_UPGRADE_SECONDS (2s) after Chromium is up.
         assert hot_at >= view["ready_at"] + 2 - 0.5, (hot_at, view["ready_at"])
+        probes = [c for c in fly.calls() if c["endpoint"] == "exec" and c["machine_id"] == warm]
+        assert probes and probes[-1]["status"] == 200
         assert view["checks"][0]["status"] == "passing"
         assert any(e["status"] == "started" for e in view["events"])
         started_at = max(t for t, state in view["history"] if state == "started")
@@ -110,12 +116,12 @@ def test_a_cold_start_session_answers_a_websocket_at_once(settled, control, db, 
 
 
 def test_a_browser_that_never_answers_is_not_handed_out_and_is_replaced(settled, control, db, fly):
-    """Every cold machine's browser would never answer: the warm-up after a
-    session takes the hot machine gives up on its machine after the health
-    budget (60s) and leaves it starting; the other cold machines then boot
-    normally. Past the starting deadline the dead watcher reads Fly's check
-    critical and queues the machine for destroy; the replenisher replaces
-    it."""
+    """Every cold machine's Chromium would never come up (Steel answers, so
+    steel_health passes): the warm-up after a session takes the hot machine
+    gives up on its machine after the readiness budget (60s) and leaves it
+    starting; the other cold machines then boot normally. Past the starting
+    deadline the dead watcher probes it once, finds it not ready and queues
+    it for destroy instead of making it hot; the replenisher replaces it."""
     began = time.time()
     for machine_id in settled["cold"]:
         fly.timing(machine_id, browser="never")
@@ -147,7 +153,7 @@ def test_a_browser_that_never_answers_is_not_handed_out_and_is_replaced(settled,
     # This test's transitions only: the machine was hot in earlier tests.
     since = [t for t in db.transitions(bad) if _epoch(t["created_at"]) >= began - 1]
     reasons = [t["reason"] for t in since]
-    assert "start_unhealthy" in reasons, reasons
+    assert "start_not_ready" in reasons, reasons
     assert ("starting", "destroy_queue") in [(t["from_state"], t["to_state"]) for t in since], since
     assert "hot" not in [t["to_state"] for t in since], since
     for sid in (s["id"], s2["id"]):
@@ -156,3 +162,20 @@ def test_a_browser_that_never_answers_is_not_handed_out_and_is_replaced(settled,
                and bad not in {m["id"] for m in fly.machines()},
                60, what="the pool is back to its size", interval=1.0)
     assert _since(db, began, "health_check_failed") == []
+
+
+def test_a_probe_that_runs_out_of_time_counts_as_not_ready(settled, control, db, fly):
+    """The exec answers 408 deadline_exceeded twice (the probe ran past its
+    5-second timeout): not ready, and the next probe decides. The cold start
+    still answers, with a working WebSocket."""
+    cold = only_cold_machines(control, db, fly, need=1)
+    since = fly.seq()
+    fly.fault("exec", mode="hang", seconds=60, count=2)
+    s = control.create_ok(KEY_A, ttl=300)
+    assert s["machine_id"] in cold
+    probes = [c for c in fly.calls(since) if c["endpoint"] == "exec"]
+    assert [c["status"] for c in probes[:2]] == [408, 408]
+    assert probes[-1]["status"] == 200
+    assert all(c["body"]["timeout"] == 5 for c in probes)
+    with proxy_ws(s["id"], "/devtools/browser/e2e") as ws:
+        assert json.loads(ws.recv(timeout=5))["machine_id"] == s["machine_id"]

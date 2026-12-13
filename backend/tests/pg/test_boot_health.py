@@ -10,9 +10,9 @@ through a cold start was ended in the second it was assigned:
     00:21:37 84e2e39a4d6d58 starting -> assigned (session_claim)
     00:21:37 84e2e39a4d6d58 assigned -> destroy_queue (health_check_failed)
 
-Here the fake browser boots over a number of probes, and the fake Fly
-reports the check critical until it has, and the dead watcher runs while the
-machine boots and again once it is assigned.
+Here the browser becomes ready after a number of readiness probes, the fake
+Fly reports the check critical until then, and the dead watcher runs while
+the machine boots and again once it is assigned.
 """
 
 from unittest.mock import AsyncMock, MagicMock
@@ -24,16 +24,15 @@ from app.services.pool_manager import PoolManager
 from app.services.proxy_service import ProxyService
 from app.workers import dead_watcher, replenisher
 from tests.pg.helpers import make_machine
-from app.workers.phases import check_status
 from tests.worker_support import boot_browser, fly, flow_service
 
 
 class BootingFly:
-    """``flow_service`` with a browser that boots over ``probes`` reads
-    (``boot_browser``: Fly's check critical until then, with the start
-    event), the Fly list answering what a read answers, and a record of the
-    pooled connections checked out at each read of a started machine.
-    ``during_boot`` runs at each read that sees the check critical."""
+    """``flow_service`` with a browser that is ready after ``probes``
+    readiness probes (``boot_browser``), Fly's reads (and list) reporting
+    ``steel_health`` critical with a fresh start event while it boots, as
+    real Fly did, and a record of the pooled connections checked out at
+    each probe. ``during_boot`` runs at each probe that finds it not ready."""
 
     def __init__(self, engine, probes: int) -> None:
         self.engine = engine
@@ -42,28 +41,27 @@ class BootingFly:
         self.during_boot = None
         self.override = None  # a fixed answer for every read, once set
         self.answered = False
-        self._watching = False
-        answer = self.svc.find_machine.side_effect
+        self.booting = False
+        ready = self.svc.browser_ready.side_effect
+        found_by = self.svc.find_machine.side_effect
+
+        async def probe(machine_id):
+            self.checked_out.append(engine.pool.checkedout())
+            result = await ready(machine_id)
+            self.answered = self.answered or result
+            self.booting = not result
+            if not result and self.during_boot is not None:
+                await self.during_boot(machine_id)
+            return result
 
         async def find(machine_id):
             if self.override is not None:
                 return self.override
-            found = await answer(machine_id)
-            if self._watching:
-                return found
-            status = check_status(found, "chrome_cdp")
-            if status in ("critical", "passing") and found.get("events"):
-                self.checked_out.append(engine.pool.checkedout())
-            if status == "passing":
-                self.answered = True
-            elif status == "critical" and self.during_boot is not None:
-                self._watching = True
-                try:
-                    await self.during_boot(machine_id)
-                finally:
-                    self._watching = False
-            return found
+            if self.booting:
+                return fly(machine_id, "started", critical=True, started_ago=2)
+            return await found_by(machine_id)
 
+        self.svc.browser_ready = AsyncMock(side_effect=probe)
         self.svc.find_machine = AsyncMock(side_effect=find)
 
         async def listed():
@@ -161,21 +159,21 @@ async def test_warm_ups_run_together(pg_engine, pg_sessions, pg_seed, monkeypatc
         await db.commit()
     await pg_seed(*(make_machine(f"c{i}", pool="cold") for i in range(3)))
     svc = boot_browser(flow_service(), 3)
-    answer = svc.find_machine.side_effect
+    answer = svc.browser_ready.side_effect
     waiting: set[str] = set()
     most = 0
 
-    async def find(machine_id):
+    async def ready(machine_id):
         nonlocal most
-        found = await answer(machine_id)
-        if check_status(found, "chrome_cdp") == "critical":
-            waiting.add(machine_id)
-        else:
+        result = await answer(machine_id)
+        if result:
             waiting.discard(machine_id)
+        else:
+            waiting.add(machine_id)
         most = max(most, len(waiting))
-        return found
+        return result
 
-    svc.find_machine = AsyncMock(side_effect=find)
+    svc.browser_ready = AsyncMock(side_effect=ready)
 
     await replenisher.run_once(svc, pg_sessions)
 
@@ -183,28 +181,28 @@ async def test_warm_ups_run_together(pg_engine, pg_sessions, pg_seed, monkeypatc
     assert most == 3
 
 
-async def test_steel_health_passing_alone_does_not_assign_a_machine(
+async def test_a_browser_never_ready_does_not_assign_a_machine(
     pg_engine, pg_sessions, pg_seed, monkeypatch
 ):
-    """Steel answers /v1/health before Chromium is up: with chrome_cdp still
-    critical the cold start fails its health wait and nothing is assigned."""
+    """Steel answers /v1/health (steel_health passing) but the upgrade never
+    works: the cold start fails its readiness wait and nothing is
+    assigned."""
+    import pytest
+
     from app.services.pool_manager import NoMachines
     from app.workers import phases
 
     monkeypatch.setattr(phases, "BROWSER_HEALTH_SECONDS", 0.3)
     await pg_seed(make_machine("m1", pool="cold"))
-    svc = boot_browser(flow_service(), None)  # steel passes, chrome_cdp never
+    svc = boot_browser(flow_service(), None)  # never ready
     pm = PoolManager(svc, MagicMock(), ProxyService(svc), session_factory=pg_sessions)
-
-    import pytest
 
     with pytest.raises(NoMachines):
         await pm.create_session(ttl=600, api_key="k")
 
     assert await _pool(pg_sessions, "m1") == "starting"
-    statuses = {(check_status(r, "steel_health"), check_status(r, "chrome_cdp"))
-                for r in [await svc.find_machine("m1")]}
-    assert statuses == {("passing", "critical")}
+    assert phases.steel_health_status(await svc.find_machine("m1")) == "passing"
+    assert {r[1] for r in svc.health_reads} == {"refused", "reset"}
 
 
 async def test_a_dead_hot_machine_is_queued_for_destroy_by_the_hot_claim(pg_sessions, pg_seed):

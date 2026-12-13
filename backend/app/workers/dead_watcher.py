@@ -41,8 +41,11 @@ Rules every repair follows:
   ``BOOT_GRACE_SECONDS`` ago, by Fly's ``start``/``started`` event; only
   when Fly's answer has no such event, once the row has been in its state
   that long (a null ``state_changed_at`` counts as old). A ``starting`` row
-  past its deadline whose check is critical is queued for destroy
-  (``start_unhealthy``) only past the same grace. Fly
+  past its deadline that Fly reports started: ``steel_health`` critical
+  past the same grace → ``destroy_queue`` (``start_unhealthy``); critical
+  inside it → left for the next pass; otherwise one readiness probe
+  decides (``_confirm_ready``): ready → ``hot``, not ready →
+  ``destroy_queue`` (``start_not_ready``). Fly
   reports the check critical while the browser boots, and for up to one
   evaluation after it answers. Starts already wait for that check to pass
   before making a machine ``hot`` or ``assigned``; the grace is the second line of
@@ -112,6 +115,7 @@ from app.services.machine_service import MachineService
 from app.workers.cycles import DEAD_WATCHER, worker_cycles
 from app.workers.phases import (
     BOOT_GRACE_SECONDS,
+    BROWSER_HEALTH_PROBE_SECONDS,
     LeaderCheck,
     Leadership,
     NotLeader,
@@ -119,7 +123,6 @@ from app.workers.phases import (
     confirm,
     deadline_for,
     fly_phase,
-    lacks_cdp_check,
     last_start,
     require_leader,
     run_bounded,
@@ -222,8 +225,7 @@ def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
 
 
 def _health_critical(fly: dict) -> bool:
-    """Whether Fly reports any critical health check (``steel_health`` or
-    ``chrome_cdp``). Checks in a shape Fly does not document say nothing, so
+    """Whether Fly reports any critical health check (``steel_health``). Checks in a shape Fly does not document say nothing, so
     they never count as critical."""
     checks = fly.get("checks")
     if not isinstance(checks, list):
@@ -275,17 +277,6 @@ def decide(
         if gone:
             return lost()
         if fly_state == "started":
-            if lacks_cdp_check(fly):
-                # Created before the chrome_cdp check: only steel_health
-                # vouches for it, which does not mean Chromium is up. Never
-                # made hot; recreated instead.
-                return Repair(
-                    MOVE,
-                    "missing_chrome_cdp_check",
-                    to_state=states.DESTROY_QUEUE,
-                    event="machine_unhealthy",
-                    details="started without a chrome_cdp check",
-                )
             if _health_critical(fly) and not past_boot_grace(snapshot, fly, now):
                 # Fly started it again only just (a start sent late): its
                 # check may still lag. Left for the next pass.
@@ -611,6 +602,16 @@ async def reconcile(
         )
         return False
     repair = decide(snapshot, fresh, now)
+    if (
+        repair is not None
+        and snapshot.pool == states.STARTING
+        and repair.action == MOVE
+        and repair.to_state == states.HOT
+    ):
+        # Fly says started and steel_health is not critical, but Steel
+        # answers /v1/health before Chromium is up: hot only if the
+        # browser takes a WebSocket now (one probe).
+        repair = await _confirm_ready(machine_svc, snapshot, repair, is_leader)
     if repair is None:
         logger.info(
             f"Machine {snapshot.id}: the list was stale "
@@ -620,6 +621,38 @@ async def reconcile(
         return False
     return await apply_repair(
         session_factory, machine_svc, snapshot, repair, is_leader=is_leader
+    )
+
+
+async def _confirm_ready(
+    machine_svc: MachineService,
+    snapshot: MachineSnapshot,
+    repair: Repair,
+    is_leader: LeaderCheck | None,
+) -> Repair | None:
+    """For a ``starting`` row past its deadline about to be made ``hot``:
+    one readiness probe (``MachineService.browser_ready``), bounded by
+    ``phases.BROWSER_HEALTH_PROBE_SECONDS`` and gated on leadership. Ready:
+    the repair stands. Not ready: ``destroy_queue`` (``start_not_ready``)
+    instead, as no start would make it hot either. A probe that fails or
+    runs out says nothing: the row is skipped for this pass."""
+    require_leader(is_leader)
+    try:
+        async with asyncio.timeout(BROWSER_HEALTH_PROBE_SECONDS):
+            ready = await machine_svc.browser_ready(snapshot.id)
+    except Exception as e:
+        logger.warning(
+            f"Could not probe machine {snapshot.id}'s browser ({e!r}); skipped this pass"
+        )
+        return None
+    if ready:
+        return repair
+    return Repair(
+        MOVE,
+        "start_not_ready",
+        to_state=states.DESTROY_QUEUE,
+        event="machine_unhealthy",
+        details="started past the start deadline, browser not taking a WebSocket",
     )
 
 

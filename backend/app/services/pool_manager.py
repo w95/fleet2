@@ -107,10 +107,8 @@ _HOT_STOPPED = "stopped"
 _HOT_GONE = "gone"  # 404, or reported destroyed
 _HOT_UNREADABLE = "unreadable"  # the read failed or ran out of time
 _HOT_OTHER = "other"  # any other state Fly reported
-# Started, but a Fly health check is critical long after its last start
-# (past ``phases.BOOT_GRACE_SECONDS``): a browser that has died. Or started
-# with ``steel_health`` but no ``chrome_cdp`` check: a machine created before
-# that check was added, never ready (``phases.lacks_cdp_check``).
+# Started, but Fly's health check is critical long after its last start
+# (past ``phases.BOOT_GRACE_SECONDS``): a browser that has died.
 _HOT_UNHEALTHY = "unhealthy"
 
 # States each admin machine action accepts; anything else answers 409, decided
@@ -175,12 +173,11 @@ class NoMachines(RuntimeError):
 # reports stopped or gone, then another), then one cold start, then the
 # uncordon and metadata writes of a normal registration.
 #
-# A cold start includes the wait for Fly's health checks on the browser
-# (``steel_health`` and ``chrome_cdp``) to pass and settle
-# (``phases.BROWSER_HEALTH_SECONDS``): on real Fly Chromium's port opens
-# about 25 seconds after the start, and a session is never answered before
-# the machine can take its WebSocket. That wait is the largest part of a
-# cold start's budget.
+# A cold start includes the wait for the browser to be ready
+# (``phases.BROWSER_HEALTH_SECONDS``): a WebSocket upgrade against Steel,
+# probed inside the machine, works about 25 to 28 seconds after the start on
+# real Fly, and a session is never answered before it does. That wait is the
+# largest part of a cold start's budget.
 #
 # Any attempt after the first of its kind (another hot machine, another cold
 # start) begins only while what is left of the deadline still holds its
@@ -195,13 +192,11 @@ class NoMachines(RuntimeError):
 # machine. The two hot attempts and the cold start fit with registration's
 # 10 seconds to spare. A cold machine that fails fast (its start refused,
 # its claim taken over) is followed by the next one; one that fails slowly
-# (a start that hangs to its 30-second bound, a health check that does not
-# pass within its 90 seconds) leaves less than a whole cold start's budget, so
+# (a start that hangs to its 30-second bound, a browser that is not ready
+# within its 60 seconds) leaves less than a whole cold start's budget, so
 # the request then answers 503 and that machine stays ``starting`` for the
 # dead watcher, as after any failed start. In the normal case a cold start
-# takes Chromium's boot, the check's next evaluation and the settle, about 35
-# to 45
-# seconds on real Fly.
+# takes Chromium's boot, about 25 to 35 seconds on real Fly.
 HOT_ATTEMPT_SECONDS = (
     ops.LOCK_TIMEOUT_SECONDS  # the claim
     + HOT_CHECK_SECONDS  # the read from Fly
@@ -214,11 +209,11 @@ COLD_ATTEMPT_SECONDS = (
     + phases._WAIT_CLIENT_SLACK_SECONDS  # the wait, as the HTTP client bounds it
     + phases.BROWSER_HEALTH_SECONDS  # the browser's boot
     + ops.LOCK_TIMEOUT_SECONDS  # the outcome
-)  # 165 seconds
+)  # 135 seconds
 REGISTRATION_SECONDS = 10
 CREATE_DEADLINE_SECONDS = (
     2 * HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS + REGISTRATION_SECONDS
-)  # 205 seconds
+)  # 175 seconds
 
 # The database's side of the same bound, on every transaction a creation
 # opens (``ops.bounded_sessions``), besides the lock timeout. The statement
@@ -466,9 +461,9 @@ class ReleaseResult:
 
 
 def _unhealthy_past_grace(fresh: dict) -> bool:
-    """Whether a read of a hot machine shows a browser that has died: any
-    of Fly's checks (``steel_health``, ``chrome_cdp``) ``critical``, as the
-    dead watcher counts them, and the machine last started over
+    """Whether a read of a hot machine shows a browser that has died: Fly's
+    ``steel_health`` (any check) ``critical``, as the dead watcher counts
+    it, and the machine last started over
     ``phases.BOOT_GRACE_SECONDS`` ago by Fly's ``start``/``started`` event
     (against this host's clock). Inside the grace, with no readable start
     event, or with the checks ``passing``, ``warning`` or in an unknown
@@ -576,12 +571,12 @@ class PoolManager:
            machines, never the same one twice. Each is claimed (``cold →
            starting``) and committed, started and waited for within the
            claim's deadline, until Fly reports it started and then until
-           Fly's ``steel_health`` check passes (``phases.
+           its browser is ready (``phases.
            wait_until_healthy``), then one transaction moves it ``starting
            → assigned`` (guarded on the claim's generation) and inserts the
            session, so a session is never answered before its browser is
-           listening. Only a failed Fly start or wait, a check that does not
-           pass in time, or a claim taken over, moves on to the next
+           listening. Only a failed Fly start or wait, a browser not ready
+           in time, or a claim taken over, moves on to the next
            machine (while the deadline has room for it); that machine stays
            ``starting`` for the dead watcher. A database error aborts the
            request.
@@ -1109,8 +1104,6 @@ class PoolManager:
             return _HOT_GONE, "missing"
         state = fresh.get("state")
         if state == "started":
-            if phases.lacks_cdp_check(fresh):
-                return _HOT_UNHEALTHY, "started, without a chrome_cdp check"
             if _unhealthy_past_grace(fresh):
                 return _HOT_UNHEALTHY, "started, health check critical"
             return _HOT_STARTED, state
@@ -1124,8 +1117,8 @@ class PoolManager:
         """Phase 3 of a hot claim whose machine is not handed out.
         ``stopped``: ``starting → cold``. Gone (404, ``destroyed``):
         ``destroyed``, as the dead watcher finalises a machine gone from Fly.
-        Unhealthy (a check critical past the boot grace, or no ``chrome_cdp``
-        check): ``starting → destroy_queue`` (``health_check_failed``), as
+        Unhealthy (a check critical past the boot grace): ``starting →
+        destroy_queue`` (``health_check_failed``), as
         the dead watcher would; the read in hand already proves it. Each is
         guarded on the claim's generation, in its own transaction. A read
         that failed, or any other state: nothing is written, and the machine
@@ -1287,7 +1280,7 @@ class PoolManager:
                 )
                 raise
             except FlyCallFailed as e:
-                # A health check that never passed
+                # A browser that never became ready
                 # (phases.BrowserUnhealthy) is a failed start too.
                 last_error = f"Failed to start cold machine {claim.machine_id}: {e}"
                 logger.error(f"{last_error}; it stays starting for the dead watcher")
@@ -1600,9 +1593,9 @@ class PoolManager:
         """Start a ``cold`` machine and make it ``hot``, with the warm-up
         helper; any other state is refused with ``WrongState`` before any Fly
         call, and a paused pool with ``PoolPaused``. Like a warm-up, it
-        answers only once Fly's health check on the machine passes (up to
-        ``phases.BROWSER_HEALTH_SECONDS``). A failed start, or a check that
-        never passes, raises ``StartFailed`` and leaves the machine
+        answers only once the machine's browser is ready (up to
+        ``phases.BROWSER_HEALTH_SECONDS``). A failed start, or a browser that
+        is never ready, raises ``StartFailed`` and leaves the machine
         ``starting``."""
         claim = await _rollback_on_lock_timeout(self._claim_start(machine_id))
         try:

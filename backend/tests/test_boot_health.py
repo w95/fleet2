@@ -1,16 +1,15 @@
-"""The browser's boot: a machine is ``hot`` or ``assigned`` only once Fly's
-``steel_health`` check on it passes.
+"""The browser's boot: a machine is ``hot`` or ``assigned`` only once its
+browser takes a WebSocket.
 
 Seen on real Fly: a machine reads ``started`` about a second after a start
-request; its ``steel_health`` check reads ``critical`` until the browser
-answers, ``passing`` about 7 seconds after the start event, and ``warning``
-("the machine hasn't started") on a stopped machine. Steel listens on IPv4
-only, so the control plane cannot ask it over Fly's (IPv6) private network:
-starts read Fly's check through the Machines API (``phases.fly_health_probe``)
-and accept ``passing`` only when the check was evaluated since the machine's
-latest start. The in-process fake (``worker_support.boot_browser``) reports
-the check critical for a number of reads after each start, so no test waits
-for a boot in real time.
+request, Steel answers /v1/health about 7 seconds after it (before it
+launches Chromium), and a WebSocket upgrade through Steel works 25 to 28
+seconds after the boot. Starts therefore poll a one-time probe, run inside
+the machine through Fly's Machines exec API, that makes that upgrade against
+Steel on localhost (``MachineService.browser_ready``, ``phases.ready_probe``).
+The in-process fake (``worker_support.boot_browser``) answers not ready for
+a number of probes after each start, so no test waits for a boot in real
+time.
 """
 
 import asyncio
@@ -27,14 +26,10 @@ from app.services.pool_manager import NoMachines, PoolManager
 from app.services.proxy_service import ProxyService
 from app.workers import phases, replenisher
 from app.workers.phases import (
-    FRESH_PASSING,
-    NOT_HEALTHY,
-    UNDATED_PASSING,
     BrowserUnhealthy,
     Claim,
     FlyCallFailed,
     NotLeader,
-    health_verdict,
 )
 from tests.leader_support import Switch
 from tests.worker_support import (
@@ -68,226 +63,67 @@ def make_pm(svc, factory) -> PoolManager:
 
 
 def watch_health_reads(svc, factory, engine=None) -> list[tuple]:
-    """Wrap ``svc.find_machine`` so each read of a machine this mock has
-    started (a start's wait for its health check) records, before it is
-    answered, the pooled connections checked out at that moment and the
+    """Wrap ``svc.browser_ready`` so each readiness probe records, before it
+    is answered, the pooled connections checked out at that moment and the
     machine's state and session link as a new transaction sees them, then
-    the check's status. Returns the list of ``(machine_id, pool, session_id,
-    checked_out, status)``."""
+    what the probe found (``refused``, ``reset``, ``ready``, ...). Returns
+    the list of ``(machine_id, pool, session_id, checked_out, outcome)``."""
     seen: list[tuple] = []
-    answer = svc.find_machine.side_effect
+    answer = svc.browser_ready.side_effect
 
-    async def find(machine_id):
-        started = any(
-            name == "start_machine" and args[:1] == (machine_id,)
-            for name, args, _ in svc.mock_calls
-        )
-        if not started:
-            return await answer(machine_id)
+    async def ready(machine_id):
         checked_out = engine.pool.checkedout() if engine is not None else None
         stored = await row(factory, machine_id)
-        found = await answer(machine_id)
+        result = await answer(machine_id)
         seen.append((machine_id, stored.pool, stored.session_id, checked_out,
-                     phases.check_status(found, "chrome_cdp")))
-        return found
+                     svc.health_reads[-1][1]))
+        return result
 
-    svc.find_machine.side_effect = find
+    svc.browser_ready.side_effect = ready
     return seen
 
 
 # ---------------------------------------------------------------------------
-# What a read of the machine says
-# ---------------------------------------------------------------------------
-
-# Captured verbatim from real Fly: a started, healthy machine.
-# Captured verbatim from real Fly, before the chrome_cdp check existed.
-REAL_STEEL_ONLY = {
-    "id": "82d4d2ef020108",
-    "state": "started",
-    "checks": [{"name": "steel_health", "status": "passing",
-                "output": "{\"status\":\"ok\"}", "updated_at": "2026-12-13T01:50:19.68Z"}],
-    "events": [{"type": "start", "status": "started", "timestamp": 1797126612669},
-               {"type": "start", "status": "starting", "timestamp": 1797126611876}],
-}
-# The same machine with the chrome_cdp check added, passing later (Chromium's
-# port opens about 25 seconds after the start).
-CDP_PASSING = {"name": "chrome_cdp", "status": "passing", "output": "",
-               "updated_at": "2026-12-13T01:50:39.12Z"}
-REAL_STARTED = {**REAL_STEEL_ONLY, "checks": REAL_STEEL_ONLY["checks"] + [CDP_PASSING]}
-
-
-def with_check(status="passing", updated_at="2026-12-13T01:50:19.68Z", **fields):
-    """Both checks with ``status`` and ``updated_at``."""
-    out = {**REAL_STARTED, **fields}
-    out["checks"] = [
-        {**c, "status": status, "updated_at": updated_at} for c in REAL_STARTED["checks"]
-    ]
-    return out
-
-
-def with_cdp(**cdp):
-    """steel_health as captured (passing, fresh), chrome_cdp changed."""
-    return {**REAL_STARTED, "checks": [REAL_STEEL_ONLY["checks"][0], {**CDP_PASSING, **cdp}]}
-
-
-def test_both_checks_passing_and_fresh_is_freshly_passing():
-    assert health_verdict(REAL_STARTED) == FRESH_PASSING
-
-
-def test_steel_health_alone_is_never_ready():
-    """The real capture: /v1/health answers before Chromium is launched, so
-    a machine without the chrome_cdp check is never ready through the gate,
-    however fresh its steel_health."""
-    assert health_verdict(REAL_STEEL_ONLY) == NOT_HEALTHY
-    assert phases.lacks_cdp_check(REAL_STEEL_ONLY)
-    assert not phases.lacks_cdp_check(REAL_STARTED)
-
-
-@pytest.mark.parametrize(
-    "cdp",
-    [{"status": "critical"}, {"status": "warning"},
-     {"updated_at": "2026-12-13T01:50:10Z"}],  # stale: before the start
-    ids=["cdp-critical", "cdp-warning", "cdp-stale"],
-)
-def test_one_check_passing_is_not_enough(cdp):
-    assert health_verdict(with_cdp(**cdp)) == NOT_HEALTHY
-
-
-def test_a_stale_cdp_with_no_readable_steel_time_is_still_stale():
-    machine = with_cdp(updated_at="2026-12-13T01:50:10Z")
-    machine["checks"][0] = {**machine["checks"][0], "updated_at": "garbage"}
-    assert health_verdict(machine) == NOT_HEALTHY
-
-
-def test_a_passing_check_from_before_the_start_is_stale():
-    # Evaluated at 01:50:10, before the start event at 01:50:12.669.
-    assert health_verdict(with_check(updated_at="2026-12-13T01:50:10Z")) == NOT_HEALTHY
-
-
-def test_a_check_evaluated_at_the_start_instant_counts():
-    assert health_verdict(with_check(updated_at="2026-12-13T01:50:12.669Z")) == FRESH_PASSING
-
-
-def test_the_latest_started_event_is_the_one_compared():
-    later = with_check(updated_at="2026-12-13T01:50:19.68Z")
-    later["events"] = [
-        {"type": "start", "status": "started", "timestamp": 1797126612669},
-        {"type": "start", "status": "started", "timestamp": 1797126700000},  # a later start
-    ]
-    assert health_verdict(later) == NOT_HEALTHY
-
-
-@pytest.mark.parametrize(
-    "machine",
-    [
-        with_check("critical"),
-        with_check("warning"),
-        {**REAL_STARTED, "checks": []},
-        {k: v for k, v in REAL_STARTED.items() if k != "checks"},
-        {**REAL_STARTED, "checks": None},
-        {**REAL_STARTED, "checks": "passing"},
-        {**REAL_STARTED, "checks": ["passing"]},
-        {**REAL_STARTED, "checks": [{"name": "other", "status": "passing"}]},
-        {**REAL_STARTED, "checks": [{"status": "passing"}]},
-        {**REAL_STARTED, "checks": REAL_STARTED["checks"] * 2},
-        {**REAL_STARTED, "checks": [CDP_PASSING]},
-        with_check(state="stopped"),
-        with_check(state="starting"),
-        None,
-    ],
-    ids=["critical", "warning", "no-checks", "checks-missing", "checks-null",
-         "checks-string", "checks-of-strings", "other-check", "unnamed",
-         "two-each", "cdp-alone", "stopped", "starting", "404"],
-)
-def test_anything_else_is_not_healthy(machine):
-    assert health_verdict(machine) == NOT_HEALTHY
-
-
-@pytest.mark.parametrize(
-    "machine",
-    [
-        {k: v for k, v in REAL_STARTED.items() if k != "events"},
-        {**REAL_STARTED, "events": []},
-        {**REAL_STARTED, "events": [{"type": "start", "status": "started", "timestamp": "x"}]},
-        {**REAL_STARTED, "events": [{"type": "launch", "status": "started", "timestamp": 1}]},
-        with_check(updated_at="yesterday"),
-        with_check(updated_at="2026-12-13T01:50:19"),  # no zone
-        with_check(updated_at=None),
-    ],
-    ids=["no-events", "empty-events", "bad-timestamp", "no-start-event",
-         "bad-updated-at", "naive-updated-at", "no-updated-at"],
-)
-def test_a_passing_check_whose_age_cannot_be_told_is_undated(machine):
-    assert health_verdict(machine) == UNDATED_PASSING
-
-
-# ---------------------------------------------------------------------------
-# The probe: one read, and the rule for an undated passing
+# The probe
 # ---------------------------------------------------------------------------
 
 
-def _svc_answering(*answers):
+async def test_the_probe_asks_browser_ready_once_per_call():
     svc = MagicMock()
-    svc.find_machine = AsyncMock(side_effect=list(answers))
-    return svc
+    svc.browser_ready = AsyncMock(side_effect=[False, True])
+    probe = phases.ready_probe(svc, "m1")
 
-
-UNDATED = {k: v for k, v in REAL_STARTED.items() if k != "events"}
-
-
-async def test_a_fresh_passing_read_is_healthy_at_once():
-    probe = phases.fly_health_probe(_svc_answering(REAL_STARTED), "m1")
-    assert await probe() is True
-
-
-async def test_an_undated_passing_needs_two_reads_a_check_interval_after_the_start(monkeypatch):
-    monkeypatch.setattr(phases, "STEEL_HEALTH_INTERVAL_SECONDS", 0.2)
-    probe = phases.fly_health_probe(_svc_answering(*[UNDATED] * 4), "m1")
-
-    assert await probe() is False  # the first: not two yet
-    assert await probe() is False  # two, but too soon after the start
-    await asyncio.sleep(0.25)
-    assert await probe() is True
-
-
-async def test_a_failed_or_unhealthy_read_breaks_a_run_of_undated_reads(monkeypatch):
-    monkeypatch.setattr(phases, "STEEL_HEALTH_INTERVAL_SECONDS", 0)
-    probe = phases.fly_health_probe(
-        _svc_answering(UNDATED, RuntimeError("Fly 500"), UNDATED, with_check("critical"),
-                       UNDATED, UNDATED),
-        "m1",
-    )
-    assert await probe() is False
-    with pytest.raises(RuntimeError):
-        await probe()
-    assert await probe() is False  # the run began again
-    assert await probe() is False  # critical
     assert await probe() is False
     assert await probe() is True
+    assert [c.args for c in svc.browser_ready.await_args_list] == [("m1",), ("m1",)]
 
 
-async def test_a_stale_passing_is_not_accepted_however_often_it_is_read(monkeypatch):
-    monkeypatch.setattr(phases, "STEEL_HEALTH_INTERVAL_SECONDS", 0)
-    stale = with_check(updated_at="2026-12-13T01:50:10Z")
-    probe = phases.fly_health_probe(_svc_answering(*[stale] * 5), "m1")
-    assert [await probe() for _ in range(5)] == [False] * 5
+async def test_no_settle_follows_a_ready_answer():
+    """The probe completed the very upgrade a session's WebSocket makes: the
+    first ready answer is enough."""
+    svc = MagicMock()
+    svc.browser_ready = AsyncMock(return_value=True)
+    end = asyncio.get_running_loop().time() + 10
+
+    assert await phases.wait_until_healthy(phases.ready_probe(svc, "m1"), end) is True
+    svc.browser_ready.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
-# Not hot, not assigned, before the check passes
+# Not hot, not assigned, before the browser is ready
 # ---------------------------------------------------------------------------
 
 
-async def test_a_warm_up_makes_the_machine_hot_only_once_its_check_passes(factory):
+async def test_a_warm_up_makes_the_machine_hot_only_once_its_browser_is_ready(factory):
     await commit(factory, machine("m1", "cold"))
     svc = flow_service()
-    svc.browser_boot["m1"] = 3  # three reads see it critical: the boot
+    svc.browser_boot["m1"] = 3  # three probes see it not ready: the boot
     seen = watch_health_reads(svc, factory)
 
     assert await replenisher.warm_up(factory, svc) == replenisher.WARMED
 
     assert [s[1] for s in seen] == ["starting"] * 4
-    assert [s[4] for s in seen] == ["critical"] * 3 + ["passing"]
+    assert [s[4] for s in seen] == ["refused", "reset", "reset", "ready"]
     assert (await row(factory, "m1")).pool == "hot"
     assert await transitions(factory, "m1") == [
         ("cold", "starting", "replenisher_warm"),
@@ -295,7 +131,7 @@ async def test_a_warm_up_makes_the_machine_hot_only_once_its_check_passes(factor
     ]
 
 
-async def test_a_cold_start_assigns_the_machine_only_once_its_check_passes(factory):
+async def test_a_cold_start_assigns_the_machine_only_once_its_browser_is_ready(factory):
     await commit(factory, machine("m1", "cold"))
     svc = flow_service()
     svc.browser_boot["m1"] = 2
@@ -305,15 +141,15 @@ async def test_a_cold_start_assigns_the_machine_only_once_its_check_passes(facto
 
     assert view["machine_id"] == "m1"
     assert [(s[1], s[2]) for s in seen] == [("starting", None)] * 3
-    assert seen[-1][4] == "passing"
+    assert seen[-1][4] == "ready"
     stored = await row(factory, "m1")
     assert (stored.pool, stored.session_id) == ("assigned", view["id"])
     names = [c[0] for c in svc.mock_calls]
-    last_read = max(i for i, name in enumerate(names) if name == "find_machine")
+    last_read = max(i for i, name in enumerate(names) if name == "browser_ready")
     assert names.index("uncordon") > last_read
 
 
-async def test_an_admin_start_answers_only_once_the_check_passes(factory):
+async def test_an_admin_start_answers_only_once_the_browser_is_ready(factory):
     await commit(factory, machine("m1", "cold"))
     svc = flow_service()
     svc.browser_boot["m1"] = 2
@@ -325,19 +161,21 @@ async def test_an_admin_start_answers_only_once_the_check_passes(factory):
     assert (await row(factory, "m1")).pool == "hot"
 
 
-async def test_the_fake_reports_the_shapes_fly_does():
+async def test_the_fake_boots_as_real_fly_did():
     svc = flow_service()
+    assert await svc.browser_ready("m1") is False  # never started
+    assert svc.health_reads[-1] == ("m1", "not_started")
+    svc.browser_boot["m1"] = 2
+    await svc.start_machine("m1")
+    assert [await svc.browser_ready("m1") for _ in range(3)] == [False, False, True]
+    assert [r[1] for r in svc.health_reads[-3:]] == ["refused", "reset", "ready"]
+    # Steel's liveness check reads passing meanwhile: not a readiness signal.
+    assert phases.steel_health_status(await svc.find_machine("m1")) == "passing"
+    await svc.stop_machine("m1")
+    assert await svc.browser_ready("m1") is False
     stopped = await svc.find_machine("m1")
-    assert stopped["state"] == "started"  # never touched: a hot machine
-    assert health_verdict(stopped) == FRESH_PASSING
-    await svc.start_machine("m2")
-    svc.browser_boot["m2"] = 1
-    assert phases.check_status(await svc.find_machine("m2"), "chrome_cdp") == "critical"
-    assert health_verdict(await svc.find_machine("m2")) == FRESH_PASSING
-    await svc.stop_machine("m2")
-    after = await svc.find_machine("m2")
-    assert after["checks"][0]["status"] == "warning"
-    assert after["checks"][0]["output"] == "the machine hasn't started"
+    assert stopped["checks"][0]["status"] == "warning"
+    assert stopped["checks"][0]["output"] == "the machine hasn't started"
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +183,7 @@ async def test_the_fake_reports_the_shapes_fly_does():
 # ---------------------------------------------------------------------------
 
 
-async def test_a_warm_up_whose_check_never_passes_fails_within_its_budget(factory, monkeypatch):
+async def test_a_warm_up_whose_browser_is_never_ready_fails_within_its_budget(factory, monkeypatch):
     monkeypatch.setattr(phases, "BROWSER_HEALTH_SECONDS", 0.3)
     await commit(factory, machine("m1", "cold"))
     svc = flow_service()
@@ -361,7 +199,7 @@ async def test_a_warm_up_whose_check_never_passes_fails_within_its_budget(factor
     assert await transitions(factory, "m1") == [("cold", "starting", "replenisher_warm")]
 
 
-async def test_a_cold_start_whose_check_never_passes_moves_on_to_the_next_machine(
+async def test_a_cold_start_whose_browser_is_never_ready_moves_on_to_the_next_machine(
     factory, monkeypatch
 ):
     monkeypatch.setattr(phases, "BROWSER_HEALTH_SECONDS", 0.3)
@@ -440,7 +278,7 @@ async def test_the_health_wait_ends_with_the_claims_window(factory, monkeypatch)
 # ---------------------------------------------------------------------------
 
 
-async def test_warm_ups_wait_for_their_checks_together(factory, monkeypatch):
+async def test_warm_ups_wait_for_their_browsers_together(factory, monkeypatch):
     monkeypatch.setattr(replenisher, "RATE_LIMIT_SECONDS", 0)
     await commit(
         factory,
@@ -455,15 +293,15 @@ async def test_warm_ups_wait_for_their_checks_together(factory, monkeypatch):
     await replenisher.run_once(svc, factory)
 
     assert {r.pool for r in [await row(factory, f"c{i}") for i in range(3)]} == {"hot"}
-    # Every start was sent before any machine's check passed.
-    names = [(c[0], c[1][:1]) for c in svc.mock_calls if c[0] in ("start_machine", "find_machine")]
-    first_pass = next(i for i, s in enumerate(seen) if s[4] == "passing")
-    assert sum(1 for s in seen[:first_pass] if s[4] == "critical") >= 3
+    # Every start was sent before any machine's browser was ready.
+    names = [(c[0], c[1][:1]) for c in svc.mock_calls if c[0] in ("start_machine", "browser_ready")]
+    first_pass = next(i for i, s in enumerate(seen) if s[4] == "ready")
+    assert sum(1 for s in seen[:first_pass] if s[4] != "ready") >= 3
     assert svc.start_machine.await_count == 3
     assert len({s[0] for s in seen[:first_pass]}) == 3, names
 
 
-async def test_one_check_that_never_passes_does_not_stop_the_others(factory, monkeypatch):
+async def test_one_browser_never_ready_does_not_stop_the_others(factory, monkeypatch):
     monkeypatch.setattr(replenisher, "RATE_LIMIT_SECONDS", 0)
     monkeypatch.setattr(phases, "BROWSER_HEALTH_SECONDS", 0.5)
     await commit(
@@ -504,20 +342,19 @@ async def test_no_more_than_warm_concurrency_at_once(factory, monkeypatch):
         svc.browser_boot[f"c{i}"] = 2
     waiting: set[str] = set()
     most = 0
-    answer = svc.find_machine.side_effect
+    answer = svc.browser_ready.side_effect
 
-    async def find(machine_id):
+    async def ready(machine_id):
         nonlocal most
-        found = await answer(machine_id)
-        status = phases.check_status(found, "chrome_cdp")
-        if status == "critical":
-            waiting.add(machine_id)
-        elif machine_id in waiting:
+        result = await answer(machine_id)
+        if result:
             waiting.discard(machine_id)
+        else:
+            waiting.add(machine_id)
         most = max(most, len(waiting))
-        return found
+        return result
 
-    svc.find_machine.side_effect = find
+    svc.browser_ready.side_effect = ready
 
     await replenisher.run_once(svc, factory)
 
@@ -575,22 +412,24 @@ async def test_a_read_that_hangs_is_cut_off_and_the_next_one_counts(monkeypatch)
 
 
 def test_the_budgets_add_up():
-    # Real Fly: started 1s after the start request, the check passing 7s
-    # later, evaluated every 10s (5s timeout). 60s is three times that.
-    assert phases.BROWSER_HEALTH_SECONDS == 90
-    assert phases.BROWSER_HEALTH_SECONDS >= 3 * (7 + phases.STEEL_HEALTH_INTERVAL_SECONDS)
+    # Real Fly: the upgrade worked 25 to 28 seconds after the boot; 60s is
+    # about twice that.
+    assert phases.BROWSER_HEALTH_SECONDS == 60
+    assert phases.BROWSER_HEALTH_SECONDS >= 2 * 28
     assert (
         phases.START_REQUEST_SECONDS
         + phases.START_WAIT_SECONDS
         + phases._WAIT_CLIENT_SLACK_SECONDS
         + phases.BROWSER_HEALTH_SECONDS
         + phases.DEADLINE_MARGIN_SECONDS
-        <= phases.STARTING_DEADLINE_SECONDS - 20
+        + 20
+        == phases.STARTING_DEADLINE_SECONDS
+        == 150
     )
-    assert phases.deadline_for(states.STARTING) == phases.STARTING_DEADLINE_SECONDS == 180
+    assert phases.deadline_for(states.STARTING) == 150
     for state in (states.PROVISIONING, states.STOPPING, states.DESTROYING):
         assert phases.deadline_for(state) == phases.DEADLINE_SECONDS == 90
-    assert phases.BOOT_GRACE_SECONDS == 105
+    assert phases.BOOT_GRACE_SECONDS == 60 + 10 + 5 == 75
     assert phases.BROWSER_HEALTH_PROBE_SECONDS <= phases.CONFIRM_READ_SECONDS
 
 
@@ -619,17 +458,17 @@ async def test_a_leader_that_loses_the_lease_stops_polling(factory):
     svc = flow_service()
     svc.browser_boot["m1"] = None
     switch = Switch()
-    answer = svc.find_machine.side_effect
+    answer = svc.browser_ready.side_effect
     reads = []
 
-    async def find(machine_id):
+    async def ready(machine_id):
         reads.append(machine_id)
-        found = await answer(machine_id)
+        result = await answer(machine_id)
         if len(reads) == 2:
             switch.lose()
-        return found
+        return result
 
-    svc.find_machine.side_effect = find
+    svc.browser_ready.side_effect = ready
 
     with pytest.raises(NotLeader):
         await replenisher.warm_up(factory, svc, is_leader=switch)
@@ -658,11 +497,15 @@ def test_an_unhealthy_browser_is_a_failed_start():
     assert issubclass(BrowserUnhealthy, FlyCallFailed)
 
 
-def test_the_direct_probe_is_gone():
-    # Steel listens on IPv4 only; Fly's private network is IPv6.
+def test_the_rejected_signals_are_gone():
+    # The direct 6PN probe (Steel listens on IPv4 only) and the chrome_cdp
+    # check (no permanent check on a route that touches pages).
+    from app.services import machine_service
     from app.services.machine_service import MachineService
 
     assert not hasattr(MachineService, "browser_healthy")
+    assert not hasattr(phases, "REQUIRED_CHECKS")
+    assert not hasattr(machine_service, "CHROME_CDP_PATH")
 
 
 # ---------------------------------------------------------------------------
@@ -731,27 +574,6 @@ def test_the_hot_claims_rule_uses_flys_start_and_this_hosts_clock():
     assert not pool_manager._unhealthy_past_grace(dead)
 
 
-async def test_a_hot_machine_without_the_cdp_check_is_never_handed_out(factory):
-    """Created before chrome_cdp existed: steel_health alone vouches for it,
-    which does not mean Chromium is up."""
-    await commit(factory, machine("h1", "hot"), machine("h2", "hot"))
-    svc = flow_service()
-    reads = []
-
-    async def find(machine_id):
-        reads.append(machine_id)
-        if machine_id == reads[0]:
-            return {**REAL_STEEL_ONLY, "id": machine_id}
-        return fly(machine_id, "started", started_ago=600)
-
-    svc.find_machine.side_effect = find
-
-    view = await make_pm(svc, factory).create_session(ttl=300)
-
-    assert view["machine_id"] != reads[0]
-    assert (await row(factory, reads[0])).pool == "destroy_queue"
-
-
 async def test_a_skip_that_lost_its_claim_writes_nothing(factory, monkeypatch):
     """The skip's write is guarded on the claim's generation."""
     from sqlalchemy import update
@@ -781,53 +603,8 @@ def test_skip_hot_has_its_docstring():
 
 
 # ---------------------------------------------------------------------------
-# The settle, and the replenisher's stops
+# The replenisher's stops and cancellation
 # ---------------------------------------------------------------------------
-
-
-async def test_the_settle_holds_a_machine_after_both_checks_pass(monkeypatch):
-    monkeypatch.setattr(phases, "READY_SETTLE_SECONDS", 0.3)
-    svc = MagicMock()
-    svc.find_machine = AsyncMock(return_value=REAL_STARTED)
-    probe = phases.fly_health_probe(svc, "m1")
-
-    assert await probe() is False  # passing, settling
-    await asyncio.sleep(0.15)
-    assert await probe() is False
-    await asyncio.sleep(0.2)
-    assert await probe() is True
-
-
-async def test_a_read_that_stops_passing_restarts_the_settle(monkeypatch):
-    monkeypatch.setattr(phases, "READY_SETTLE_SECONDS", 0.2)
-    svc = MagicMock()
-    svc.find_machine = AsyncMock(
-        side_effect=[REAL_STARTED, with_cdp(status="critical"), REAL_STARTED, REAL_STARTED]
-    )
-    probe = phases.fly_health_probe(svc, "m1")
-
-    assert await probe() is False
-    await asyncio.sleep(0.25)
-    assert await probe() is False  # critical: settle lost
-    assert await probe() is False  # passing again, settle starts over
-    await asyncio.sleep(0.25)
-    assert await probe() is True
-
-
-def test_the_settle_is_about_five_seconds():
-    # The constant as shipped, read from the source: conftest zeroes it for
-    # the other tests.
-    import ast
-    import inspect
-
-    tree = ast.parse(inspect.getsource(phases))
-    values = {
-        t.id: n.value.value
-        for n in tree.body if isinstance(n, ast.Assign)
-        for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)
-    }
-    assert values["READY_SETTLE_SECONDS"] == 5
-    assert phases.REQUIRED_CHECKS == ("steel_health", "chrome_cdp")
 
 
 async def test_a_fast_failing_start_stops_the_claiming(factory, monkeypatch):
@@ -849,7 +626,7 @@ async def test_a_fast_failing_start_stops_the_claiming(factory, monkeypatch):
     assert pools == ["cold"] * 4 + ["starting"]
 
 
-async def test_a_check_that_never_passes_does_not_stop_the_claiming(factory, monkeypatch):
+async def test_a_browser_never_ready_does_not_stop_the_claiming(factory, monkeypatch):
     monkeypatch.setattr(replenisher, "RATE_LIMIT_SECONDS", 0.05)
     monkeypatch.setattr(phases, "BROWSER_HEALTH_SECONDS", 0.02)
     await commit(

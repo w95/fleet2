@@ -187,7 +187,7 @@ def test_the_table_covers_every_in_flight_state():
 
 
 # Written out: starting waits for the browser's boot as well as the start.
-DEADLINES = {"provisioning": 90, "starting": 180, "stopping": 90, "destroying": 90}
+DEADLINES = {"provisioning": 90, "starting": 150, "stopping": 90, "destroying": 90}
 
 
 def test_each_in_flight_state_has_its_deadline():
@@ -234,14 +234,14 @@ def test_the_boot_grace_covers_the_boot_and_one_check_evaluation():
     # The health wait (twice the 25-30s boot seen on real Fly), then Fly's
     # check interval and timeout: the check may read critical until its next
     # evaluation after the browser answers.
-    assert dead_watcher.BOOT_GRACE_SECONDS == phases.BOOT_GRACE_SECONDS == 90 + 10 + 5 == 105
+    assert dead_watcher.BOOT_GRACE_SECONDS == phases.BOOT_GRACE_SECONDS == 60 + 10 + 5 == 75
     assert dead_watcher.BOOT_GRACE_SECONDS >= phases.BROWSER_HEALTH_SECONDS + 10
 
 
 @pytest.mark.parametrize("pool", ["hot", "assigned"])
 @pytest.mark.parametrize(
     "age, acts",
-    [(0, False), (5, False), (104.999, False), (105, True), (600, True), (None, True)],
+    [(0, False), (5, False), (74.999, False), (75, True), (600, True), (None, True)],
     ids=["0s", "5s", "just-inside", "at-grace", "long-after", "null"],
 )
 def test_a_critical_check_counts_only_after_the_boot_grace(pool, age, acts):
@@ -289,7 +289,7 @@ async def test_a_session_just_assigned_by_a_cold_start_survives_its_booting_chec
     assert await transitions(factory, "m1") == []
 
     # Fly's last start now past the grace, and the check still critical.
-    svc = fly_service([fly("m1", "started", critical=True, started_ago=106)])
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=76)])
     await run_once(svc, factory)
 
     assert (await row(factory, "m1")).pool == "destroy_queue"
@@ -338,7 +338,7 @@ def test_an_assignment_does_not_give_a_long_running_machine_a_fresh_grace(pool):
 @pytest.mark.parametrize("pool", ["hot", "assigned"])
 @pytest.mark.parametrize(
     "started, acts",
-    [(0, False), (104.9, False), (105, True), (3600, True)],
+    [(0, False), (74.9, False), (75, True), (3600, True)],
     ids=["just-started", "just-inside", "at-grace", "long-ago"],
 )
 def test_the_grace_counts_from_flys_last_start(pool, started, acts):
@@ -351,7 +351,7 @@ def test_the_grace_counts_from_flys_last_start(pool, started, acts):
 @pytest.mark.parametrize("pool", ["hot", "assigned"])
 def test_without_events_the_grace_falls_back_to_the_row(pool):
     assert decide(_snap(pool, age=10), _started(None), NOW) is None
-    assert decide(_snap(pool, age=110), _started(None), NOW) is not None
+    assert decide(_snap(pool, age=80), _started(None), NOW) is not None
 
 
 def test_a_starting_row_is_queued_unhealthy_only_past_the_grace_from_flys_start():
@@ -1015,7 +1015,7 @@ async def test_the_fly_phase_gives_up_after_its_time_limit(
 def test_the_fly_phase_limit_is_well_inside_the_deadline():
     assert phases.FLY_PHASE_SECONDS == 30
     assert phases.FLY_PHASE_SECONDS * 2 <= phases.DEADLINE_SECONDS == 90
-    assert phases.DEADLINE_SECONDS <= phases.STARTING_DEADLINE_SECONDS == 180
+    assert phases.DEADLINE_SECONDS <= phases.STARTING_DEADLINE_SECONDS == 150
 
 
 # ---------------------------------------------------------------------------
@@ -2254,41 +2254,73 @@ async def test_a_slow_recheck_cannot_stretch_the_claim(
 
 
 # ---------------------------------------------------------------------------
-# chrome_cdp: Chromium's DevTools port
+# A starting row past its deadline is made hot only if the browser is ready
 # ---------------------------------------------------------------------------
 
 
-def _cdp_critical(seconds_before_now: float | None) -> dict:
-    """steel_health passing, chrome_cdp critical (Steel up, Chromium not)."""
-    entry = _started(seconds_before_now, critical=False)
-    entry["checks"] = [
-        {"name": "steel_health", "status": "passing"},
-        {"name": "chrome_cdp", "status": "critical"},
-    ]
-    return entry
+@pytest.mark.parametrize(
+    "ready, to_state, reason",
+    [(True, "hot", "dead_watcher_reconcile"), (False, "destroy_queue", "start_not_ready")],
+    ids=["ready", "not-ready"],
+)
+async def test_a_starting_row_is_probed_before_it_is_made_hot(factory, ready, to_state, reason):
+    """steel_health passing says only that Steel answers; the readiness
+    probe decides."""
+    await commit(factory, machine("m1", "starting", state_changed_at=ago(1000)))
+    svc = fly_service([fly("m1", "started", started_ago=600)])
+    svc.browser_ready = AsyncMock(return_value=ready)
+
+    await run_once(svc, factory)
+
+    svc.browser_ready.assert_awaited_once_with("m1")
+    assert (await row(factory, "m1")).pool == to_state
+    assert (await transitions(factory, "m1"))[-1][2] == reason
 
 
-@pytest.mark.parametrize("pool", ["hot", "assigned"])
-def test_a_critical_cdp_check_counts_like_a_critical_steel_check(pool):
-    # With the same grace: inside it nothing, past it the same repair.
-    assert decide(_snap(pool, age=10_000), _cdp_critical(10), NOW) is None
-    repair = decide(_snap(pool, age=10_000), _cdp_critical(200), NOW)
-    assert repair is not None and repair.reason == "health_check_failed"
+async def test_a_probe_that_fails_skips_the_row_for_the_pass(factory):
+    await commit(factory, machine("m1", "starting", state_changed_at=ago(1000)))
+    svc = fly_service([fly("m1", "started", started_ago=600)])
+    svc.browser_ready = AsyncMock(side_effect=RuntimeError("Fly answered 500"))
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "starting"
 
 
-def test_a_starting_row_with_a_critical_cdp_check_is_start_unhealthy():
-    repair = decide(_snap("starting", age=1000), _cdp_critical(200), NOW)
-    assert repair is not None and repair.reason == "start_unhealthy"
-    assert decide(_snap("starting", age=1000), _cdp_critical(10), NOW) is None
+async def test_no_probe_for_a_critical_or_stopped_starting_row(factory):
+    await commit(
+        factory,
+        machine("m1", "starting", state_changed_at=ago(1000)),
+        machine("m2", "starting", state_changed_at=ago(1000)),
+    )
+    svc = fly_service([
+        fly("m1", "started", critical=True, started_ago=600),
+        fly("m2", "stopped"),
+    ])
+
+    await run_once(svc, factory)
+
+    svc.browser_ready.assert_not_called()
+    assert (await row(factory, "m1")).pool == "destroy_queue"  # start_unhealthy
+    assert (await row(factory, "m2")).pool == "cold"
 
 
-def test_a_starting_row_without_the_cdp_check_is_never_made_hot():
-    """Created before chrome_cdp existed: steel_health alone, passing, does
-    not make it hot; it is queued for destroy and recreated."""
-    entry = _started(200, critical=False)
-    entry["checks"] = [{"name": "steel_health", "status": "passing"}]
+async def test_the_probe_is_gated_on_leadership(factory):
+    from tests.leader_support import Switch
 
-    repair = decide(_snap("starting", age=1000), entry, NOW)
+    await commit(factory, machine("m1", "starting", state_changed_at=ago(1000)))
+    svc = fly_service([fly("m1", "started", started_ago=600)])
+    switch = Switch()
+    real_find = svc.find_machine.side_effect
 
-    assert repair is not None
-    assert (repair.to_state, repair.reason) == ("destroy_queue", "missing_chrome_cdp_check")
+    async def find_then_lose(machine_id):
+        found = real_find(machine_id)
+        switch.lose()
+        return found
+
+    svc.find_machine.side_effect = find_then_lose
+
+    await run_once(svc, factory, is_leader=switch)
+
+    svc.browser_ready.assert_not_called()
+    assert (await row(factory, "m1")).pool == "starting"

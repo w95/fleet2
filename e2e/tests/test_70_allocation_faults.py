@@ -13,10 +13,10 @@ from conftest import wait_settled
 from faults import leaked, only_cold_machines
 from harness import KEY_A, proxy_get
 
-# The dead watcher reconciles a starting row 180 seconds after it changed
+# The dead watcher reconciles a starting row 150 seconds after it changed
 # (the start, its wait and the browser's health wait), at its next pass
 # (every 15 seconds).
-RECONCILE_BOUND = 180 + 15 + 15
+RECONCILE_BOUND = 150 + 15 + 15
 
 
 def test_uncordon_failing_fails_the_allocation_with_502(settled, control, db, fly):

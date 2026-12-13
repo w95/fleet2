@@ -252,9 +252,10 @@ async def test_list_machines_returns_the_array():
 
 
 @pytest.mark.asyncio
-async def test_create_machine_configures_both_health_checks(machine_svc):
-    """steel_health (Steel's API, HTTP on 3000) and chrome_cdp (a Steel
-    route that needs the browser, HTTP on 3000): starts wait for both."""
+async def test_create_machine_configures_only_the_liveness_check(machine_svc):
+    """steel_health only: liveness for the dead watcher. No check on a route
+    that touches pages (it would run in customers' pages every 10 seconds);
+    readiness is a one-time probe through the exec API instead."""
     machine_svc.client.post.return_value = _mock_response(200, {"id": "m_new"})
 
     await machine_svc.create_machine(region="iad", image="test:latest", name="browser-abc")
@@ -265,12 +266,95 @@ async def test_create_machine_configures_both_health_checks(machine_svc):
             "type": "http", "port": 3000, "method": "GET", "path": "/v1/health",
             "interval": "10s", "timeout": "5s", "grace_period": "30s",
         },
-        # A Steel route that answers 200 only once the browser is up. Not a
-        # TCP check of port 9222: Chromium binds it to loopback, where Fly's
-        # checker cannot reach it (tried on real Fly; it never passed).
-        "chrome_cdp": {
-            "type": "http", "port": 3000, "method": "GET",
-            "path": "/v1/sessions/current/live-details",
-            "interval": "10s", "timeout": "5s", "grace_period": "30s",
-        },
     }
+
+
+# --- The readiness probe (Fly's Machines exec API) ---
+
+
+def _exec_svc(handler):
+    import httpx
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    svc = MachineService(http_client=client)
+    svc._base_url = "http://_api.internal:4280/v1"
+    svc._app = "fleet-browsers"
+    svc._token = "test-token"
+    return svc
+
+
+@pytest.mark.asyncio
+async def test_browser_ready_runs_the_probe_through_exec():
+    import json
+
+    from app.services import machine_service
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return Response(200, json={"stdout": "READY\n", "stderr": "", "exit_code": 0, "exit_signal": 0})
+
+    assert await _exec_svc(handler).browser_ready("m1") is True
+    (request,) = seen
+    assert request.method == "POST"
+    assert str(request.url) == "http://_api.internal:4280/v1/apps/fleet-browsers/machines/m1/exec"
+    assert request.headers["authorization"] == "Bearer test-token"
+    body = json.loads(request.content)
+    assert body == {"command": machine_service.READY_PROBE_COMMAND, "timeout": 5}
+    assert body["command"][:2] == ["node", "-e"]
+    # A WebSocket upgrade against Steel on localhost, and nothing else.
+    script = body["command"][2]
+    assert 'host:"127.0.0.1",port:3000' in script and 'Upgrade:"websocket"' in script
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (200, {"stdout": "ERR ECONNREFUSED\n", "stderr": "", "exit_code": 4, "exit_signal": 0}),
+        (200, {"stdout": "ERR ECONNRESET\n", "stderr": "", "exit_code": 4, "exit_signal": 0}),
+        (200, {"stdout": "HTTP 404\n", "stderr": "", "exit_code": 3, "exit_signal": 0}),
+        (200, {"stdout": "TIMEOUT\n", "stderr": "", "exit_code": 5, "exit_signal": 0}),
+        (200, {"stdout": "READY\n", "stderr": "", "exit_code": 7, "exit_signal": 0}),
+        (200, {"stdout": "", "stderr": "", "exit_code": 0, "exit_signal": 0}),
+        (200, {"stdout": "READY\n", "exit_code": True}),
+        (200, {"stdout": "READY\n", "exit_code": "0"}),
+        (200, {"stdout": None, "exit_code": 0}),
+        (200, ["READY"]),
+        (200, "not json"),
+        (408, {"error": "deadline_exceeded: context deadline exceeded"}),
+        (412, {"error": "failed_precondition: machine not started"}),
+        (500, {"error": "internal"}),
+    ],
+    ids=["refused", "reset", "http-answer", "probe-timeout", "nonzero-exit",
+         "no-ready", "exit-bool", "exit-string", "stdout-null", "list-body",
+         "not-json", "408", "not-started", "500"],
+)
+@pytest.mark.asyncio
+async def test_browser_ready_is_false_for_every_other_outcome(status, body):
+    def handler(request):
+        if body == "not json":
+            return Response(status, content=b"<html>")
+        return Response(status, json=body)
+
+    assert await _exec_svc(handler).browser_ready("m1") is False
+
+
+@pytest.mark.asyncio
+async def test_browser_ready_raises_on_a_transport_error():
+    import httpx
+
+    def handler(request):
+        raise httpx.ConnectError("refused")
+
+    with pytest.raises(httpx.ConnectError):
+        await _exec_svc(handler).browser_ready("m1")
+
+
+def test_the_exec_bounds():
+    from app.services import machine_service
+    from app.workers import phases
+
+    assert machine_service.READY_EXEC_TIMEOUT_SECONDS == 5
+    assert machine_service.READY_EXEC_HTTP_SECONDS > machine_service.READY_EXEC_TIMEOUT_SECONDS
+    assert phases.BROWSER_HEALTH_PROBE_SECONDS >= machine_service.READY_EXEC_HTTP_SECONDS

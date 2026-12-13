@@ -11,7 +11,7 @@ WATCHER_BOUND = 15 + 10 + 5
 
 # A critical health check on a hot or assigned machine counts only once the
 # machine has been in that state this long (dead_watcher.BOOT_GRACE_SECONDS).
-BOOT_GRACE = 105
+BOOT_GRACE = 75
 
 
 def test_a_machine_deleted_behind_our_back_ends_its_session_as_lost(settled, control, db, fly):

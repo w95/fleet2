@@ -16,34 +16,38 @@ DEFAULT_STOP_KILL_TIMEOUT = 10
 # after a start Fly holds off. Real Fly reported it ``critical`` while the
 # browser booted, grace period or not, ``passing`` about 7 seconds after the
 # start, and ``warning`` ("the machine hasn't started") on a stopped machine.
-# Starts wait for it to pass (``phases.fly_health_probe``); the dead
-# watcher's boot grace (``dead_watcher.BOOT_GRACE_SECONDS``) is built from
-# these. Changing them affects only machines created afterwards.
+# It is liveness only: Steel answers /v1/health before it launches Chromium,
+# so starts wait for ``browser_ready`` instead. The dead watcher's boot grace
+# (``phases.BOOT_GRACE_SECONDS``) is built from these. Changing them affects
+# only machines created afterwards.
 STEEL_HEALTH_INTERVAL_SECONDS = 10
 STEEL_HEALTH_TIMEOUT_SECONDS = 5
 STEEL_HEALTH_GRACE_SECONDS = 30
 
-# Fly's ``chrome_cdp`` check: an HTTP GET of a Steel route that needs the
-# browser. Steel's API answers on port 3000 (``/v1/health`` included) about
-# 7 seconds after the start, before it launches Chromium; a session's
-# WebSocket works only once Chromium is up, about 28 seconds after the start.
-# Measured inside a booting machine on real Fly, this route answers 500
-# until then and 200 from the same second the WebSocket upgrade answers 101
-# (``/v1/sessions/current/context`` behaves the same).
-#
-# Not a TCP check of Chromium's DevTools port 9222: that was tried on real
-# Fly and never passed. Chromium binds the port to 127.0.0.1 only, whatever
-# ``--remote-debugging-address`` says, and Fly's checker connects to the
-# machine's own address, where the port is refused.
-#
-# Same interval, timeout and grace period as ``steel_health``, values Fly is
-# known to accept on these machines; a shorter interval would ready a
-# machine sooner but is not verified here. Applies to machines created
-# after this change only.
-CHROME_CDP_PATH = "/v1/sessions/current/live-details"
-CHROME_CDP_INTERVAL_SECONDS = STEEL_HEALTH_INTERVAL_SECONDS
-CHROME_CDP_TIMEOUT_SECONDS = STEEL_HEALTH_TIMEOUT_SECONDS
-CHROME_CDP_GRACE_SECONDS = STEEL_HEALTH_GRACE_SECONDS
+# The readiness probe a start waits for (``browser_ready``): run inside the
+# machine through Fly's Machines exec API, it makes the very request a
+# session's WebSocket makes, an upgrade against Steel on 127.0.0.1:3000, and
+# prints READY (exit 0) once Steel answers 101. Before Steel listens it
+# prints ``ERR ECONNREFUSED`` (exit 4); while Steel is up but Chromium is not,
+# ``ERR ECONNRESET`` (exit 4); seen on real Fly, READY came 25 to 28 seconds
+# after the boot. It needs no network path from the control plane, ignores
+# the cordon, and runs no script in any page. ``node`` is there: the Steel
+# image is a Node application. The key is RFC 6455's sample nonce.
+READY_PROBE_SCRIPT = (
+    'const h=require("http");const q=h.request({host:"127.0.0.1",port:3000,path:"/",'
+    'timeout:3000,headers:{Connection:"Upgrade",Upgrade:"websocket",'
+    '"Sec-WebSocket-Version":"13","Sec-WebSocket-Key":"dGhlIHNhbXBsZSBub25jZQ=="}});'
+    'q.on("upgrade",(r,s)=>{s.destroy();console.log("READY");process.exit(0)});'
+    'q.on("response",r=>{console.log("HTTP",r.statusCode);process.exit(3)});'
+    'q.on("error",e=>{console.log("ERR",e.code);process.exit(4)});'
+    'q.on("timeout",()=>{console.log("TIMEOUT");process.exit(5)});q.end()'
+)
+READY_PROBE_COMMAND = ["node", "-e", READY_PROBE_SCRIPT]
+
+# The exec's own timeout (Fly answers 408 ``deadline_exceeded`` past it), and
+# the HTTP client's around the call.
+READY_EXEC_TIMEOUT_SECONDS = 5
+READY_EXEC_HTTP_SECONDS = READY_EXEC_TIMEOUT_SECONDS + 3
 
 
 class FlyResponseError(Exception):
@@ -145,16 +149,7 @@ class MachineService:
                         "interval": f"{STEEL_HEALTH_INTERVAL_SECONDS}s",
                         "timeout": f"{STEEL_HEALTH_TIMEOUT_SECONDS}s",
                         "grace_period": f"{STEEL_HEALTH_GRACE_SECONDS}s",
-                    },
-                    "chrome_cdp": {
-                        "type": "http",
-                        "port": settings.steel_port,
-                        "method": "GET",
-                        "path": CHROME_CDP_PATH,
-                        "interval": f"{CHROME_CDP_INTERVAL_SECONDS}s",
-                        "timeout": f"{CHROME_CDP_TIMEOUT_SECONDS}s",
-                        "grace_period": f"{CHROME_CDP_GRACE_SECONDS}s",
-                    },
+                    }
                 },
             },
         }
@@ -315,6 +310,47 @@ class MachineService:
             return True
         except (httpx.TimeoutException, httpx.HTTPStatusError):
             return False
+
+    async def exec_command(self, machine_id: str, command: list[str], timeout: int) -> httpx.Response:
+        """Run ``command`` inside a machine (Fly's Machines exec API) and
+        answer Fly's response as it is: 200 with ``stdout``, ``stderr``,
+        ``exit_code`` and ``exit_signal`` once the command ends; 408
+        ``deadline_exceeded`` when it runs past ``timeout`` seconds."""
+        return await self.client.post(
+            self._url(f"machines/{machine_id}/exec"),
+            json={"command": command, "timeout": timeout},
+            headers=self._headers(),
+            timeout=float(READY_EXEC_HTTP_SECONDS),
+        )
+
+    async def browser_ready(self, machine_id: str) -> bool:
+        """Whether a session's WebSocket would work on this machine now: the
+        readiness probe (``READY_PROBE_COMMAND``), run inside it, answered
+        200 with exit code 0 and ``READY`` on stdout. Every other outcome is
+        False: a non-zero exit (Steel not up, Chromium not up), 408 (the
+        probe ran out of time), any other status (a machine that is not
+        started, say), or a body in another shape. A transport error
+        raises; the caller bounds the call and counts it as not ready."""
+        resp = await self.exec_command(
+            machine_id, READY_PROBE_COMMAND, READY_EXEC_TIMEOUT_SECONDS
+        )
+        if resp.status_code != 200:
+            return False
+        try:
+            body = resp.json()
+        except ValueError:
+            return False
+        if not isinstance(body, dict):
+            return False
+        exit_code = body.get("exit_code")
+        stdout = body.get("stdout")
+        return (
+            isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and exit_code == 0
+            and isinstance(stdout, str)
+            and stdout.strip() == "READY"
+        )
 
     async def set_metadata(
         self, machine_id: str, key: str, value: str
