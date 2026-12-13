@@ -42,7 +42,9 @@ def test_http_and_websocket_reach_the_sessions_machine(settled, control, browser
     assert echo["machine_id"] == machine_id
     assert echo["path"] == "/json/version"
     assert echo["query"] == "probe=1"
-    assert echo["host"] == "fleet-browsers.fly.dev"
+    # localhost: Chromium's DevTools endpoint, behind Steel, refuses any Host
+    # that is not an IP address or localhost (the fake browser does too).
+    assert echo["host"] == "localhost"
 
     with proxy_ws(sid, "/devtools/browser/e2e") as ws:
         hello = json.loads(ws.recv(timeout=10))

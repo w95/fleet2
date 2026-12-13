@@ -733,6 +733,10 @@ All configuration is via environment variables (set as Fly.io secrets):
 | `HOURLY_RATE` | `0.0092` | USD/hr for cost calculation |
 | `CORS_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact origins (`https://app.example.com`) whose pages may call the API from a browser. Empty: none, and no CORS headers at all. `*`, `null`, anything but an exact origin, or an origin not written the way browsers send it (for example `https://App.example.com` or `https://app.example.com:443`) stops the process at startup. See [CORS](#cors). |
 
+### Upstream `Host` header (`fleet-proxy`)
+
+The proxy sends `Host: localhost` to browser machines. Steel hands a WebSocket upgrade to Chromium's DevTools endpoint with the `Host` header unchanged, and Chromium refuses any `Host` that is not an IP address or `localhost`: the handshake fails with a 500 and the body `Host header is specified and is not an IP address or localhost.` Flycast routes by the app's private address and the `fly-force-instance-id` header, not by `Host`, so the value does not affect routing. This was found on real Fly in December 2026: with `<app>.fly.dev` as the upstream `Host`, plain HTTP reached the machine and every CDP WebSocket failed. The unit tests' and the e2e suite's fake browsers apply the same rule.
+
 ### Proxy timeouts and limits (`fleet-proxy`)
 The Go proxy bounds how long a client or a browser machine can hold a connection without making progress. Every limit has a default and can be overridden with an environment variable on `fleet-proxy` (`fly secrets set` or `[env]` in `proxy/fly.toml`). Durations use Go's syntax with a unit (`10s`, `2m`, `1m30s`). A bare number is refused, with one exception: `0`, which Go reads as zero; only `PROXY_SHUTDOWN_TIMEOUT` accepts zero, and `PROXY_SHUTDOWN_TIMEOUT=0` means no drain. A value that does not parse or is out of range stops the proxy at startup with a message naming the variable, and the limits in effect are logged at startup.
 

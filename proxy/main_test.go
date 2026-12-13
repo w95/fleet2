@@ -161,8 +161,10 @@ func TestLiveSessionRoutesToItsMachine(t *testing.T) {
 	if rec.Code != 200 || rec.Body.String() != "browser:m1" {
 		t.Fatalf("got %d %q, want 200 browser:m1", rec.Code, rec.Body.String())
 	}
-	if got := machines.hosts[0]; got != "fleet-browsers.fly.dev" {
-		t.Errorf("upstream Host = %q", got)
+	// Chromium's DevTools endpoint, behind Steel, refuses any Host that is
+	// not an IP address or localhost.
+	if got := machines.hosts[0]; got != "localhost" || !devtoolsAcceptsHost(got) {
+		t.Errorf("upstream Host = %q, want localhost", got)
 	}
 	if backend.lastAuth != "Bearer "+testToken {
 		t.Errorf("resolve Authorization = %q, want the internal token", backend.lastAuth)
@@ -903,10 +905,29 @@ func wsReadFrame(r io.Reader) (byte, []byte, error) {
 
 // wsEchoServer is a browser machine that accepts a WebSocket upgrade and
 // echoes every message until the client closes.
+// devtoolsAcceptsHost reports whether Chromium's DevTools endpoint would
+// accept a request with this Host header: only an IP address or localhost,
+// with or without a port.
+func devtoolsAcceptsHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return host == "localhost" || net.ParseIP(host) != nil
+}
+
+// wsEchoServer stands in for Steel in front of Chromium: it echoes WebSocket
+// frames, and like Chromium it refuses an upgrade whose Host is not an IP
+// address or localhost, with the 500 real Fly showed.
 func wsEchoServer(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			http.Error(w, "websocket only", http.StatusBadRequest)
+			return
+		}
+		if !devtoolsAcceptsHost(r.Host) {
+			http.Error(w, "Host header is specified and is not an IP address or localhost.", http.StatusInternalServerError)
 			return
 		}
 		conn, brw, err := w.(http.Hijacker).Hijack()
@@ -1730,5 +1751,20 @@ func TestIdleBodyRemembersEOF(t *testing.T) {
 	}
 	if src.reads != 1 {
 		t.Errorf("the body was read %d times after EOF", src.reads-1)
+	}
+}
+
+func TestDevtoolsHostCheckMatchesChromium(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost": true, "localhost:3000": true, "127.0.0.1": true, "127.0.0.1:9222": true,
+		"[::1]:9222": true, "fdaa:49:9990:0:1::3": true,
+		"fleet-browsers.fly.dev": false, "fleet-browsers.flycast": false, "s1.proxy.test": false, "": false,
+	} {
+		if got := devtoolsAcceptsHost(host); got != want {
+			t.Errorf("devtoolsAcceptsHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+	if !devtoolsAcceptsHost(upstreamHost) {
+		t.Errorf("upstreamHost %q would be refused by Chromium's DevTools endpoint", upstreamHost)
 	}
 }
