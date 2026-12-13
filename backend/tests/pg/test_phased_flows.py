@@ -337,9 +337,9 @@ async def test_creation_hot_path_holds_no_connection_during_fly_calls(
 
     # The hot claim's read from Fly and its readiness probe included.
     assert rec.names == [
-        "find_machine", "browser_ready", "uncordon", "set_metadata", "set_metadata",
+        "find_machine", "browser_ready", "uncordon", "set_metadata",
     ]
-    assert rec.checked_out() == [0, 0, 0, 0, 0]
+    assert rec.checked_out() == [0, 0, 0, 0]
 
 
 async def test_creation_cold_path_holds_no_connection_during_fly_calls(
@@ -351,9 +351,9 @@ async def test_creation_cold_path_holds_no_connection_during_fly_calls(
 
     assert rec.names == [
         "start_machine", "wait_for_state", "browser_ready",
-        "uncordon", "set_metadata", "set_metadata",
+        "uncordon", "set_metadata",
     ]
-    assert rec.checked_out() == [0] * 6
+    assert rec.checked_out() == [0] * 5
 
 
 async def test_release_holds_no_connection_during_fly_calls(assigned, pm, rec):
@@ -1648,7 +1648,7 @@ async def test_a_transient_uncordon_failure_succeeds_on_retry(
 
     assert view["status"] == "live"
     assert rec.names.count("uncordon") == 2
-    assert rec.names.count("set_metadata") == 2
+    assert rec.names.count("set_metadata") == 1
 
 
 async def test_a_persistent_uncordon_failure_ends_the_session_stops_the_machine_and_answers_502(
@@ -2260,14 +2260,12 @@ async def test_a_takeover_during_the_last_metadata_write_fails_the_allocation(
 ):
     await pg_seed(make_machine("m1", pool="hot"))
     gate = Gate()
-    writes = []
 
-    async def gate_the_last(*args):
-        writes.append(args)
-        if len(writes) == 2:
-            await gate.wait()
+    async def gate_the_write(*args):
+        await gate.wait()
 
-    rec.hooks["set_metadata"] = gate_the_last
+    # Registration's one metadata write, the session's ID, is the last.
+    rec.hooks["set_metadata"] = gate_the_write
 
     request = asyncio.create_task(pm.create_session(ttl=600, api_key="k"))
     try:
@@ -2356,9 +2354,9 @@ async def test_a_final_check_behind_a_table_lock_is_bounded_and_hands_the_sessio
     writes = []
 
     async def lock_the_table_during_the_last_write(*args):
+        # Registration's one metadata write, the session's ID, is the last.
         writes.append(args)
-        if len(writes) == 2:
-            await holder.execute(text("LOCK TABLE machines IN ACCESS EXCLUSIVE MODE"))
+        await holder.execute(text("LOCK TABLE machines IN ACCESS EXCLUSIVE MODE"))
 
     rec.hooks["set_metadata"] = lock_the_table_during_the_last_write
     loop = asyncio.get_running_loop()
@@ -2369,7 +2367,7 @@ async def test_a_final_check_behind_a_table_lock_is_bounded_and_hands_the_sessio
         )
         elapsed = loop.time() - started
         # Answered while the lock was still held.
-        assert len(writes) == 2
+        assert len(writes) == 1
         assert elapsed < 3, elapsed
     finally:
         await holder.rollback()
@@ -2426,7 +2424,7 @@ async def test_a_final_check_that_fails_twice_hands_the_session_out_untouched(
 
     assert len(reads) == 2
     assert any("Could not confirm machine m1" in w for w in _warnings(caplog))
-    assert rec.names == ["find_machine", "browser_ready", "uncordon", "set_metadata", "set_metadata"]
+    assert rec.names == ["find_machine", "browser_ready", "uncordon", "set_metadata"]
     await _assert_handed_out(pg_sessions, rec, view["id"])
 
 

@@ -50,8 +50,9 @@ async def test_create_session_hot_machine(
 async def test_create_session_registers_traffic_after_the_commit(
     db_session, session_factory, seed_machines, mock_machine_svc, mock_session_svc,
 ):
-    """Uncordon then both metadata calls are sent, and the session is
-    already committed when the first one is."""
+    """Uncordon then exactly one metadata write, the session's ID, and the
+    session is already committed when the first call is. No ``pool`` key:
+    Fly answers 429 to a second write sent straight after the first."""
     from app.services.proxy_service import ProxyService
 
     await db_session.commit()
@@ -73,7 +74,6 @@ async def test_create_session_registers_traffic_after_the_commit(
     mock_machine_svc.uncordon.assert_called_once_with(mid)
     assert [c.args for c in mock_machine_svc.set_metadata.call_args_list] == [
         (mid, "session_id", result["id"]),
-        (mid, "pool", "assigned"),
     ]
 
 

@@ -569,10 +569,11 @@ async def register_traffic(
     was not sent and the outcome is ``NOT_ROUTABLE``, as it is for an
     uncordon that failed every attempt or a re-check that could not be made.
 
-    The metadata writes after it are best effort: each is re-checked, a
-    failure, a lapsed time budget or an unreadable claim is logged and ends
-    them, but a claim a read shows taken over at any point, including a
-    final check after the last write, makes the result ``TAKEN_OVER``: the
+    The metadata writes after it (one today, the session's ID) are best
+    effort: each is re-checked, a failure, a lapsed time budget or an
+    unreadable claim is logged and ends them, but a claim a read shows taken
+    over at any point, including a final check after the last write, makes
+    the result ``TAKEN_OVER``: the
     session has been ended by whoever took the machine, and nothing more is
     sent to it. A claim that cannot be read is never taken for lost. Never
     raises an ``Exception``: the session is already committed.

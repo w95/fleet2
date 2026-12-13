@@ -857,7 +857,7 @@ async def test_a_non_leader_creates_extends_and_releases_a_session(
         else ["find_machine", "browser_ready"]
     )
     assert api.rec.names == start + [
-        "uncordon", "set_metadata", "set_metadata", "cordon", "stop_machine", "find_machine",
+        "uncordon", "set_metadata", "cordon", "stop_machine", "find_machine",
     ]
     # Every one of those calls was made by a process that does not lead, and
     # no request handed a leadership check to any helper.
