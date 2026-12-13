@@ -59,7 +59,7 @@ from app.services.machine_flows import (
     stop_claimed,
     stop_confirmed,
 )
-from app.services.machine_service import MachineService
+from app.services.machine_service import READY_EXEC_TIMEOUT_SECONDS, MachineService
 from app.services.proxy_service import ProxyService
 from app.services.session_service import SessionService
 from app.workers import phases
@@ -105,8 +105,11 @@ HOT_CHECK_SECONDS = 5
 # runs: Steel's API stays up when its browser dies. So a hot machine Fly
 # reports started is also probed (``MachineService.browser_ready``, the exec
 # probe a start waits for) before it is handed out. Each look is bounded by
-# ``HOT_PROBE_SECONDS`` (one exec call took 0.05 to 0.12 seconds on real
-# Fly, and the probe's own request gives up after 3); a "not ready" gets a
+# ``HOT_PROBE_SECONDS``, the bound every probe caller uses
+# (``phases.BROWSER_HEALTH_PROBE_SECONDS``): above the exec's own 5-second
+# timeout, so Fly's 408 is seen as "not ready" rather than cut off as
+# "unknown" (one exec call took 0.05 to 0.12 seconds on real Fly, a hung
+# Chromium about 3, the probe's own request timeout); a "not ready" gets a
 # second look ``HOT_RECHECK_PAUSE_SECONDS`` later (the dead watcher's pause,
 # ``phases.READY_RECHECK_PAUSE_SECONDS``), and only "not ready" twice keeps
 # the machine from the session. An answer that is not a definite "not
@@ -115,10 +118,14 @@ HOT_CHECK_SECONDS = 5
 # hot machine was before this probe, with a warning. An outage of Fly's
 # exec API must not stop every hot allocation; the cold path's gate would
 # meet the same outage anyway.
-HOT_PROBE_SECONDS = 5
+HOT_PROBE_SECONDS = phases.BROWSER_HEALTH_PROBE_SECONDS  # 8
 HOT_RECHECK_PAUSE_SECONDS = phases.READY_RECHECK_PAUSE_SECONDS
 # The probe's whole budget: two looks and the pause between them.
-HOT_PROBE_BUDGET_SECONDS = 2 * HOT_PROBE_SECONDS + HOT_RECHECK_PAUSE_SECONDS  # 13
+HOT_PROBE_BUDGET_SECONDS = 2 * HOT_PROBE_SECONDS + HOT_RECHECK_PAUSE_SECONDS  # 19
+
+# A look must outlast the exec's own timeout, or Fly's 408 ("not ready")
+# could never arrive before the look is cut off as "unknown".
+assert HOT_PROBE_SECONDS > READY_EXEC_TIMEOUT_SECONDS
 
 # What that read found.
 _HOT_STARTED = "started"
@@ -224,7 +231,7 @@ HOT_ATTEMPT_SECONDS = (
     + HOT_CHECK_SECONDS  # the read from Fly
     + HOT_PROBE_BUDGET_SECONDS  # the readiness probe: two looks and a pause
     + ops.LOCK_TIMEOUT_SECONDS  # the outcome, or the skip's write
-)  # 28 seconds
+)  # 34 seconds
 COLD_ATTEMPT_SECONDS = (
     ops.LOCK_TIMEOUT_SECONDS  # the claim
     + phases.START_REQUEST_SECONDS
@@ -236,7 +243,7 @@ COLD_ATTEMPT_SECONDS = (
 REGISTRATION_SECONDS = 10
 CREATE_DEADLINE_SECONDS = (
     2 * HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS + REGISTRATION_SECONDS
-)  # 201 seconds
+)  # 213 seconds
 
 # The database's side of the same bound, on every transaction a creation
 # opens (``ops.bounded_sessions``), besides the lock timeout. The statement

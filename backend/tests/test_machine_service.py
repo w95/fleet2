@@ -315,10 +315,10 @@ async def test_browser_ready_runs_the_probe_through_exec():
         (200, {"stdout": "ERR ECONNRESET\n", "stderr": "", "exit_code": 4, "exit_signal": 0}),
         (200, {"stdout": "HTTP 404\n", "stderr": "", "exit_code": 3, "exit_signal": 0}),
         (200, {"stdout": "TIMEOUT\n", "stderr": "", "exit_code": 5, "exit_signal": 0}),
-        (200, {"stdout": "READY\n", "stderr": "", "exit_code": 7, "exit_signal": 0}),
+        (200, {"stdout": "ERR ECONNRESET\n", "exit_code": 4}),  # no exit_signal at all
         (408, {"error": "deadline_exceeded: context deadline exceeded"}),
     ],
-    ids=["refused", "reset", "http-answer", "probe-timeout", "nonzero-exit", "408"],
+    ids=["refused-4", "reset-4", "http-answer-3", "probe-timeout-5", "no-signal-field", "408"],
 )
 @pytest.mark.asyncio
 async def test_browser_ready_is_false_when_the_probe_says_not_ready(status, body):
@@ -334,6 +334,13 @@ async def test_browser_ready_is_false_when_the_probe_says_not_ready(status, body
     "status, body",
     [
         (200, {"stdout": "", "stderr": "", "exit_code": 0, "exit_signal": 0}),
+        (200, {"stdout": "", "stderr": "sh: node: not found", "exit_code": 127, "exit_signal": 0}),
+        (200, {"stdout": "", "stderr": "permission denied", "exit_code": 126, "exit_signal": 0}),
+        (200, {"stdout": "READY\n", "stderr": "", "exit_code": 7, "exit_signal": 0}),
+        (200, {"stdout": "", "stderr": "", "exit_code": 1, "exit_signal": 0}),
+        (200, {"stdout": "", "stderr": "", "exit_code": 4, "exit_signal": 9}),
+        (200, {"stdout": "", "stderr": "", "exit_code": 0, "exit_signal": 15}),
+        (200, {"stdout": "", "exit_code": 4, "exit_signal": "SIGKILL"}),
         (200, {"stdout": "READY\n", "exit_code": True}),
         (200, {"stdout": "READY\n", "exit_code": "0"}),
         (200, {"stdout": "READY\n"}),
@@ -346,7 +353,8 @@ async def test_browser_ready_is_false_when_the_probe_says_not_ready(status, body
         (500, {"error": "internal"}),
         (504, {"error": "gateway timeout"}),
     ],
-    ids=["exit0-no-ready", "exit-bool", "exit-string", "no-exit-code", "stdout-null",
+    ids=["exit0-no-ready", "exit-127-no-node", "exit-126", "exit-7", "exit-1",
+         "signal-9", "signal-15-exit-0", "signal-string", "exit-bool", "exit-string", "no-exit-code", "stdout-null",
          "list-body", "not-json", "401", "not-started-412", "429", "500", "504"],
 )
 @pytest.mark.asyncio
@@ -382,3 +390,12 @@ def test_the_exec_bounds():
     assert machine_service.READY_EXEC_TIMEOUT_SECONDS == 5
     assert machine_service.READY_EXEC_HTTP_SECONDS > machine_service.READY_EXEC_TIMEOUT_SECONDS
     assert phases.BROWSER_HEALTH_PROBE_SECONDS >= machine_service.READY_EXEC_HTTP_SECONDS
+
+
+def test_the_not_ready_exit_codes_are_the_scripts_own():
+    from app.services import machine_service as ms
+
+    assert ms.PROBE_NOT_READY_EXITS == {3, 4, 5}
+    for code in ms.PROBE_NOT_READY_EXITS:
+        assert f"process.exit({code})" in ms.READY_PROBE_SCRIPT
+    assert 126 not in ms.PROBE_NOT_READY_EXITS and 127 not in ms.PROBE_NOT_READY_EXITS

@@ -233,3 +233,110 @@ async def test_the_skip_is_guarded_on_the_claim(factory):
         await make_pm(svc, factory).create_session(ttl=300)
 
     assert (await row(factory, "h1")).pool == "starting"
+
+
+# ---------------------------------------------------------------------------
+# Fly's 408 is seen, through the real browser_ready and a real look
+# ---------------------------------------------------------------------------
+
+
+def _real_fly(exec_delay: float, exec_status: int = 408):
+    """A real MachineService over a mocked transport: the machine reads
+    started (steel_health passing, booted long ago), exec answers
+    ``exec_status`` after ``exec_delay`` seconds (Fly's 408 comes only once
+    the exec's own timeout has passed), everything else 200."""
+    import time
+
+    import httpx
+
+    from app.services.machine_service import MachineService
+    from tests.worker_support import fly
+
+    execs = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/exec"):
+            execs.append(time.monotonic())
+            await asyncio.sleep(exec_delay)
+            return httpx.Response(exec_status, json={"error": "deadline_exceeded: context deadline exceeded"})
+        if request.method == "GET" and "/machines/" in path:
+            machine_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=fly(machine_id, "started", started_ago=600))
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    svc = MachineService(http_client=client)
+    svc._base_url, svc._app, svc._token = "http://fly.test/v1", "fleet-browsers", "t"
+    return svc, execs
+
+
+async def test_a_408_after_the_exec_timeout_is_not_ready_and_twice_skips(factory, monkeypatch):
+    """The times scaled down: the exec's timeout stands at 0.2s, so Fly's
+    408 arrives after 0.2s; a look is bounded at 0.4s (8 against 5 in the
+    product). Both looks see the 408 as not ready, and the machine is
+    queued for destroy."""
+    monkeypatch.setattr(pool_manager, "HOT_PROBE_SECONDS", 0.4)
+    await commit(factory, machine("h1", "hot"))
+    svc, execs = _real_fly(exec_delay=0.2)
+
+    with pytest.raises(pool_manager.NoMachines):
+        await make_pm(svc, factory).create_session(ttl=300)
+
+    assert len(execs) == 2
+    assert (await transitions(factory, "h1"))[-1] == ("starting", "destroy_queue", "hot_not_ready")
+
+
+async def test_with_a_look_no_longer_than_the_exec_timeout_the_408_is_lost(factory, monkeypatch, caplog):
+    """The bug the bound prevents: a look that ends with the exec's own
+    timeout cuts the 408 off, and the hung machine is handed out as
+    'unknown'."""
+    monkeypatch.setattr(pool_manager, "HOT_PROBE_SECONDS", 0.2)
+    await commit(factory, machine("h1", "hot"))
+    svc, execs = _real_fly(exec_delay=0.25)
+
+    with caplog.at_level(logging.WARNING):
+        view = await make_pm(svc, factory).create_session(ttl=300)
+
+    assert view["machine_id"] == "h1"
+    assert "fail open" in caplog.text
+
+
+@pytest.mark.parametrize("status", [500, 429])
+async def test_an_exec_error_status_fails_open_through_the_real_service(factory, status, caplog):
+    await commit(factory, machine("h1", "hot"))
+    svc, execs = _real_fly(exec_delay=0, exec_status=status)
+
+    with caplog.at_level(logging.WARNING):
+        view = await make_pm(svc, factory).create_session(ttl=300)
+
+    assert view["machine_id"] == "h1"
+    assert len(execs) == 1
+    assert "fail open" in caplog.text
+
+
+async def test_a_lock_timeout_on_the_skip_answers_lock_busy_and_leaves_the_row_starting(
+    factory, monkeypatch
+):
+    from app.db import operations as ops
+
+    class LockNotAvailable(Exception):
+        sqlstate = "55P03"
+
+    real = ops.transition_machine
+
+    async def busy(db, machine_id, to_state, *args, **kwargs):
+        if to_state == "destroy_queue" and kwargs.get("reason") == "hot_not_ready":
+            raise LockNotAvailable("canceling statement due to lock timeout")
+        return await real(db, machine_id, to_state, *args, **kwargs)
+
+    monkeypatch.setattr(pool_manager.ops, "transition_machine", busy)
+    await commit(factory, machine("h1", "hot"), machine("c1", "cold"))
+    svc = flow_service()
+    svc.browser_override["h1"] = "dead"
+
+    with pytest.raises(pool_manager.LockBusy):
+        await make_pm(svc, factory).create_session(ttl=300)
+
+    assert (await row(factory, "h1")).pool == "starting"
+    assert (await row(factory, "c1")).pool == "cold"
