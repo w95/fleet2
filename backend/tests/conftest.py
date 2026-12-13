@@ -70,6 +70,8 @@ def _quick_health_probes(monkeypatch):
     from app.workers import phases
 
     monkeypatch.setattr(phases, "BROWSER_HEALTH_INTERVAL_SECONDS", 0.01)
+    # And the settle once the checks pass (tests of the settle set it back).
+    monkeypatch.setattr(phases, "READY_SETTLE_SECONDS", 0)
 
 
 @pytest_asyncio.fixture

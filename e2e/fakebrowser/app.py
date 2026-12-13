@@ -8,10 +8,12 @@ plays every machine. Which machine a request was meant for is the
 Before answering a pinned request it asks the fake Fly whether Fly's proxy
 would deliver it (the machine is started and not cordoned) and answers 503,
 as a stand-in for Fly's proxy, when it would not. It also asks whether the
-machine's browser has finished booting (the fake Fly models the boot real
-Fly showed: Steel answers 25 to 30 seconds after the machine is ``started``)
-and answers 502, as Fly's proxy does when nothing listens behind the
-machine's port, until it has.
+machine's browser has booted (the fake Fly models the boot real Fly showed:
+Steel's HTTP routes first, Chromium's DevTools port about 25 seconds after
+the start, a WebSocket upgrade through Steel a few seconds after that) and
+answers 502, as Fly's proxy does when nothing listens behind the machine's
+port or the upgrade is reset: HTTP until Steel is up, a WebSocket until
+Chromium is.
 
 * ``GET /v1/health``: Steel's health check, answered once the browser has
   booted. The control plane does not call it: Steel listens on IPv4 only,
@@ -134,12 +136,21 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 {"error": f"fake fly proxy: machine {machine_id} not routable: {reason}"},
                 status=503,
             )
-        if not data.get("browser_ready"):
-            # Delivered to the machine, but its browser is still booting:
-            # nothing listens on its port yet.
+        if not data.get("steel_ready"):
+            # Delivered to the machine, but Steel is still booting: nothing
+            # listens on its port yet.
             record(request, "ws" if is_ws else "http", False, "browser booting")
             return web.json_response(
                 {"error": f"fake fly proxy: machine {machine_id} refused the connection (browser booting)"},
+                status=502,
+            )
+        if is_ws and not data.get("browser_ready"):
+            # Steel answers HTTP, but Chromium is not up yet: Steel resets
+            # the upgrade, and Fly's proxy answers 502 (seen on real Fly
+            # with a session gated on steel_health alone).
+            record(request, "ws", False, "chromium not up")
+            return web.json_response(
+                {"error": f"fake fly proxy: machine {machine_id} reset the WebSocket upgrade (Chromium not up)"},
                 status=502,
             )
 

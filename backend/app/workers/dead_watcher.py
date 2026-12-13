@@ -119,6 +119,7 @@ from app.workers.phases import (
     confirm,
     deadline_for,
     fly_phase,
+    lacks_cdp_check,
     last_start,
     require_leader,
     run_bounded,
@@ -221,8 +222,9 @@ def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
 
 
 def _health_critical(fly: dict) -> bool:
-    """Whether Fly reports a critical health check. Checks in a shape Fly
-    does not document say nothing, so they never count as critical."""
+    """Whether Fly reports any critical health check (``steel_health`` or
+    ``chrome_cdp``). Checks in a shape Fly does not document say nothing, so
+    they never count as critical."""
     checks = fly.get("checks")
     if not isinstance(checks, list):
         return False
@@ -273,6 +275,17 @@ def decide(
         if gone:
             return lost()
         if fly_state == "started":
+            if lacks_cdp_check(fly):
+                # Created before the chrome_cdp check: only steel_health
+                # vouches for it, which does not mean Chromium is up. Never
+                # made hot; recreated instead.
+                return Repair(
+                    MOVE,
+                    "missing_chrome_cdp_check",
+                    to_state=states.DESTROY_QUEUE,
+                    event="machine_unhealthy",
+                    details="started without a chrome_cdp check",
+                )
             if _health_critical(fly) and not past_boot_grace(snapshot, fly, now):
                 # Fly started it again only just (a start sent late): its
                 # check may still lag. Left for the next pass.

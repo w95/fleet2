@@ -107,8 +107,10 @@ _HOT_STOPPED = "stopped"
 _HOT_GONE = "gone"  # 404, or reported destroyed
 _HOT_UNREADABLE = "unreadable"  # the read failed or ran out of time
 _HOT_OTHER = "other"  # any other state Fly reported
-# Started, but Fly's health check is critical long after its last start
-# (past ``phases.BOOT_GRACE_SECONDS``): a browser that has died.
+# Started, but a Fly health check is critical long after its last start
+# (past ``phases.BOOT_GRACE_SECONDS``): a browser that has died. Or started
+# with ``steel_health`` but no ``chrome_cdp`` check: a machine created before
+# that check was added, never ready (``phases.lacks_cdp_check``).
 _HOT_UNHEALTHY = "unhealthy"
 
 # States each admin machine action accepts; anything else answers 409, decided
@@ -173,10 +175,12 @@ class NoMachines(RuntimeError):
 # reports stopped or gone, then another), then one cold start, then the
 # uncordon and metadata writes of a normal registration.
 #
-# A cold start includes the wait for Fly's health check on the browser to
-# pass (``phases.BROWSER_HEALTH_SECONDS``): on real Fly it passed about 7
-# seconds after the start, and a session is never answered before it does.
-# That wait is the largest part of a cold start's budget.
+# A cold start includes the wait for Fly's health checks on the browser
+# (``steel_health`` and ``chrome_cdp``) to pass and settle
+# (``phases.BROWSER_HEALTH_SECONDS``): on real Fly Chromium's port opens
+# about 25 seconds after the start, and a session is never answered before
+# the machine can take its WebSocket. That wait is the largest part of a
+# cold start's budget.
 #
 # Any attempt after the first of its kind (another hot machine, another cold
 # start) begins only while what is left of the deadline still holds its
@@ -192,10 +196,11 @@ class NoMachines(RuntimeError):
 # 10 seconds to spare. A cold machine that fails fast (its start refused,
 # its claim taken over) is followed by the next one; one that fails slowly
 # (a start that hangs to its 30-second bound, a health check that does not
-# pass within its 60 seconds) leaves less than a whole cold start's budget, so
+# pass within its 90 seconds) leaves less than a whole cold start's budget, so
 # the request then answers 503 and that machine stays ``starting`` for the
 # dead watcher, as after any failed start. In the normal case a cold start
-# takes the browser's boot and the check's next evaluation, about 7 to 20
+# takes Chromium's boot, the check's next evaluation and the settle, about 35
+# to 45
 # seconds on real Fly.
 HOT_ATTEMPT_SECONDS = (
     ops.LOCK_TIMEOUT_SECONDS  # the claim
@@ -209,11 +214,11 @@ COLD_ATTEMPT_SECONDS = (
     + phases._WAIT_CLIENT_SLACK_SECONDS  # the wait, as the HTTP client bounds it
     + phases.BROWSER_HEALTH_SECONDS  # the browser's boot
     + ops.LOCK_TIMEOUT_SECONDS  # the outcome
-)  # 135 seconds
+)  # 165 seconds
 REGISTRATION_SECONDS = 10
 CREATE_DEADLINE_SECONDS = (
     2 * HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS + REGISTRATION_SECONDS
-)  # 175 seconds
+)  # 205 seconds
 
 # The database's side of the same bound, on every transaction a creation
 # opens (``ops.bounded_sessions``), besides the lock timeout. The statement
@@ -461,13 +466,14 @@ class ReleaseResult:
 
 
 def _unhealthy_past_grace(fresh: dict) -> bool:
-    """Whether a read of a hot machine shows a browser that has died: Fly's
-    ``steel_health`` check ``critical``, and the machine last started over
+    """Whether a read of a hot machine shows a browser that has died: any
+    of Fly's checks (``steel_health``, ``chrome_cdp``) ``critical``, as the
+    dead watcher counts them, and the machine last started over
     ``phases.BOOT_GRACE_SECONDS`` ago by Fly's ``start``/``started`` event
     (against this host's clock). Inside the grace, with no readable start
-    event, or with the check ``passing``, ``warning`` or in an unknown
+    event, or with the checks ``passing``, ``warning`` or in an unknown
     shape, it is not: the machine is handed out as before."""
-    if phases.steel_health_status(fresh) != "critical":
+    if not phases.any_check_critical(fresh):
         return False
     started = phases.last_start(fresh)
     if started is None:
@@ -1103,6 +1109,8 @@ class PoolManager:
             return _HOT_GONE, "missing"
         state = fresh.get("state")
         if state == "started":
+            if phases.lacks_cdp_check(fresh):
+                return _HOT_UNHEALTHY, "started, without a chrome_cdp check"
             if _unhealthy_past_grace(fresh):
                 return _HOT_UNHEALTHY, "started, health check critical"
             return _HOT_STARTED, state
@@ -1113,23 +1121,18 @@ class PoolManager:
         return _HOT_OTHER, state
 
     async def _skip_hot(self, claim: Claim, seen: str, state: str | None) -> None:
-        if seen == _HOT_UNHEALTHY:
-            logger.warning(
-                f"Hot machine {claim.machine_id} not handed out: Fly says it is "
-                f"started but its health check is critical, last started over "
-                f"{phases.BOOT_GRACE_SECONDS}s ago; it stays starting until the "
-                f"dead watcher queues it for destroy, and the next machine is tried"
-            )
-            return
-        """Phase 3 of a hot claim whose machine Fly does not report started.
+        """Phase 3 of a hot claim whose machine is not handed out.
         ``stopped``: ``starting → cold``. Gone (404, ``destroyed``):
         ``destroyed``, as the dead watcher finalises a machine gone from Fly.
-        Each is guarded on the claim's generation, in its own transaction. A
-        read that failed, or any other state: nothing is written, and the
-        machine stays ``starting`` until the dead watcher reconciles it past
-        its deadline, as after a failed start. Logged either way."""
+        Unhealthy (a check critical past the boot grace, or no ``chrome_cdp``
+        check): ``starting → destroy_queue`` (``health_check_failed``), as
+        the dead watcher would; the read in hand already proves it. Each is
+        guarded on the claim's generation, in its own transaction. A read
+        that failed, or any other state: nothing is written, and the machine
+        stays ``starting`` until the dead watcher reconciles it past its
+        deadline, as after a failed start. Logged either way."""
         machine_id = claim.machine_id
-        if seen not in (_HOT_STOPPED, _HOT_GONE):
+        if seen not in (_HOT_STOPPED, _HOT_GONE, _HOT_UNHEALTHY):
             logger.warning(
                 f"Hot machine {machine_id} not handed out: Fly "
                 + (f"could not be read ({state})" if seen == _HOT_UNREADABLE else f"says {state}")
@@ -1150,6 +1153,16 @@ class PoolManager:
                     **guard,
                 )
                 event, details = "machine_state_reconciled", "hot->cold (Fly says stopped)"
+            elif seen == _HOT_UNHEALTHY:
+                result = await ops.transition_machine(
+                    db,
+                    machine_id,
+                    states.DESTROY_QUEUE,
+                    {states.STARTING},
+                    reason="health_check_failed",
+                    **guard,
+                )
+                event, details = "machine_unhealthy", f"hot claim: {state}"
             else:
                 result = await ops.finalize_destroyed(
                     db,

@@ -87,6 +87,7 @@ from app.services.machine_service import MachineService
 from app.workers.cycles import REPLENISHER, worker_cycles
 from app.workers.phases import (
     STOP_POLL_SECONDS,
+    BrowserUnhealthy,
     STOPPED,
     Claim,
     FlyCallFailed,
@@ -511,10 +512,15 @@ async def _warm_pool(
     is its own flow (``_warm_claimed``): re-checked against its own claim
     before its start, and gated on leadership before every Fly call. One
     that fails (a failed start, a check that never passes) leaves its
-    machine ``starting`` and does not stop the others. A claim that finds
-    the pool paused or no cold machine, a warm-up that ends so, or
-    ``NotLeader`` ends the claiming; ``NotLeader`` from any flow is raised
-    once all have ended."""
+    machine ``starting`` and does not stop the others already begun. A claim
+    that finds the pool paused or no cold machine, a warm-up that ends so,
+    ``NotLeader``, or a warm-up that failed before its health wait (a start
+    Fly refused or that failed: Fly is likely in trouble, and every further
+    claim would strand one more machine in ``starting``) ends the claiming;
+    a warm-up whose start was sent but whose check never passed does not.
+    ``NotLeader`` from any flow is raised once all have ended. If the cycle
+    itself is cancelled (shutdown) or fails, the warm-ups still running are
+    cancelled before it returns, so none outlives it."""
     running: set[asyncio.Task] = set()
     tasks: list[asyncio.Task] = []
     not_leader = False
@@ -522,10 +528,10 @@ async def _warm_pool(
         for i in range(max_burst):
             if len(running) >= WARM_CONCURRENCY:
                 done, running = await wait(running, return_when=FIRST_COMPLETED)
-            if any(t.done() and _stops_warming(t) for t in tasks):
-                break
             if i:
                 await asyncio.sleep(RATE_LIMIT_SECONDS)
+            if any(t.done() and _stops_warming(t) for t in tasks):
+                break
             warm, cold = await _warm_counts(session_factory)
             if warm >= warm_min or cold == 0:
                 break
@@ -539,6 +545,13 @@ async def _warm_pool(
             task = create_task(_warm_claimed(session_factory, machine_svc, claim, is_leader))
             tasks.append(task)
             running.add(task)
+    except BaseException:
+        # Cancelled (shutdown) or failed: the warm-ups must not outlive the
+        # cycle, reading Fly and committing after the engine is disposed.
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        raise
     finally:
         outcomes = await gather(*tasks, return_exceptions=True)
     for outcome in outcomes:
@@ -557,12 +570,15 @@ async def _warm_pool(
 
 def _stops_warming(task: asyncio.Task) -> bool:
     """Whether a finished warm-up says not to begin another this cycle: not
-    the leader, the pool paused, or no cold machine left."""
+    the leader, the pool paused, no cold machine left, or a failure before
+    its health wait (a start or its wait for ``started`` failed, or a
+    database error). A check that never passed (``BrowserUnhealthy``) is
+    that machine's trouble, not Fly's: the claiming goes on."""
     if task.cancelled():
         return True
     error = task.exception()
     if error is not None:
-        return isinstance(error, NotLeader)
+        return not isinstance(error, BrowserUnhealthy)
     return task.result() in (PAUSED, NOTHING)
 
 

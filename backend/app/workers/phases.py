@@ -108,11 +108,20 @@ assert FLY_PHASE_SECONDS + DEADLINE_MARGIN_SECONDS < DEADLINE_SECONDS
 # after a release is. Fly's own check, read through the Machines API, is the
 # signal.
 
-# How long a start waits for Fly's check to pass once Fly has reported the
-# machine started: the boot seen on real Fly (about 7 seconds) plus the
-# check's 10-second interval leaves the check passing within about 20
-# seconds; three times that, for margin.
-BROWSER_HEALTH_SECONDS = 60
+# ``steel_health`` is not enough: Steel's API answers ``/v1/health`` (and
+# every other route on port 3000) about 7 seconds after the start, before it
+# launches Chromium; Chromium's DevTools port 9222 opens about 25 seconds
+# after the start, and a WebSocket upgrade through Steel works about 3
+# seconds after that (measured inside a booting machine on real Fly). So a
+# second check, ``chrome_cdp`` (TCP on 9222), is required too, and once both
+# pass the machine is given ``READY_SETTLE_SECONDS`` more.
+
+# How long a start waits for Fly's checks to pass and settle once Fly has
+# reported the machine started: ``chrome_cdp`` passes on a read within about
+# 25s (port open) + 10s (the check's interval) + 1s (our read) of the start,
+# plus the 5s settle: about 41s. 90s keeps more than twice the expected
+# time over that worst case of the one boot measured.
+BROWSER_HEALTH_SECONDS = 90
 
 # One read of the machine is given at most this long.
 BROWSER_HEALTH_PROBE_SECONDS = 5
@@ -120,26 +129,35 @@ BROWSER_HEALTH_PROBE_SECONDS = 5
 # Pause between two reads that did not show the check passing.
 BROWSER_HEALTH_INTERVAL_SECONDS = 1.0
 
-# The check every browser machine carries (``MachineService.create_machine``).
+# The checks every browser machine carries (``MachineService.create_machine``);
+# a start waits for all of them. A machine created before ``chrome_cdp`` was
+# added has only ``steel_health``: it is never ready through the gate.
 STEEL_HEALTH_CHECK = "steel_health"
+CHROME_CDP_CHECK = "chrome_cdp"
+REQUIRED_CHECKS = (STEEL_HEALTH_CHECK, CHROME_CDP_CHECK)
+
+# Once every required check reads passing and fresh, reads must keep showing
+# that for this long before the machine counts as ready: Steel accepts the
+# WebSocket upgrade about 3 seconds after Chromium's port opens.
+READY_SETTLE_SECONDS = 5
 
 # How long after a machine's last start on Fly a critical check is not held
-# against it: the longest boot a start waits for (60s), plus one evaluation
-# of Fly's check after the browser answers (its 10s interval and 5s
+# against it: the longest boot a start waits for (90s), plus one evaluation
+# of Fly's checks after the browser answers (their 10s interval and 5s
 # timeout). Timed from Fly's ``start``/``started`` event (``last_start``),
 # not from the row's last change, which every assignment resets. Used by the
 # dead watcher and by a session's hot claim.
 BOOT_GRACE_SECONDS = (
     BROWSER_HEALTH_SECONDS + STEEL_HEALTH_INTERVAL_SECONDS + STEEL_HEALTH_TIMEOUT_SECONDS
-)  # 75 seconds
+)  # 105 seconds
 
 # The deadline of a ``starting`` row: the start request (30s), the wait for
 # Fly to report it started (30s, which the HTTP client bounds at 35), then
-# the browser's health wait (60s), all ``DEADLINE_MARGIN_SECONDS`` before the
+# the browser's health wait (90s), all ``DEADLINE_MARGIN_SECONDS`` before the
 # deadline, with 20 seconds to spare, as the old 90-second deadline had over
 # the start and the wait alone. Only ``starting`` rows wait this long for the
 # dead watcher; the other in-flight states keep ``DEADLINE_SECONDS``.
-STARTING_DEADLINE_SECONDS = 150
+STARTING_DEADLINE_SECONDS = 180
 
 
 def deadline_for(state: str) -> int:
@@ -507,81 +525,124 @@ def last_start(machine: dict | None) -> float | None:
     return _latest_start(machine) if isinstance(machine, dict) else None
 
 
+def _named_check(machine: dict | None, name: str) -> dict | None:
+    """The machine's one check called ``name``, or None when the read
+    carries no such check (or several) in a shape Fly documents."""
+    if not isinstance(machine, dict) or not isinstance(machine.get("checks"), list):
+        return None
+    named = [c for c in machine["checks"] if isinstance(c, dict) and c.get("name") == name]
+    if len(named) != 1 or not isinstance(named[0].get("status"), str):
+        return None
+    return named[0]
+
+
+def check_status(machine: dict | None, name: str) -> str | None:
+    """The status of the machine's one check called ``name``, or None."""
+    found = _named_check(machine, name)
+    return found["status"] if found is not None else None
+
+
 def steel_health_status(machine: dict | None) -> str | None:
     """The status of the machine's one ``steel_health`` check, or None when
     the read carries no such check in a shape Fly documents."""
+    return check_status(machine, STEEL_HEALTH_CHECK)
+
+
+def any_check_critical(machine: dict | None) -> bool:
+    """Whether any check on the machine reads ``critical`` (the dead
+    watcher's rule, so ``chrome_cdp`` counts as ``steel_health`` does)."""
+    checks = machine.get("checks") if isinstance(machine, dict) else None
+    if not isinstance(checks, list):
+        return False
+    return any(isinstance(c, dict) and c.get("status") == "critical" for c in checks)
+
+
+def lacks_cdp_check(machine: dict | None) -> bool:
+    """Whether the read shows the machine's checks but no ``chrome_cdp``
+    among them: a machine created before that check was added, which only
+    ``steel_health`` could vouch for, and that is never ready. A read with
+    no ``checks`` list at all says nothing either way."""
     if not isinstance(machine, dict) or not isinstance(machine.get("checks"), list):
-        return None
-    named = [
-        c for c in machine["checks"]
-        if isinstance(c, dict) and c.get("name") == STEEL_HEALTH_CHECK
-    ]
-    if len(named) != 1 or not isinstance(named[0].get("status"), str):
-        return None
-    return named[0]["status"]
+        return False
+    return _named_check(machine, CHROME_CDP_CHECK) is None and any(
+        isinstance(c, dict) and c.get("name") == STEEL_HEALTH_CHECK for c in machine["checks"]
+    )
 
 
 def health_verdict(machine: dict | None) -> str:
     """What a read of a machine (``find_machine``) says about its browser.
 
-    ``FRESH_PASSING`` only when the machine reads ``started``, its
-    ``steel_health`` check reads ``passing``, and the check's ``updated_at``
-    is not older than the machine's latest ``start`` event with status
-    ``started``: the check was evaluated since this boot, not left over from
-    an earlier one. ``UNDATED_PASSING`` when the check reads ``passing`` but
-    either time is missing or unreadable. ``NOT_HEALTHY`` for everything
-    else: ``critical``, ``warning`` (what Fly reports for a stopped machine),
-    no check of that name, no ``checks`` list, any shape Fly does not
-    document, a check older than the start, a machine not ``started``."""
+    ``FRESH_PASSING`` only when the machine reads ``started`` and every
+    check in ``REQUIRED_CHECKS`` (``steel_health`` and ``chrome_cdp``) is
+    there exactly once, reads ``passing``, and has an ``updated_at`` not
+    older than the machine's latest ``start`` event with status ``started``:
+    each was evaluated since this boot, not left over from an earlier one.
+    ``UNDATED_PASSING`` when they all read ``passing`` but the start event
+    or any ``updated_at`` is missing or unreadable (and none is readably
+    stale). ``NOT_HEALTHY`` for everything else: either check ``critical``
+    or ``warning`` (what Fly reports for a stopped machine), a required
+    check missing (a machine with ``steel_health`` alone is never ready),
+    no ``checks`` list, any shape Fly does not document, a check older than
+    the start, a machine not ``started``."""
     if not isinstance(machine, dict) or machine.get("state") != "started":
         return NOT_HEALTHY
-    if steel_health_status(machine) != "passing":
+    found = [_named_check(machine, name) for name in REQUIRED_CHECKS]
+    if any(c is None or c["status"] != "passing" for c in found):
         return NOT_HEALTHY
-    (named,) = [
-        c for c in machine["checks"]
-        if isinstance(c, dict) and c.get("name") == STEEL_HEALTH_CHECK
-    ]
-    checked, started = _check_time(named.get("updated_at")), _latest_start(machine)
-    if checked is None or started is None:
+    started = _latest_start(machine)
+    times = [_check_time(c.get("updated_at")) for c in found]
+    if started is not None and any(t is not None and t < started for t in times):
+        return NOT_HEALTHY
+    if started is None or any(t is None for t in times):
         return UNDATED_PASSING
-    return FRESH_PASSING if checked >= started else NOT_HEALTHY
+    return FRESH_PASSING
 
 
 def fly_health_probe(machine_svc: MachineService, machine_id: str) -> HealthProbe:
     """One read of ``machine_id`` from Fly (``find_machine``), answering
-    whether its browser is healthy by ``health_verdict``. Made right after
+    whether its browser is ready by ``health_verdict``. Made right after
     Fly reported the machine started.
 
-    A ``FRESH_PASSING`` read is healthy. An ``UNDATED_PASSING`` read counts
-    only when the read before it was one too (a failed read in between
-    breaks the run) and at least ``STEEL_HEALTH_INTERVAL_SECONDS`` have
-    passed since Fly reported the machine started: Fly has then evaluated
-    the check at least once during this boot, so a ``passing`` left over
-    from an earlier one would have been replaced (a stopped machine's check
-    reads ``warning``, so one carried over is unlikely in the first place).
+    A read is *passing* when it is ``FRESH_PASSING``, or when it is
+    ``UNDATED_PASSING`` and the read before it was passing too and at least
+    ``STEEL_HEALTH_INTERVAL_SECONDS`` have passed since Fly reported the
+    machine started: Fly has then evaluated the checks at least once during
+    this boot, so a ``passing`` left over from an earlier one would have
+    been replaced (a stopped machine's check reads ``warning``, so one
+    carried over is unlikely in the first place).
+
+    The machine is ready once reads have stayed passing for
+    ``READY_SETTLE_SECONDS`` since the first passing one, the settle: Steel
+    accepts a WebSocket a few seconds after Chromium's port opens. A read
+    that is not passing, or that fails, starts it all again.
     """
     loop = asyncio.get_running_loop()
     began = loop.time()
     undated_before = False
+    passing_since: float | None = None
 
     async def probe() -> bool:
-        nonlocal undated_before
+        nonlocal undated_before, passing_since
         try:
             verdict = health_verdict(await machine_svc.find_machine(machine_id))
         except BaseException:
             undated_before = False
+            passing_since = None
             raise
+        now = loop.time()
         if verdict == FRESH_PASSING:
-            return True
-        if verdict == UNDATED_PASSING:
-            healthy = (
-                undated_before
-                and loop.time() - began >= STEEL_HEALTH_INTERVAL_SECONDS
-            )
-            undated_before = True
-            return healthy
-        undated_before = False
-        return False
+            passing = True
+        elif verdict == UNDATED_PASSING:
+            passing = undated_before and now - began >= STEEL_HEALTH_INTERVAL_SECONDS
+        else:
+            passing = False
+        undated_before = verdict == UNDATED_PASSING
+        if not passing:
+            passing_since = None
+            return False
+        if passing_since is None:
+            passing_since = now
+        return now - passing_since >= READY_SETTLE_SECONDS
 
     return probe
 
@@ -682,7 +743,7 @@ async def start_and_wait(
         fly_health_probe(machine_svc, claim.machine_id), end, is_leader=is_leader
     ):
         raise BrowserUnhealthy(
-            f"Fly's {STEEL_HEALTH_CHECK} check did not pass within "
+            f"Fly's {' and '.join(REQUIRED_CHECKS)} checks did not pass and settle within "
             f"{loop.time() - began:.0f}s of Fly reporting the machine started"
         )
     logger.info(

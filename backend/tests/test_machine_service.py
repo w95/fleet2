@@ -249,3 +249,24 @@ async def test_list_machines_returns_the_array():
     ]
     with pytest.raises(HTTPStatusError):
         await _answering(500, b"[]").list_machines()
+
+
+@pytest.mark.asyncio
+async def test_create_machine_configures_both_health_checks(machine_svc):
+    """steel_health (Steel's API, HTTP on 3000) and chrome_cdp (Chromium's
+    DevTools port, TCP on 9222): starts wait for both."""
+    machine_svc.client.post.return_value = _mock_response(200, {"id": "m_new"})
+
+    await machine_svc.create_machine(region="iad", image="test:latest", name="browser-abc")
+
+    checks = machine_svc.client.post.call_args.kwargs["json"]["config"]["checks"]
+    assert checks == {
+        "steel_health": {
+            "type": "http", "port": 3000, "method": "GET", "path": "/v1/health",
+            "interval": "10s", "timeout": "5s", "grace_period": "30s",
+        },
+        "chrome_cdp": {
+            "type": "tcp", "port": 9222,
+            "interval": "10s", "timeout": "5s", "grace_period": "30s",
+        },
+    }

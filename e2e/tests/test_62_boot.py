@@ -20,8 +20,8 @@ from faults import only_cold_machines
 from harness import KEY_A, proxy_ws, wait_until
 
 # The control plane's numbers (backend/app/workers/phases.py, dead_watcher.py).
-BROWSER_HEALTH_SECONDS = 60
-STARTING_DEADLINE_SECONDS = 150
+BROWSER_HEALTH_SECONDS = 90
+STARTING_DEADLINE_SECONDS = 180
 WATCHER_PASS = 15
 
 

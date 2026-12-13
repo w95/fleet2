@@ -25,11 +25,11 @@ from harness import (
 import dockerapi
 
 # Long enough for any in-flight row a test may leave to pass its deadline
-# (150 seconds for starting, 90 for the other in-flight states) and be
+# (180 seconds for starting, 90 for the other in-flight states) and be
 # reconciled by the dead watcher (one pass every 15 seconds), then warmed
 # again by the replenisher (every 10 seconds), its browser booting for a few
 # seconds.
-SETTLE_SECONDS = 210
+SETTLE_SECONDS = 250
 
 
 @pytest.fixture(scope="session")

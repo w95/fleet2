@@ -85,10 +85,10 @@ async def test_the_deadline_is_built_from_the_phase_budgets():
         ops.LOCK_TIMEOUT_SECONDS + pool_manager.HOT_CHECK_SECONDS + ops.LOCK_TIMEOUT_SECONDS
     )
     assert pool_manager.HOT_ATTEMPT_SECONDS == one_hot_attempt == 15
-    assert pool_manager.COLD_ATTEMPT_SECONDS == one_cold_start == 135
+    assert pool_manager.COLD_ATTEMPT_SECONDS == one_cold_start == 165
     assert pool_manager.CREATE_DEADLINE_SECONDS == (
         2 * one_hot_attempt + one_cold_start + pool_manager.REGISTRATION_SECONDS
-    ) == 175
+    ) == 205
     # The health wait has real margin over the boot seen on real Fly (25 to
     # 30 seconds), and the whole start fits in the starting deadline.
     assert phases.BROWSER_HEALTH_SECONDS >= 2 * 30

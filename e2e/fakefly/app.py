@@ -14,11 +14,13 @@ not cordoned), and whether the machine's browser has finished booting.
 The browser's boot is modelled as real Fly showed it: Fly reports a machine
 ``started`` about a second after a start, but Steel inside it answers
 ``/v1/health`` only 25 to 30 seconds later. Here a started machine's browser
-is ready ``FAKEFLY_BROWSER_BOOT_SECONDS`` after it reached ``started``; until
-then the fake browser answers neither its health check nor any request for
-the machine, and the machine's ``steel_health`` check reads ``critical``
-(and stays so for ``FAKEFLY_CHECK_LAG_SECONDS`` more, as Fly's check is
-evaluated only every 10 seconds).
+boots in steps, as measured on real Fly: Steel's API (``steel_health``,
+every HTTP route) answers ``FAKEFLY_STEEL_BOOT_SECONDS`` after ``started``;
+Chromium's DevTools port (``chrome_cdp``) opens ``FAKEFLY_BROWSER_BOOT_SECONDS``
+after ``started``; a WebSocket upgrade through Steel works
+``FAKEFLY_CDP_UPGRADE_SECONDS`` after that. Each check reads ``critical``
+until its part is up and for ``FAKEFLY_CHECK_LAG_SECONDS`` more, as Fly
+evaluates checks only every 10 seconds.
 
 ``/_fake/*`` is the harness's control API: machines and calls as recorded,
 fault injection, changes behind the control plane's back, reset. It needs no
@@ -62,8 +64,13 @@ STOP_SECONDS = _span("FAKEFLY_STOP_SECONDS", "1,3")  # started -> stopped
 DESTROY_SECONDS = _span("FAKEFLY_DESTROY_SECONDS", "0.2,0.5")
 # Seconds from ``started`` until the machine's browser answers (its boot).
 BROWSER_BOOT_SECONDS = _span("FAKEFLY_BROWSER_BOOT_SECONDS", "0,0")
-# Seconds the steel_health check still reads critical once the browser
-# answers: Fly evaluates the check on an interval, not continuously.
+# Seconds from ``started`` until Steel's API answers (steel_health passes).
+# Never after Chromium's port: Steel launches Chromium once it listens.
+STEEL_BOOT_SECONDS = float(os.environ.get("FAKEFLY_STEEL_BOOT_SECONDS", "0"))
+# Seconds from Chromium's port opening until Steel accepts a WebSocket.
+CDP_UPGRADE_SECONDS = float(os.environ.get("FAKEFLY_CDP_UPGRADE_SECONDS", "0"))
+# Seconds a check still reads critical once its part is up: Fly evaluates
+# checks on an interval, not continuously.
 CHECK_LAG_SECONDS = float(os.environ.get("FAKEFLY_CHECK_LAG_SECONDS", "0"))
 # Longest wait Fly accepts (its documented maximum is 60 seconds).
 MAX_WAIT_SECONDS = 60
@@ -81,6 +88,7 @@ ASSUMPTIONS = [
     "OBSERVED on real Fly (13 December 2026): a read by ID carries checks as [{'name': 'steel_health', 'status', 'output', 'updated_at'}] (updated_at RFC 3339 with fractional seconds, Fly's clock) and events as [{'type': 'start', 'status': 'started' | 'starting', 'timestamp': <milliseconds>}, ...], newest first. A stopped machine's check reads 'warning', output \"the machine hasn't started\". The fake reports the same shapes, for every machine; the list carries them too (not verified for the list).",
     "OBSERVED on real Fly (13 December 2026): a machine reads 'started' about 1 second after a start request; the steel_health check reads 'critical' while the browser boots (grace_period 30s notwithstanding) and 'passing' about 7 seconds after the start event (Fly evaluates it every 10 seconds). The fake boots the browser FAKEFLY_BROWSER_BOOT_SECONDS after 'started' and reports the check critical until then and for FAKEFLY_CHECK_LAG_SECONDS after, its updated_at being the start while critical and the instant it passed once passing.",
     "A booting browser refuses requests: Fly's proxy delivers a pinned request to the started machine but nothing answers it; the fake browser answers 502 for it.",
+    "OBSERVED on real Fly (13 December 2026), probed once a second inside a booting machine on the pinned Steel image (seconds since boot: /v1/health, /v1/sessions, /v1/sessions/debug, 127.0.0.1:9222/json/version, WebSocket upgrade on :3000/): 11s: 200 200 200 ECONNREFUSED ECONNRESET; 25s: 200 200 200 200 ECONNRESET; 28s: 200 200 200 200 101. Steel's HTTP routes answer before Chromium is launched; Chromium's DevTools port opens at about 25s and the upgrade through Steel works about 3s later. A cold-start session gated on steel_health alone got 502 on its WebSocket. The fake keeps the order: Steel's HTTP routes after FAKEFLY_STEEL_BOOT_SECONDS, the chrome_cdp check (TCP 9222) passing after FAKEFLY_BROWSER_BOOT_SECONDS, WebSocket upgrades answered 502 until FAKEFLY_CDP_UPGRADE_SECONDS after that.",
     "Every call needs 'Authorization: Bearer <token>' (401 otherwise) and the browser app's name in the path (404 otherwise).",
 ]
 
@@ -192,17 +200,39 @@ def boot_seconds(machine: dict) -> float:
     return random.uniform(low, high)
 
 
+def _up_since(machine: dict, at: float | None) -> bool:
+    return machine["state"] == "started" and at is not None and time.time() >= at
+
+
+def cdp_at(machine: dict) -> float | None:
+    """When Chromium's DevTools port opens (``chrome_cdp``)."""
+    return machine.get("_ready_at")
+
+
+def steel_at(machine: dict) -> float | None:
+    """When Steel's API answers (``steel_health``, every HTTP route):
+    ``STEEL_BOOT_SECONDS`` after ``started``, never after Chromium's port."""
+    started, cdp = last_started(machine), cdp_at(machine)
+    if started is None or cdp is None:
+        return None
+    return min(started + STEEL_BOOT_SECONDS, cdp)
+
+
+def steel_ready(machine: dict) -> bool:
+    return _up_since(machine, steel_at(machine))
+
+
 def browser_ready(machine: dict) -> bool:
-    """Whether the machine's browser has finished booting (and the machine
-    still runs)."""
-    ready_at = machine.get("_ready_at")
-    return machine["state"] == "started" and ready_at is not None and time.time() >= ready_at
+    """Whether a session can use the machine: a WebSocket upgrade through
+    Steel works, ``CDP_UPGRADE_SECONDS`` after Chromium's port opened."""
+    cdp = cdp_at(machine)
+    return _up_since(machine, None if cdp is None else cdp + CDP_UPGRADE_SECONDS)
 
 
 def browser_healthy(machine: dict) -> bool:
-    """What the browser's own /v1/health answers: booted, and not made
+    """What the browser's own /v1/health answers: Steel up, and not made
     unhealthy through the control API."""
-    return browser_ready(machine) and machine["_health"] == "passing"
+    return steel_ready(machine) and machine["_health"] == "passing"
 
 
 def iso_ms(epoch: float) -> str:
@@ -217,24 +247,22 @@ def last_started(machine: dict) -> float | None:
     return None
 
 
-def check_evaluated(machine: dict) -> float:
-    """When the steel_health check last changed: at the start while the
-    browser boots, then when it passed, or when the control API changed
+def check_evaluated(machine: dict, up_at: float | None) -> float:
+    """When a check last changed: at the start while its part boots, then
+    when it passed (``up_at`` plus the lag), or when the control API changed
     the browser's health, whichever is latest."""
     started = last_started(machine) or time.time()
-    ready_at = machine.get("_ready_at")
     when = started
-    if ready_at is not None and ready_at != float("inf") and time.time() >= ready_at + CHECK_LAG_SECONDS:
-        when = max(when, ready_at + CHECK_LAG_SECONDS)
+    if up_at is not None and up_at != float("inf") and time.time() >= up_at + CHECK_LAG_SECONDS:
+        when = max(when, up_at + CHECK_LAG_SECONDS)
     return max(when, machine.get("_health_changed") or 0.0)
 
 
-def check_status(machine: dict) -> str:
-    """Fly's steel_health check for a started machine: critical while the
-    browser boots and for CHECK_LAG_SECONDS after, then what the control API
-    set (passing by default)."""
-    ready_at = machine.get("_ready_at")
-    if ready_at is None or time.time() < ready_at + CHECK_LAG_SECONDS:
+def check_status(machine: dict, up_at: float | None) -> str:
+    """A check on a started machine: critical until its part is up and for
+    CHECK_LAG_SECONDS after, then what the control API set (passing by
+    default)."""
+    if up_at is None or time.time() < up_at + CHECK_LAG_SECONDS:
         return "critical"
     return machine["_health"]
 
@@ -245,24 +273,33 @@ def public(machine: dict) -> dict:
     out["config"] = json.loads(json.dumps(machine["config"]))
     # The shape captured on real Fly: name, status, output, updated_at.
     if machine["state"] == "started":
-        status = check_status(machine)
+        steel, cdp = steel_at(machine), cdp_at(machine)
+        steel_status, cdp_status = check_status(machine, steel), check_status(machine, cdp)
         out["checks"] = [
             {
                 "name": "steel_health",
-                "status": status,
-                "output": '{"status":"ok"}' if status == "passing"
+                "status": steel_status,
+                "output": '{"status":"ok"}' if steel_status == "passing"
                 else "Get \"http://172.19.0.2:3000/v1/health\": dial tcp: connect: connection refused",
-                "updated_at": iso_ms(check_evaluated(machine)),
-            }
+                "updated_at": iso_ms(check_evaluated(machine, steel)),
+            },
+            {
+                "name": "chrome_cdp",
+                "status": cdp_status,
+                "output": "" if cdp_status == "passing"
+                else "dial tcp 172.19.0.2:9222: connect: connection refused",
+                "updated_at": iso_ms(check_evaluated(machine, cdp)),
+            },
         ]
     else:
         out["checks"] = [
             {
-                "name": "steel_health",
+                "name": name,
                 "status": "warning",
                 "output": "the machine hasn't started",
                 "updated_at": machine["updated_at"],
             }
+            for name in ("steel_health", "chrome_cdp")
         ]
     out["events"] = [dict(e) for e in machine["_events"]]
     return out
@@ -724,7 +761,8 @@ async def reset(request: web.Request) -> web.Response:
 @routes.get("/_fake/flycast/{id}")
 async def flycast(request: web.Request) -> web.Response:
     """Whether Fly's proxy would deliver a request pinned to this machine,
-    and whether its browser would answer: ``browser_ready`` (booted) and
+    and whether its browser would answer: ``steel_ready`` (Steel's HTTP
+    routes answer), ``browser_ready`` (a WebSocket upgrade works) and
     ``healthy`` (what its /v1/health answers). The fake browser asks this
     for every pinned request."""
     machine = find(request.match_info["id"])
@@ -732,7 +770,8 @@ async def flycast(request: web.Request) -> web.Response:
         return web.json_response({"routable": False, "reason": "no such machine",
                                   "browser_ready": False, "healthy": False})
     ready, healthy = browser_ready(machine), browser_healthy(machine)
-    state = {"browser_ready": ready, "healthy": healthy, "machine_state": machine["state"]}
+    state = {"browser_ready": ready, "steel_ready": steel_ready(machine),
+             "healthy": healthy, "machine_state": machine["state"]}
     if machine["state"] != "started":
         return web.json_response({"routable": False, "reason": f"machine is {machine['state']}", **state})
     if machine["_cordoned"]:

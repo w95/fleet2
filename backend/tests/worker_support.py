@@ -170,30 +170,44 @@ def fly_time(epoch: float) -> str:
 
 
 def health_shape(
-    state: str, status: str, *, checked: float, started: float | None
+    state: str,
+    status: str,
+    *,
+    checked: float,
+    started: float | None,
+    cdp: str | None = None,
+    cdp_checked: float | None = None,
 ) -> dict:
     """The fields Fly's read of a machine carries about its health, in the
     shape captured on real Fly: ``checks`` (``name``, ``status``,
-    ``output``, ``updated_at``) and ``events`` (newest first, the
-    timestamp in milliseconds)."""
-    output = {
+    ``output``, ``updated_at``) for ``steel_health`` and ``chrome_cdp``
+    (``cdp``, ``cdp_checked``: its status and time, by default those of
+    ``steel_health``; ``cdp="absent"`` leaves it out, as on a machine created
+    before it was added) and ``events`` (newest first, the timestamp in
+    milliseconds)."""
+    outputs = {
         "passing": '{"status":"ok"}',
         "critical": "connect: connection refused",
         "warning": "the machine hasn't started",
-    }.get(status, "")
+    }
+    output = outputs.get(status, "")
     events = []
     if started is not None:
         events = [
             {"type": "start", "status": "started", "timestamp": int(started * 1000)},
             {"type": "start", "status": "starting", "timestamp": int(started * 1000) - 800},
         ]
-    return {
-        "checks": [
-            {"name": "steel_health", "status": status, "output": output,
-             "updated_at": fly_time(checked)}
-        ],
-        "events": events,
-    }
+    checks = [
+        {"name": "steel_health", "status": status, "output": output,
+         "updated_at": fly_time(checked)}
+    ]
+    cdp = status if cdp is None else cdp
+    if cdp != "absent":
+        checks.append(
+            {"name": "chrome_cdp", "status": cdp, "output": outputs.get(cdp, ""),
+             "updated_at": fly_time(checked if cdp_checked is None else cdp_checked)}
+        )
+    return {"checks": checks, "events": events}
 
 
 def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
@@ -205,11 +219,12 @@ def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
     state) to add Fly's ``checks`` and ``events``:
 
     * a machine started through ``svc``: a ``start``/``started`` event at
-      the start, and the check ``critical`` for the first ``probes`` reads
+      the start; ``chrome_cdp`` ``critical`` for the first ``probes`` reads
       after that start (``svc.browser_boot[machine_id]`` overrides it for
       one machine; ``None``: it never passes), then ``passing``, evaluated
-      after the start: the boot, counted in reads so no test waits in real
-      time for it;
+      after the start; ``steel_health`` passing from half-way through that
+      boot, as Steel answers before Chromium is up. The boot is counted in
+      reads so no test waits in real time for it;
     * a machine reading ``started`` that was never started through ``svc``
       (a hot machine): booted long ago, ``passing``;
     * any other state: ``warning``, "the machine hasn't started".
@@ -260,9 +275,16 @@ def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
             count = reads.get((machine_id, sent), 0)
             reads[(machine_id, sent)] = count + 1
             boot = svc.browser_boot.get(machine_id, svc.browser_boot_default)
-            status = "passing" if boot is not None and count >= boot else "critical"
-            shape = health_shape("started", status, checked=now if status == "passing" else started_at,
-                                 started=started_at)
+            cdp = "passing" if boot is not None and count >= boot else "critical"
+            steel = "passing" if boot is None or count >= boot // 2 else "critical"
+            if boot is None:
+                steel = "passing" if count >= 1 else "critical"
+            status = cdp  # what the boot is waiting for
+            shape = health_shape(
+                "started", steel, checked=now if steel == "passing" else started_at,
+                started=started_at, cdp=cdp,
+                cdp_checked=now if cdp == "passing" else started_at,
+            )
         svc.health_reads.append((machine_id, status))
         return {**found, **shape}
 

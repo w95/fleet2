@@ -88,7 +88,7 @@ def watch_health_reads(svc, factory, engine=None) -> list[tuple]:
         stored = await row(factory, machine_id)
         found = await answer(machine_id)
         seen.append((machine_id, stored.pool, stored.session_id, checked_out,
-                     phases.steel_health_status(found)))
+                     phases.check_status(found, "chrome_cdp")))
         return found
 
     svc.find_machine.side_effect = find
@@ -100,7 +100,8 @@ def watch_health_reads(svc, factory, engine=None) -> list[tuple]:
 # ---------------------------------------------------------------------------
 
 # Captured verbatim from real Fly: a started, healthy machine.
-REAL_STARTED = {
+# Captured verbatim from real Fly, before the chrome_cdp check existed.
+REAL_STEEL_ONLY = {
     "id": "82d4d2ef020108",
     "state": "started",
     "checks": [{"name": "steel_health", "status": "passing",
@@ -108,16 +109,54 @@ REAL_STARTED = {
     "events": [{"type": "start", "status": "started", "timestamp": 1797126612669},
                {"type": "start", "status": "starting", "timestamp": 1797126611876}],
 }
+# The same machine with the chrome_cdp check added, passing later (Chromium's
+# port opens about 25 seconds after the start).
+CDP_PASSING = {"name": "chrome_cdp", "status": "passing", "output": "",
+               "updated_at": "2026-12-13T01:50:39.12Z"}
+REAL_STARTED = {**REAL_STEEL_ONLY, "checks": REAL_STEEL_ONLY["checks"] + [CDP_PASSING]}
 
 
 def with_check(status="passing", updated_at="2026-12-13T01:50:19.68Z", **fields):
+    """Both checks with ``status`` and ``updated_at``."""
     out = {**REAL_STARTED, **fields}
-    out["checks"] = [{**REAL_STARTED["checks"][0], "status": status, "updated_at": updated_at}]
+    out["checks"] = [
+        {**c, "status": status, "updated_at": updated_at} for c in REAL_STARTED["checks"]
+    ]
     return out
 
 
-def test_the_real_shape_reads_as_freshly_passing():
+def with_cdp(**cdp):
+    """steel_health as captured (passing, fresh), chrome_cdp changed."""
+    return {**REAL_STARTED, "checks": [REAL_STEEL_ONLY["checks"][0], {**CDP_PASSING, **cdp}]}
+
+
+def test_both_checks_passing_and_fresh_is_freshly_passing():
     assert health_verdict(REAL_STARTED) == FRESH_PASSING
+
+
+def test_steel_health_alone_is_never_ready():
+    """The real capture: /v1/health answers before Chromium is launched, so
+    a machine without the chrome_cdp check is never ready through the gate,
+    however fresh its steel_health."""
+    assert health_verdict(REAL_STEEL_ONLY) == NOT_HEALTHY
+    assert phases.lacks_cdp_check(REAL_STEEL_ONLY)
+    assert not phases.lacks_cdp_check(REAL_STARTED)
+
+
+@pytest.mark.parametrize(
+    "cdp",
+    [{"status": "critical"}, {"status": "warning"},
+     {"updated_at": "2026-12-13T01:50:10Z"}],  # stale: before the start
+    ids=["cdp-critical", "cdp-warning", "cdp-stale"],
+)
+def test_one_check_passing_is_not_enough(cdp):
+    assert health_verdict(with_cdp(**cdp)) == NOT_HEALTHY
+
+
+def test_a_stale_cdp_with_no_readable_steel_time_is_still_stale():
+    machine = with_cdp(updated_at="2026-12-13T01:50:10Z")
+    machine["checks"][0] = {**machine["checks"][0], "updated_at": "garbage"}
+    assert health_verdict(machine) == NOT_HEALTHY
 
 
 def test_a_passing_check_from_before_the_start_is_stale():
@@ -151,13 +190,14 @@ def test_the_latest_started_event_is_the_one_compared():
         {**REAL_STARTED, "checks": [{"name": "other", "status": "passing"}]},
         {**REAL_STARTED, "checks": [{"status": "passing"}]},
         {**REAL_STARTED, "checks": REAL_STARTED["checks"] * 2},
+        {**REAL_STARTED, "checks": [CDP_PASSING]},
         with_check(state="stopped"),
         with_check(state="starting"),
         None,
     ],
     ids=["critical", "warning", "no-checks", "checks-missing", "checks-null",
          "checks-string", "checks-of-strings", "other-check", "unnamed",
-         "two-steel-health", "stopped", "starting", "404"],
+         "two-each", "cdp-alone", "stopped", "starting", "404"],
 )
 def test_anything_else_is_not_healthy(machine):
     assert health_verdict(machine) == NOT_HEALTHY
@@ -292,7 +332,7 @@ async def test_the_fake_reports_the_shapes_fly_does():
     assert health_verdict(stopped) == FRESH_PASSING
     await svc.start_machine("m2")
     svc.browser_boot["m2"] = 1
-    assert phases.steel_health_status(await svc.find_machine("m2")) == "critical"
+    assert phases.check_status(await svc.find_machine("m2"), "chrome_cdp") == "critical"
     assert health_verdict(await svc.find_machine("m2")) == FRESH_PASSING
     await svc.stop_machine("m2")
     after = await svc.find_machine("m2")
@@ -469,7 +509,7 @@ async def test_no_more_than_warm_concurrency_at_once(factory, monkeypatch):
     async def find(machine_id):
         nonlocal most
         found = await answer(machine_id)
-        status = phases.steel_health_status(found)
+        status = phases.check_status(found, "chrome_cdp")
         if status == "critical":
             waiting.add(machine_id)
         elif machine_id in waiting:
@@ -537,7 +577,7 @@ async def test_a_read_that_hangs_is_cut_off_and_the_next_one_counts(monkeypatch)
 def test_the_budgets_add_up():
     # Real Fly: started 1s after the start request, the check passing 7s
     # later, evaluated every 10s (5s timeout). 60s is three times that.
-    assert phases.BROWSER_HEALTH_SECONDS == 60
+    assert phases.BROWSER_HEALTH_SECONDS == 90
     assert phases.BROWSER_HEALTH_SECONDS >= 3 * (7 + phases.STEEL_HEALTH_INTERVAL_SECONDS)
     assert (
         phases.START_REQUEST_SECONDS
@@ -547,10 +587,10 @@ def test_the_budgets_add_up():
         + phases.DEADLINE_MARGIN_SECONDS
         <= phases.STARTING_DEADLINE_SECONDS - 20
     )
-    assert phases.deadline_for(states.STARTING) == phases.STARTING_DEADLINE_SECONDS == 150
+    assert phases.deadline_for(states.STARTING) == phases.STARTING_DEADLINE_SECONDS == 180
     for state in (states.PROVISIONING, states.STOPPING, states.DESTROYING):
         assert phases.deadline_for(state) == phases.DEADLINE_SECONDS == 90
-    assert phases.BOOT_GRACE_SECONDS == 75
+    assert phases.BOOT_GRACE_SECONDS == 105
     assert phases.BROWSER_HEALTH_PROBE_SECONDS <= phases.CONFIRM_READ_SECONDS
 
 
@@ -666,10 +706,13 @@ async def test_a_hot_machine_whose_check_is_critical_past_the_grace_is_skipped(
 
     first = reads[0]
     if skipped:
-        # Handled like "not started": the next hot machine is tried, the
-        # dead one stays starting for the dead watcher.
+        # Not handed out: queued for destroy at once (the read proves it),
+        # guarded on the claim, and the next hot machine is tried.
         assert view["machine_id"] != first
-        assert (await row(factory, first)).pool == "starting"
+        assert (await row(factory, first)).pool == "destroy_queue"
+        assert (await transitions(factory, first))[-1] == (
+            "starting", "destroy_queue", "health_check_failed"
+        )
         assert len(reads) == 2
     else:
         assert view["machine_id"] == first
@@ -686,3 +729,173 @@ def test_the_hot_claims_rule_uses_flys_start_and_this_hosts_clock():
     assert pool_manager._unhealthy_past_grace(dead)
     dead["events"][0]["timestamp"] = int((now - phases.BOOT_GRACE_SECONDS + 5) * 1000)
     assert not pool_manager._unhealthy_past_grace(dead)
+
+
+async def test_a_hot_machine_without_the_cdp_check_is_never_handed_out(factory):
+    """Created before chrome_cdp existed: steel_health alone vouches for it,
+    which does not mean Chromium is up."""
+    await commit(factory, machine("h1", "hot"), machine("h2", "hot"))
+    svc = flow_service()
+    reads = []
+
+    async def find(machine_id):
+        reads.append(machine_id)
+        if machine_id == reads[0]:
+            return {**REAL_STEEL_ONLY, "id": machine_id}
+        return fly(machine_id, "started", started_ago=600)
+
+    svc.find_machine.side_effect = find
+
+    view = await make_pm(svc, factory).create_session(ttl=300)
+
+    assert view["machine_id"] != reads[0]
+    assert (await row(factory, reads[0])).pool == "destroy_queue"
+
+
+async def test_a_skip_that_lost_its_claim_writes_nothing(factory, monkeypatch):
+    """The skip's write is guarded on the claim's generation."""
+    from sqlalchemy import update
+    from app.db.models import Machine
+
+    await commit(factory, machine("h1", "hot"))
+    svc = flow_service()
+
+    async def find(machine_id):
+        # Someone else moves the machine on while it is read.
+        async with factory() as db:
+            await db.execute(update(Machine).values(generation=Machine.generation + 5))
+            await db.commit()
+        return _hot_read(machine_id, status="critical", started_ago=600)
+
+    svc.find_machine.side_effect = find
+    pm = make_pm(svc, factory)
+
+    with pytest.raises(NoMachines):
+        await pm.create_session(ttl=300)
+
+    assert (await row(factory, "h1")).pool == "starting"
+
+
+def test_skip_hot_has_its_docstring():
+    assert "destroy_queue" in (PoolManager._skip_hot.__doc__ or "")
+
+
+# ---------------------------------------------------------------------------
+# The settle, and the replenisher's stops
+# ---------------------------------------------------------------------------
+
+
+async def test_the_settle_holds_a_machine_after_both_checks_pass(monkeypatch):
+    monkeypatch.setattr(phases, "READY_SETTLE_SECONDS", 0.3)
+    svc = MagicMock()
+    svc.find_machine = AsyncMock(return_value=REAL_STARTED)
+    probe = phases.fly_health_probe(svc, "m1")
+
+    assert await probe() is False  # passing, settling
+    await asyncio.sleep(0.15)
+    assert await probe() is False
+    await asyncio.sleep(0.2)
+    assert await probe() is True
+
+
+async def test_a_read_that_stops_passing_restarts_the_settle(monkeypatch):
+    monkeypatch.setattr(phases, "READY_SETTLE_SECONDS", 0.2)
+    svc = MagicMock()
+    svc.find_machine = AsyncMock(
+        side_effect=[REAL_STARTED, with_cdp(status="critical"), REAL_STARTED, REAL_STARTED]
+    )
+    probe = phases.fly_health_probe(svc, "m1")
+
+    assert await probe() is False
+    await asyncio.sleep(0.25)
+    assert await probe() is False  # critical: settle lost
+    assert await probe() is False  # passing again, settle starts over
+    await asyncio.sleep(0.25)
+    assert await probe() is True
+
+
+def test_the_settle_is_about_five_seconds():
+    # The constant as shipped, read from the source: conftest zeroes it for
+    # the other tests.
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(phases))
+    values = {
+        t.id: n.value.value
+        for n in tree.body if isinstance(n, ast.Assign)
+        for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)
+    }
+    assert values["READY_SETTLE_SECONDS"] == 5
+    assert phases.REQUIRED_CHECKS == ("steel_health", "chrome_cdp")
+
+
+async def test_a_fast_failing_start_stops_the_claiming(factory, monkeypatch):
+    """Fly answers 500 to every start: one machine is claimed, not
+    max_burst, so an outage strands one machine in starting, not five."""
+    monkeypatch.setattr(replenisher, "RATE_LIMIT_SECONDS", 0.2)
+    await commit(
+        factory,
+        PoolConfig(id=1, desired_pool_size=5, warm_pool_min=5, max_burst_size=5),
+        *(machine(f"c{i}", "cold") for i in range(5)),
+    )
+    svc = flow_service()
+    svc.start_machine.side_effect = RuntimeError("Fly answered 500")
+
+    await replenisher.run_once(svc, factory)
+
+    assert svc.start_machine.await_count == 1
+    pools = sorted([(await row(factory, f"c{i}")).pool for i in range(5)])
+    assert pools == ["cold"] * 4 + ["starting"]
+
+
+async def test_a_check_that_never_passes_does_not_stop_the_claiming(factory, monkeypatch):
+    monkeypatch.setattr(replenisher, "RATE_LIMIT_SECONDS", 0.05)
+    monkeypatch.setattr(phases, "BROWSER_HEALTH_SECONDS", 0.02)
+    await commit(
+        factory,
+        PoolConfig(id=1, desired_pool_size=3, warm_pool_min=3, max_burst_size=5),
+        *(machine(f"c{i}", "cold") for i in range(3)),
+    )
+    svc = flow_service()
+    for i in range(3):
+        svc.browser_boot[f"c{i}"] = None
+
+    await replenisher.run_once(svc, factory)
+
+    assert svc.start_machine.await_count == 3
+
+
+async def test_cancelling_a_cycle_cancels_its_warm_ups(factory, monkeypatch):
+    """Shutdown cancels the cycle while warm-ups wait for their checks:
+    they are cancelled at once, and nothing is committed afterwards."""
+    monkeypatch.setattr(replenisher, "RATE_LIMIT_SECONDS", 0)
+    await commit(
+        factory,
+        PoolConfig(id=1, desired_pool_size=2, warm_pool_min=2, max_burst_size=5),
+        machine("c0", "cold"), machine("c1", "cold"),
+    )
+    svc = flow_service()
+    svc.browser_boot.update(c0=None, c1=None)  # they wait the whole budget
+
+    cycle = asyncio.create_task(replenisher.run_once(svc, factory))
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if svc.start_machine.await_count == 2 and len(svc.health_reads) >= 2:
+            break
+    assert svc.start_machine.await_count == 2
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    cycle.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cycle
+    assert loop.time() - began < 1
+
+    reads = len(svc.health_reads)
+    await asyncio.sleep(0.3)
+    assert len(svc.health_reads) == reads  # nobody reads Fly any more
+    for name in ("c0", "c1"):
+        stored = await row(factory, name)
+        assert stored.pool == "starting"  # never made hot afterwards
+    assert all(t.get_coro().__name__ != "_warm_claimed" or t.done()
+               for t in asyncio.all_tasks())

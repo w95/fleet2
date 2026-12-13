@@ -6,7 +6,7 @@ and a fake Steel browser, in Docker Compose on one machine, and drives them
 from the outside the way a client, an operator and Fly would.
 
 ```sh
-make e2e                                 # build, run everything, tear down (about 35 minutes)
+make e2e                                 # build, run everything, tear down (about 40 minutes)
 make e2e E2E_ARGS="-k lease"             # pytest arguments
 E2E_KEEP=1 make e2e                      # leave the stack up afterwards
 ```
@@ -48,21 +48,26 @@ delete. State changes are asynchronous: a boot takes 0.5 to 2 seconds
 (`created`/`stopped` → `starting` → `started`), a stop 1 to 3 (`stopping` →
 `stopped`), a delete 0.2 to 0.5 (`destroying` → `destroyed`).
 
-The browser boots after that, as on real Fly (observed on the deploys of 13
-December 2026: `started` about a second after the start request, the
-`steel_health` check `critical` during the boot and `passing` about 7 seconds
-after the start event, Fly evaluating it every 10 seconds): a started
-machine's browser answers `FAKEFLY_BROWSER_BOOT_SECONDS` (3 to 5 here) after
-`started`. Until then the fake browser answers no request the proxy pins to
-the machine (502), and the machine's check reads `critical`, for
-`FAKEFLY_CHECK_LAG_SECONDS` (2) more as Fly's check lags its interval. Reads
-carry the check and the events in the shape real Fly gives: `checks` as
-`[{name, status, output, updated_at}]` (`warning`, "the machine hasn't
+The browser boots after that in steps, as measured on real Fly on 13
+December 2026 (`started` about a second after the start request; Steel's
+HTTP routes, `/v1/health` included, about 7 seconds after the start;
+Chromium's DevTools port 9222 about 25 seconds after; a WebSocket upgrade
+through Steel about 3 seconds after that). Here, shortened: Steel answers
+`FAKEFLY_STEEL_BOOT_SECONDS` (1) after `started`, Chromium's port opens
+`FAKEFLY_BROWSER_BOOT_SECONDS` (3 to 5) after, and upgrades work
+`FAKEFLY_CDP_UPGRADE_SECONDS` (2) after that. The fake browser answers 502 to
+pinned HTTP requests until Steel is up and to WebSocket upgrades until
+Chromium is, so a gate on `steel_health` alone fails the cold-start
+WebSocket scenario. The machine carries both checks, `steel_health` and
+`chrome_cdp`, each `critical` until its part is up and for
+`FAKEFLY_CHECK_LAG_SECONDS` (2) more, as Fly's checks lag their interval.
+Reads carry the checks and the events in the shape real Fly gives: `checks`
+as `[{name, status, output, updated_at}]` (`warning`, "the machine hasn't
 started", on a machine that is not started) and `events` with `start` /
 `starting` and `started` timestamps in milliseconds, newest first; the
 control plane's health gate reads exactly these.
-`timing` sets one machine's browser boot (`{"browser": [low, high]}`, or
-`"never"`), from its next start. Every call needs
+`timing` sets one machine's Chromium boot (`{"browser": [low, high]}`, or
+`"never"`: Steel answers, Chromium never does), from its next start. Every call needs
 the token and the browser app's name. It also answers for Fly's proxy: the
 fake browser asks it whether a request pinned to a machine would be delivered
 (started and not cordoned), and closes a WebSocket once its machine stops.
@@ -98,9 +103,10 @@ What it assumes about real Fly where the code's assumptions are not verified
 - The list carries `checks` and `events` as a read by ID does (only the read
   by ID was captured on real Fly; the watcher reads by ID before acting).
 
-Observed on real Fly, no longer assumed: the browser's boot after `started`,
-the check's shape, its `critical` during the boot and `passing` about 7
-seconds after the start, and `warning` on a stopped machine (see above).
+Observed on real Fly, no longer assumed: the browser's boot after `started`
+(Steel's routes at about 7s, Chromium's port at about 25s, the upgrade at
+about 28s), the checks' shape, `critical` during the boot, and `warning` on
+a stopped machine (see above).
 
 ## What it covers
 
@@ -137,7 +143,8 @@ with the finding's ID: they fail today, and will turn the run red when the
 behaviour changes, so the mark can be removed.
 
 Timings are those of the product (dead watcher every 15 seconds, in-flight
-deadline 150 seconds for `starting` and 90 for the other in-flight states,
-browser health wait 60 seconds, boot grace 75 seconds, minimum TTL 60
+deadline 180 seconds for `starting` and 90 for the other in-flight states,
+browser health wait 90 seconds with a 5-second settle, boot grace 105
+seconds, minimum TTL 60
 seconds, lease 30 seconds). Every wait
 polls with a deadline derived from them.

@@ -51,7 +51,7 @@ lock:
 # Fly Machines API and a fake browser, in Docker Compose (project fleet-e2e).
 # Builds, runs the tests in a container on the compose network, keeps the
 # logs in e2e/.logs on failure, and always tears the stack down. Takes about
-# 35 minutes. Pass pytest arguments with E2E_ARGS, e.g. E2E_ARGS="-k lease".
+# 40 minutes. Pass pytest arguments with E2E_ARGS, e.g. E2E_ARGS="-k lease".
 e2e:
 	e2e/run.sh $(E2E_ARGS)
 

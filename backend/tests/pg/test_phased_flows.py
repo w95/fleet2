@@ -1158,7 +1158,7 @@ async def test_a_row_left_in_flight_is_left_alone_before_the_deadline_and_recove
         await db.execute(
             update(Machine)
             .where(Machine.id == machine_id)
-            .values(state_changed_at=ago(phases.DEADLINE_SECONDS + 60))
+            .values(state_changed_at=ago(phases.deadline_for(left_in) + 60))
         )
         await db.commit()
 
