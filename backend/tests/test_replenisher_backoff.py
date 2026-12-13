@@ -302,6 +302,43 @@ async def test_a_set_up_that_did_not_complete_backs_off_like_a_failed_create(
         assert (backoff.failures, backoff.wait_left()) == (2, 40)
 
 
+async def test_a_set_up_cut_short_by_a_pool_stop_leaves_the_backoff_as_it_is(
+    factory, caplog
+):
+    """Pool stop commits while the set-up's stop is in flight: it queues the
+    provisioning row for destroy (a new generation), so the set-up's next
+    re-check finds it taken over and the create returns INCOMPLETE. An
+    operator's action, not a failure: no wait, no error line."""
+    from app.db.operations import transition_machine, upsert_pool_config
+
+    await commit(factory, config(desired_pool_size=5))
+    svc = flow_service()
+
+    async def stop_and_pool_stop(machine_id, *args, **kwargs):
+        async with factory() as db:
+            await upsert_pool_config(db, paused=True)
+            await transition_machine(
+                db, machine_id, states.DESTROY_QUEUE, {states.PROVISIONING},
+                reason="pool_stop",
+            )
+            await db.commit()
+
+    svc.stop_machine.side_effect = stop_and_pool_stop
+    clock = Clock()
+    backoff = replenisher.CreateBackoff(clock)
+    backoff.failed()
+    clock.now += replenisher.CREATE_BACKOFF_BASE_SECONDS  # the wait is over
+
+    with caplog.at_level(logging.INFO):
+        await replenisher.run_once(svc, factory, backoff=backoff)
+
+    assert svc.create_machine.await_count == 1  # and none after it
+    assert (await row(factory, "m_new")).pool == states.DESTROY_QUEUE
+    assert (backoff.failures, backoff.wait_left()) == (1, 0)
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert messages(caplog, "cut short by a pool stop")
+
+
 async def test_a_created_or_adopted_machine_resets_the_backoff(factory):
     await commit(factory, config(desired_pool_size=1))
     svc = flow_service()

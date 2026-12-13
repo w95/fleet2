@@ -71,16 +71,18 @@ up to the 10-second cycle. Two outcomes count as failures:
 * the create raised: Fly refused it (say with 401, 422, 429 or a 5xx), or
   anything else it raises but ``NotLeader``. It is logged with Fly's status
   and the start of its body (``machine_service.fly_answer``);
-* Fly accepted the create but its set-up did not complete (``INCOMPLETE``):
-  the machine stays ``provisioning`` for the dead watcher to destroy, so
-  creating another at once would only churn machines. The set-up's own
-  error is logged where it happens.
+* Fly accepted the create but its set-up did not complete (``INCOMPLETE``)
+  for any reason but a pool stop: a Fly call failed, or, rarely, something
+  else took the machine over (an admin destroying it mid set-up). The
+  machine will be destroyed, not used, so creating another at once would
+  only churn machines. The set-up's own error is logged where it happens.
 
 A machine created and set up (``CREATED``), or adopted by the dead watcher
 (``ADOPTED``), resets it; so does the process not leading, at the top of a
 cycle or when a cycle stops with ``NotLeader``, so a process that regains
-the lease starts with no wait. A paused pool (``PAUSED``) leaves it as it
-is. While it holds, the cycle creates nothing and says so once per wait,
+the lease starts with no wait. A paused pool leaves it as it is: a create
+that returns ``PAUSED``, or a set-up cut short because the pool was stopped
+meanwhile (``INCOMPLETE`` with the pause flag, read afresh, set). While it holds, the cycle creates nothing and says so once per wait,
 with when it tries again; everything else in the cycle, the warm-ups
 included, runs as usual. The state is the loop's, in memory.
 """
@@ -581,9 +583,14 @@ async def run_once(
             # Possibly before any create was sent: the backoff is left as it is.
             return
         if outcome == INCOMPLETE:
+            if await _paused(session_factory):
+                # Pool stop took the machine over mid set-up: an operator's
+                # action, not a failure. As PAUSED: the backoff is left as it is.
+                logger.info("Machine set-up cut short by a pool stop; creating no more")
+                return
             # A set-up that failed is likely to fail again: create no more
-            # this cycle, and back off, rather than churn machines the
-            # watcher will destroy. Its error was logged where it happened.
+            # this cycle, and back off, rather than churn machines that will
+            # be destroyed. Its error was logged where it happened.
             delay = backoff.failed()
             logger.error(
                 f"Machine set-up did not complete; next create attempt in "
