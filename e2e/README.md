@@ -6,7 +6,7 @@ and a fake Steel browser, in Docker Compose on one machine, and drives them
 from the outside the way a client, an operator and Fly would.
 
 ```sh
-make e2e                                 # build, run everything, tear down (about 20 minutes)
+make e2e                                 # build, run everything, tear down (about 35 minutes)
 make e2e E2E_ARGS="-k lease"             # pytest arguments
 E2E_KEEP=1 make e2e                      # leave the stack up afterwards
 ```
