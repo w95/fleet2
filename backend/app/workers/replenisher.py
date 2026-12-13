@@ -61,22 +61,33 @@ start, the wait after it and each readiness probe. When it answers False the cyc
 ``provisioning``, one being warmed stays ``starting``, for the leader's dead
 watcher past the deadline.
 
-Backing off creation (``CreateBackoff``): a create that fails (Fly refuses
-it, say with 401, 422, 429 or a 5xx; or anything else it raises but
-``NotLeader``) ends creation for that cycle,
-is logged with Fly's status and the start of its body
-(``machine_service.fly_answer``), and holds off the next create for
+Backing off creation (``CreateBackoff``): a failed create ends creation
+for that cycle and holds off the next create for
 ``CREATE_BACKOFF_BASE_SECONDS``, doubled after each further failure in a row
-up to ``CREATE_BACKOFF_MAX_SECONDS``: 10, 20, 40, 80, then 120 seconds. A
-create that Fly accepts resets it. While it holds, the cycle creates nothing
-and says so once per wait, with when it tries again; everything else in the
-cycle, the warm-ups included, runs as usual. ``NotLeader`` and a paused pool
-neither start nor extend it. The state is the loop's, in memory: only the
-leader runs the loop, and a new leader starts with no backoff.
+up to ``CREATE_BACKOFF_MAX_SECONDS``: 20, 40, 80, then 120 seconds. A wait
+ends at the first cycle after it has passed, so the real gaps are rounded
+up to the 10-second cycle. Two outcomes count as failures:
+
+* the create raised: Fly refused it (say with 401, 422, 429 or a 5xx), or
+  anything else it raises but ``NotLeader``. It is logged with Fly's status
+  and the start of its body (``machine_service.fly_answer``);
+* Fly accepted the create but its set-up did not complete (``INCOMPLETE``):
+  the machine stays ``provisioning`` for the dead watcher to destroy, so
+  creating another at once would only churn machines. The set-up's own
+  error is logged where it happens.
+
+A machine created and set up (``CREATED``), or adopted by the dead watcher
+(``ADOPTED``), resets it; so does the process not leading, at the top of a
+cycle or when a cycle stops with ``NotLeader``, so a process that regains
+the lease starts with no wait. A paused pool (``PAUSED``) leaves it as it
+is. While it holds, the cycle creates nothing and says so once per wait,
+with when it tries again; everything else in the cycle, the warm-ups
+included, runs as usual. The state is the loop's, in memory.
 """
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from asyncio import FIRST_COMPLETED, create_task, gather, get_running_loop, wait
@@ -122,8 +133,10 @@ logger = logging.getLogger(__name__)
 INTERVAL_SECONDS = 10
 
 # After a failed create, no create is sent for this long; each further
-# failure in a row doubles it, up to the maximum (``CreateBackoff``).
-CREATE_BACKOFF_BASE_SECONDS = 10
+# failure in a row doubles it, up to the maximum (``CreateBackoff``). The
+# first wait is longer than ``INTERVAL_SECONDS``, or it would add nothing:
+# a failure already ends creation for its cycle.
+CREATE_BACKOFF_BASE_SECONDS = 20
 CREATE_BACKOFF_MAX_SECONDS = 120
 
 # Fly rate limit: at most one machine mutation flow started per second.
@@ -179,8 +192,9 @@ class CreateBackoff:
         self._said = False
         return delay
 
-    def succeeded(self) -> None:
-        """Fly accepted a create: no wait."""
+    def reset(self) -> None:
+        """No wait: a machine was created and set up (or adopted), or the
+        process is not leading."""
         self.failures = 0
         self._until = 0.0
         self._said = False
@@ -194,7 +208,7 @@ class CreateBackoff:
             self._said = True
             logger.warning(
                 f"Not creating machines: {self.failures} failed create(s) in a "
-                f"row; next attempt in {left:.0f}s"
+                f"row; next attempt in {math.ceil(left)}s"
             )
         return True
 
@@ -566,11 +580,17 @@ async def run_once(
         if outcome == PAUSED:
             # Possibly before any create was sent: the backoff is left as it is.
             return
-        backoff.succeeded()
         if outcome == INCOMPLETE:
             # A set-up that failed is likely to fail again: create no more
-            # this cycle rather than churn machines the watcher will destroy.
+            # this cycle, and back off, rather than churn machines the
+            # watcher will destroy. Its error was logged where it happened.
+            delay = backoff.failed()
+            logger.error(
+                f"Machine set-up did not complete; next create attempt in "
+                f"{delay}s ({backoff.failures} failed in a row)"
+            )
             break
+        backoff.reset()  # CREATED or ADOPTED
         await asyncio.sleep(RATE_LIMIT_SECONDS)
 
     await _warm_pool(session_factory, machine_svc, warm_min, max_burst, is_leader)
@@ -683,13 +703,18 @@ async def replenisher_loop(
     backoff = CreateBackoff()
     while True:
         is_leader = leadership.begin_cycle()
-        if is_leader is not None:
+        if is_leader is None:
+            # Not leading: failures seen under an earlier lease say nothing
+            # about when this process may lead again.
+            backoff.reset()
+        else:
             try:
                 await run_once(
                     machine_svc, session_factory, is_leader=is_leader, backoff=backoff
                 )
                 worker_cycles.completed(REPLENISHER)
             except NotLeader:
+                backoff.reset()
                 logger.info("Replenisher cycle stopped: not the worker leader")
             except Exception as e:
                 logger.error(f"Replenisher error: {e!r}")
