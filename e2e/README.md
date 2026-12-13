@@ -9,7 +9,17 @@ from the outside the way a client, an operator and Fly would.
 make e2e                                 # build, run everything, tear down (about 40 minutes)
 make e2e E2E_ARGS="-k lease"             # pytest arguments
 E2E_KEEP=1 make e2e                      # leave the stack up afterwards
+make e2e E2E_ARGS="$(python3 e2e/shard.py 2 4)"   # one of CI's four shards
 ```
+
+**In CI** the test files are split over four shards (`e2e/shard.py`), each
+on its own runner with its own stack, so the job takes about 12 minutes
+instead of 42. Every `tests/test_*.py` is in exactly one shard by
+construction, so a new file needs no change there; `python3 e2e/shard.py
+--check 4` prints the split. The shards report as `E2E (1/4)` to `E2E
+(4/4)`, and one job named `E2E` gives their combined result. A change that
+touches only documentation (`*.md` files and `docs/`) skips the shards, and
+`E2E` is green without them (`.github/scripts/changed-code.sh`).
 
 `make e2e` (`e2e/run.sh`) builds the images, starts the stack and waits for
 it, runs the tests in the `runner` container on the compose network, saves
