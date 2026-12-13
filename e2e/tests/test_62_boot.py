@@ -175,7 +175,10 @@ def test_a_probe_that_runs_out_of_time_counts_as_not_ready(settled, control, db,
     fly.fault("exec", status=500, count=1)
     s = control.create_ok(KEY_A, ttl=300)
     assert s["machine_id"] in cold
-    probes = [c for c in fly.calls(since) if c["endpoint"] == "exec"]
+    # The cold start's probes, sent before the session was committed: the
+    # dead watcher's looks at the machine, now assigned, come after.
+    committed = _epoch(db.session(s["id"])["created_at"])
+    probes = [c for c in fly.calls(since) if c["endpoint"] == "exec" and c["t"] < committed]
     # Two probes past their timeout (not ready), one Fly could not answer
     # (unknown): the gate polls again after each.
     assert sorted(c["status"] for c in probes[:3]) == [408, 408, 500]
@@ -230,7 +233,11 @@ def test_a_chromium_relaunched_within_the_second_look_is_handed_out(settled, con
     s = control.create_ok(KEY_A, ttl=300)
 
     assert s["machine_id"] == hot
-    probes = [c for c in fly.calls(since) if c["endpoint"] == "exec" and c["machine_id"] == hot]
+    # The hot claim's looks, sent before the session was committed: the dead
+    # watcher's own looks at the machine, now assigned, come after.
+    committed = _epoch(db.session(s["id"])["created_at"])
+    probes = [c for c in fly.calls(since) if c["endpoint"] == "exec" and c["machine_id"] == hot
+              and c["t"] < committed]
     assert len(probes) == 2
     with proxy_ws(s["id"], "/devtools/browser/e2e") as ws:
         assert json.loads(ws.recv(timeout=5))["machine_id"] == hot
