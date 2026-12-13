@@ -16,9 +16,10 @@ What ``fly_phase`` guarantees, and what it cannot:
 
 * Immediately before the Fly call it re-reads the row and calls Fly only if
   the row still has the state and generation the claim produced, and the
-  claim is younger than ``DEADLINE_SECONDS``. Past that age the dead watcher
-  may take the row over, so an aged claim sends nothing even if nobody has
-  yet.
+  claim is younger than its state's deadline (``deadline_for``:
+  ``STARTING_DEADLINE_SECONDS`` for ``starting``, ``DEADLINE_SECONDS`` for
+  the other in-flight states). Past that age the dead watcher may take the
+  row over, so an aged claim sends nothing even if nobody has yet.
 * The phase, re-check included, ends by ``FLY_PHASE_SECONDS`` after it
   starts and, for the call, by ``DEADLINE_MARGIN_SECONDS`` before the
   claim's deadline, whichever comes first. The claim's time left is counted
@@ -49,6 +50,7 @@ from typing import NamedTuple, Protocol, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db import states
 from app.db.operations import (
     read_claim,
     read_machine_state,
@@ -64,7 +66,9 @@ SessionFactory = Callable[[], AsyncSession]
 T = TypeVar("T")
 
 # How long a row may stay in an in-flight state before the dead watcher takes
-# it over: a 30s start request and a 35s wait, plus margin.
+# it over. ``starting`` has a deadline of its own (``STARTING_DEADLINE_SECONDS``,
+# below), long enough for the browser's boot; every other in-flight state
+# (``provisioning``, ``stopping``, ``destroying``) uses this one.
 DEADLINE_SECONDS = 90
 
 # Upper bound on a Fly phase, re-check included.
@@ -81,6 +85,41 @@ CONFIRM_READ_SECONDS = 10
 CONFIRM_CONCURRENCY = 4
 
 assert FLY_PHASE_SECONDS + DEADLINE_MARGIN_SECONDS < DEADLINE_SECONDS
+
+# --- The browser's boot ---
+#
+# Fly reports a machine ``started`` about a second after the start request,
+# but the browser (Steel) inside it answers its health check only 25 to 30
+# seconds later, once Chromium has launched (observed on real Fly). A
+# machine is therefore made ``hot`` or ``assigned`` only once its browser
+# answers ``GET /v1/health`` (``wait_until_healthy``), and that wait is a
+# part of the start: it runs under the start's claim, in ``starting``.
+
+# How long a start waits for the browser to answer its health check once Fly
+# has reported the machine started: twice the boot observed on real Fly.
+BROWSER_HEALTH_SECONDS = 60
+
+# One health probe is given at most this long. A booting browser refuses the
+# connection at once; a probe that hangs is cut off and counted as a failure.
+BROWSER_HEALTH_PROBE_SECONDS = 3
+
+# Pause between two probes that failed.
+BROWSER_HEALTH_INTERVAL_SECONDS = 1.0
+
+# The deadline of a ``starting`` row: the start request (30s), the wait for
+# Fly to report it started (30s, which the HTTP client bounds at 35), then
+# the browser's health wait (60s), all ``DEADLINE_MARGIN_SECONDS`` before the
+# deadline, with 20 seconds to spare, as the old 90-second deadline had over
+# the start and the wait alone. Only ``starting`` rows wait this long for the
+# dead watcher; the other in-flight states keep ``DEADLINE_SECONDS``.
+STARTING_DEADLINE_SECONDS = 150
+
+
+def deadline_for(state: str) -> int:
+    """How long a row may stay in the in-flight ``state`` before the dead
+    watcher may take it over, and so how long a claim in that state may
+    send under."""
+    return STARTING_DEADLINE_SECONDS if state == states.STARTING else DEADLINE_SECONDS
 
 
 # --- Worker leadership ---
@@ -143,8 +182,8 @@ def seen_lost(claim: "Claim") -> bool:
 async def claim_time_left(
     session_factory: SessionFactory, machine_id: str, state: str, generation: int
 ) -> float | None:
-    """Seconds until the claim reaches ``DEADLINE_SECONDS``, by the database
-    clock, or None if the committed row no longer has ``state`` and
+    """Seconds until the claim reaches its state's deadline
+    (``deadline_for``), by the database clock, or None if the committed row no longer has ``state`` and
     ``generation`` or the claim is at or past its deadline. Read in its own
     short transaction, without locking.
 
@@ -165,7 +204,7 @@ async def claim_time_left(
     pool, found_generation, changed_at, now = found
     if changed_at is None:
         return None
-    left = DEADLINE_SECONDS - (now - changed_at).total_seconds()
+    left = deadline_for(state) - (now - changed_at).total_seconds()
     return left if left > 0 else None
 
 
@@ -267,15 +306,19 @@ async def fly_phase(
 
 # Fly's start request and the wait that follows, as the HTTP client bounds
 # them: a 30-second request, then a wait of up to 30 seconds that the client
-# bounds at 35. Both must end ``DEADLINE_MARGIN_SECONDS`` before the claim's
-# deadline, so 30 + 35 must fit in DEADLINE_SECONDS - DEADLINE_MARGIN_SECONDS.
+# bounds at 35; then the browser's health wait. All must end
+# ``DEADLINE_MARGIN_SECONDS`` before the claim's deadline, so 30 + 35 + 60
+# must fit in STARTING_DEADLINE_SECONDS - DEADLINE_MARGIN_SECONDS.
 START_REQUEST_SECONDS = 30
 START_WAIT_SECONDS = 30
 _WAIT_CLIENT_SLACK_SECONDS = 5
 
 assert (
-    START_REQUEST_SECONDS + START_WAIT_SECONDS + _WAIT_CLIENT_SLACK_SECONDS
-    < DEADLINE_SECONDS - DEADLINE_MARGIN_SECONDS
+    START_REQUEST_SECONDS
+    + START_WAIT_SECONDS
+    + _WAIT_CLIENT_SLACK_SECONDS
+    + BROWSER_HEALTH_SECONDS
+    < STARTING_DEADLINE_SECONDS - DEADLINE_MARGIN_SECONDS
 )
 
 # How long a release waits for Fly to report the machine stopped.
@@ -381,31 +424,111 @@ async def claimed_call(
     return True
 
 
+class BrowserUnhealthy(FlyCallFailed):
+    """Fly reported the machine started, but its browser did not answer its
+    health check within ``BROWSER_HEALTH_SECONDS`` (or the time the claim
+    had left). Handled as a failed start: the row stays ``starting``, and
+    the dead watcher decides past the deadline from what Fly reports."""
+
+
+# A probe of one machine's browser: True when it answered healthy.
+HealthProbe = Callable[[], Awaitable[bool]]
+
+
+def browser_probe(machine_svc: MachineService, machine_id: str, ip: str | None) -> HealthProbe:
+    """One health probe of ``machine_id``'s browser, at its private address
+    (``MachineService.browser_healthy``). ``ip`` is the address the row
+    holds; when it is empty, the first probe reads the machine from Fly for
+    its ``private_ip`` (each probe is bounded as a whole by the caller)."""
+    address = ip or ""
+
+    async def probe() -> bool:
+        nonlocal address
+        if not address:
+            fresh = await machine_svc.find_machine(machine_id)
+            found = fresh.get("private_ip") if fresh else None
+            if not isinstance(found, str) or not found:
+                return False
+            address = found
+        return await machine_svc.browser_healthy(machine_id, address)
+
+    return probe
+
+
+async def wait_until_healthy(
+    probe: HealthProbe,
+    end: float,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> bool:
+    """Probe the browser until it answers healthy: True then, False once
+    ``BROWSER_HEALTH_SECONDS`` have passed or ``end`` (loop clock) is
+    reached, whichever comes first. A read only: nothing is sent to Fly and
+    no transaction is opened.
+
+    Each probe is bounded by ``BROWSER_HEALTH_PROBE_SECONDS`` and by the
+    time left; a probe that raises, answers anything but healthy or runs out
+    counts as not healthy, and the next follows after
+    ``BROWSER_HEALTH_INTERVAL_SECONDS``. With ``is_leader`` given, it is
+    asked before each probe; ``NotLeader`` is raised, and no more probes
+    made, when it answers False.
+    """
+    loop = asyncio.get_running_loop()
+    # Read at call time, so they can be patched.
+    limit = min(end, loop.time() + BROWSER_HEALTH_SECONDS)
+    probe_seconds = BROWSER_HEALTH_PROBE_SECONDS
+    interval = BROWSER_HEALTH_INTERVAL_SECONDS
+    while True:
+        left = limit - loop.time()
+        if left <= 0:
+            return False
+        require_leader(is_leader)
+        try:
+            async with asyncio.timeout(min(probe_seconds, left)):
+                healthy = await probe() is True
+        except Exception:
+            healthy = False
+        if healthy:
+            return True
+        left = limit - loop.time()
+        if left <= 0:
+            return False
+        await asyncio.sleep(min(interval, left))
+
+
 async def start_and_wait(
     session_factory: SessionFactory,
     machine_svc: MachineService,
     claim: Claim,
     *,
+    ip: str | None = None,
     is_leader: LeaderCheck | None = None,
 ) -> bool:
     """Phase 2 of a cold start or a warm-up: ask Fly to start the claimed
-    machine, then wait until Fly reports it started.
+    machine, wait until Fly reports it started, then wait until its browser
+    answers its health check (``wait_until_healthy``, at ``ip``, the
+    machine's private address; read from Fly when not given).
 
     The start is re-checked like any mutation. The whole phase, re-check,
-    start and wait together, ends ``DEADLINE_MARGIN_SECONDS`` before the
-    claim's deadline: the instant is fixed at the re-check and bounds the
-    wait too, so the total is enforced, not left to the per-call timeouts
-    adding up. The wait asks Fly for no more than ``START_WAIT_SECONDS`` and
-    no more than the time left allows.
+    start, wait and health wait together, ends ``DEADLINE_MARGIN_SECONDS``
+    before the claim's deadline (``STARTING_DEADLINE_SECONDS``): the instant
+    is fixed at the re-check and bounds the waits too, so the total is
+    enforced, not left to the per-call timeouts adding up. The wait asks Fly
+    for no more than ``START_WAIT_SECONDS`` and no more than the time left
+    allows; the health wait lasts no more than ``BROWSER_HEALTH_SECONDS``.
 
     Returns False, with nothing sent, when the claim no longer holds. Raises
     ``FlyCallFailed`` when the start fails, the wait fails or ends without
-    the machine started, or time runs out. With ``is_leader`` given, it is
-    asked before the start and again before the wait; ``NotLeader`` is
-    raised, with nothing more sent, when it answers False.
+    the machine started, or time runs out; ``BrowserUnhealthy`` (a
+    ``FlyCallFailed``) when the browser does not answer healthy in time.
+    With ``is_leader`` given, it is asked before the start, before the wait
+    and before each health probe; ``NotLeader`` is raised, with nothing more
+    sent or read, when it answers False.
     """
     loop = asyncio.get_running_loop()
-    end = await claim_window(session_factory, claim, DEADLINE_SECONDS, is_leader=is_leader)
+    end = await claim_window(
+        session_factory, claim, deadline_for(claim.state), is_leader=is_leader
+    )
     if end is None:
         return False
     await bounded_fly(
@@ -424,6 +547,18 @@ async def start_and_wait(
     )
     if not started:
         raise FlyCallFailed("Fly did not report the machine started in time")
+    began = loop.time()
+    if not await wait_until_healthy(
+        browser_probe(machine_svc, claim.machine_id, ip), end, is_leader=is_leader
+    ):
+        raise BrowserUnhealthy(
+            f"the browser did not answer its health check within "
+            f"{loop.time() - began:.0f}s of Fly reporting the machine started"
+        )
+    logger.info(
+        f"Machine {claim.machine_id}: browser healthy {loop.time() - began:.1f}s "
+        f"after Fly reported it started"
+    )
     return True
 
 

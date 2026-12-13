@@ -7,9 +7,17 @@ plays every machine. Which machine a request was meant for is the
 
 Before answering a pinned request it asks the fake Fly whether Fly's proxy
 would deliver it (the machine is started and not cordoned) and answers 503,
-as a stand-in for Fly's proxy, when it would not.
+as a stand-in for Fly's proxy, when it would not. It also asks whether the
+machine's browser has finished booting (the fake Fly models the boot real
+Fly showed: Steel answers 25 to 30 seconds after the machine is ``started``)
+and answers 502, as Fly's proxy does when nothing listens behind the
+machine's port, until it has.
 
-* ``GET /v1/health``: Steel's health check.
+* ``GET /v1/health``: Steel's health check. Pinned, it answers once the
+  browser has booted. Not pinned but with ``X-Fleet-Machine-Id`` (the control
+  plane's direct probe of a machine's private address, which bypasses Fly's
+  proxy and so the cordon): 200 once that machine's browser is healthy, 503
+  while it boots or is not running.
 * ``POST /v1/sessions``, ``GET`` and ``DELETE /v1/sessions/{id}``: the Steel
   endpoints ``app/services/session_service.py`` defines (the control plane
   does not call them today).
@@ -43,6 +51,9 @@ log = logging.getLogger("fakebrowser")
 
 FAKEFLY_URL = os.environ.get("FAKEFLY_URL", "http://fakefly:4280")
 PINNED = "fly-force-instance-id"
+# Names the machine on the control plane's direct health probe
+# (MachineService.browser_healthy).
+DIRECT_MACHINE = "X-Fleet-Machine-Id"
 
 seq = itertools.count(1)
 seen: list[dict] = []
@@ -68,13 +79,20 @@ def record(request: web.Request, kind: str, routed: bool, reason: str = "") -> d
     return entry
 
 
-async def routable(app: web.Application, machine_id: str) -> tuple[bool, str]:
+async def flycast(app: web.Application, machine_id: str) -> dict:
+    """The fake Fly's view of the machine: ``routable``, ``reason``,
+    ``browser_ready``, ``healthy``."""
     try:
         async with app["http"].get(f"{FAKEFLY_URL}/_fake/flycast/{machine_id}") as resp:
-            data = await resp.json()
-            return bool(data["routable"]), data.get("reason", "")
+            return await resp.json()
     except Exception as e:  # the fake Fly is down: Fly's proxy would fail too
-        return False, f"fake fly unreachable: {e!r}"
+        return {"routable": False, "reason": f"fake fly unreachable: {e!r}",
+                "browser_ready": False, "healthy": False}
+
+
+async def routable(app: web.Application, machine_id: str) -> tuple[bool, str]:
+    data = await flycast(app, machine_id)
+    return bool(data["routable"]), data.get("reason", "")
 
 
 def devtools_accepts_host(hostport: str) -> bool:
@@ -108,13 +126,34 @@ async def handle(request: web.Request) -> web.StreamResponse:
             return web.json_response({"ok": True})
         if request.path == "/_fake/health":
             return web.json_response({"ok": True})
+        direct = request.headers.get(DIRECT_MACHINE)
+        if direct and request.path == "/v1/health" and request.method == "GET":
+            # The control plane's probe of the machine's private address.
+            data = await flycast(request.app, direct)
+            entry = record(request, "health_direct", bool(data.get("healthy")),
+                           "" if data.get("healthy") else
+                           ("browser booting" if data.get("machine_state") == "started" else "machine not running"))
+            entry["machine_id"] = direct
+            if not data.get("healthy"):
+                return web.json_response({"error": f"browser on {direct} not answering: {entry['reason']}"},
+                                         status=503)
+            return web.json_response({"status": "ok"})
     else:
-        ok, reason = await routable(request.app, machine_id)
-        if not ok:
+        data = await flycast(request.app, machine_id)
+        if not data["routable"]:
+            reason = data.get("reason", "")
             record(request, "ws" if is_ws else "http", False, reason)
             return web.json_response(
                 {"error": f"fake fly proxy: machine {machine_id} not routable: {reason}"},
                 status=503,
+            )
+        if not data.get("browser_ready"):
+            # Delivered to the machine, but its browser is still booting:
+            # nothing listens on its port yet.
+            record(request, "ws" if is_ws else "http", False, "browser booting")
+            return web.json_response(
+                {"error": f"fake fly proxy: machine {machine_id} refused the connection (browser booting)"},
+                status=502,
             )
 
     if request.path == "/v1/health" and request.method == "GET":

@@ -35,6 +35,7 @@ class Fly:
         ):
             setattr(self.svc, name, AsyncMock(side_effect=self._record(name)))
         self.svc.wait_for_state = AsyncMock(side_effect=self._record("wait_for_state", True))
+        self.svc.browser_healthy = AsyncMock(side_effect=self._record("browser_healthy", True))
         self.svc.find_machine = AsyncMock(side_effect=self._find)
 
     def _record(self, name, result=None):

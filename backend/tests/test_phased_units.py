@@ -222,6 +222,10 @@ async def test_cold_start_is_committed_before_the_start_is_sent(factory):
 # ---------------------------------------------------------------------------
 
 
+# Ages below are given as time to the starting deadline (150s).
+DL = phases.STARTING_DEADLINE_SECONDS
+
+
 async def starting_claim(factory, age: float) -> Claim:
     await commit(
         factory,
@@ -241,9 +245,9 @@ async def test_a_fresh_claim_starts_and_waits_for_the_full_wait(factory):
 
 
 async def test_the_wait_asks_for_no_more_than_the_claim_has_left(factory):
-    """70s old: 20s to the deadline, less the 5s margin, so about 15s for the
+    """20s to the deadline, less the 5s margin, so about 15s for the
     start and the wait together; the wait asks for min(30, left - 5)."""
-    claim = await starting_claim(factory, 70)
+    claim = await starting_claim(factory, DL - 20)
     svc = flow_service()
 
     await phases.start_and_wait(factory, svc, claim)
@@ -253,7 +257,7 @@ async def test_the_wait_asks_for_no_more_than_the_claim_has_left(factory):
 
 
 async def test_a_claim_too_old_sends_nothing(factory):
-    claim = await starting_claim(factory, 100)
+    claim = await starting_claim(factory, DL + 10)
     svc = flow_service()
 
     assert await phases.start_and_wait(factory, svc, claim) is False
@@ -263,8 +267,8 @@ async def test_a_claim_too_old_sends_nothing(factory):
 
 
 async def test_a_claim_inside_the_margin_sends_nothing(factory):
-    """88s old: 2s left, which is under the 5s margin."""
-    claim = await starting_claim(factory, 88)
+    """2s left, which is under the 5s margin."""
+    claim = await starting_claim(factory, DL - 2)
     svc = flow_service()
 
     assert await phases.start_and_wait(factory, svc, claim) is False
@@ -272,9 +276,9 @@ async def test_a_claim_inside_the_margin_sends_nothing(factory):
 
 
 async def test_a_slow_start_leaves_too_little_time_and_does_not_wait(factory):
-    """78s old: about 7s for the whole phase. A start that takes 1.2s leaves
+    """12s to the deadline: about 7s for the whole phase. A start that takes 1.2s leaves
     under 6s, which cannot hold the wait plus its 5s slack."""
-    claim = await starting_claim(factory, 78)
+    claim = await starting_claim(factory, DL - 12)
     svc = flow_service()
 
     async def slow_start(machine_id):
@@ -290,7 +294,7 @@ async def test_a_slow_start_leaves_too_little_time_and_does_not_wait(factory):
 
 async def test_a_fast_start_in_the_same_window_still_waits(factory):
     """The control of the test above: only the start's slowness changes it."""
-    claim = await starting_claim(factory, 78)
+    claim = await starting_claim(factory, DL - 12)
     svc = flow_service()
 
     assert await phases.start_and_wait(factory, svc, claim) is True
@@ -298,9 +302,9 @@ async def test_a_fast_start_in_the_same_window_still_waits(factory):
 
 
 async def test_a_start_that_hangs_ends_with_the_claims_window(factory):
-    """84s old: the whole phase ends in about a second; a start request that
+    """6s to the deadline: the whole phase ends in about a second; a start request that
     never answers is cut off there, not after its own 30 seconds."""
-    claim = await starting_claim(factory, 84)
+    claim = await starting_claim(factory, DL - 6)
     svc = flow_service()
 
     async def hang(machine_id):
@@ -314,10 +318,10 @@ async def test_a_start_that_hangs_ends_with_the_claims_window(factory):
 
 
 async def test_a_wait_that_hangs_ends_with_the_claims_window(factory):
-    """78s old: the whole phase has about 7s. The start returns at once and
+    """12s to the deadline: the whole phase has about 7s. The start returns at once and
     leaves room for a 1s wait; a wait that never answers is cut off by the
     window, not left to its own bound."""
-    claim = await starting_claim(factory, 78)
+    claim = await starting_claim(factory, DL - 12)
     svc = flow_service()
 
     async def hang(machine_id, state, timeout=None):

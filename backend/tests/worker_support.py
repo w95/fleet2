@@ -147,6 +147,40 @@ def last_power_call(svc: MagicMock, machine_id: str) -> str | None:
     return None
 
 
+def boot_browser(svc: MagicMock, probes: int = 0) -> MagicMock:
+    """Give the mocked MachineService ``svc`` a browser with a boot, as on
+    real Fly: Fly reports a machine started at once, but its browser
+    answers its health check only some time later.
+
+    ``svc.browser_healthy`` answers True only for a machine whose last
+    power call through ``svc`` was ``start_machine``, and only once
+    ``probes`` probes (``svc.browser_boot[machine_id]`` overrides it for one
+    machine) have failed since that start: the boot, counted in probes so
+    no test waits in real time for it. A machine never started through
+    ``svc``, or stopped since, has no browser listening. ``None`` as a boot
+    means the browser never answers. ``svc.health_probes`` records every
+    probe as ``(machine_id, ip, healthy, starts)``, ``starts`` being
+    how many starts had been sent to the machine. Returns ``svc``."""
+    svc.browser_boot = {}
+    svc.health_probes = []
+
+    async def healthy(machine_id, ip):
+        starts = sum(
+            1 for name, args, _ in svc.mock_calls
+            if name == "start_machine" and args[:1] == (machine_id,)
+        )
+        running = last_power_call(svc, machine_id) == "start_machine"
+        boot = svc.browser_boot.get(machine_id, probes)
+        # Probes since the latest start: those recorded after it.
+        since = [p for p in svc.health_probes if p[0] == machine_id and p[3] == starts]
+        answer = running and boot is not None and len(since) >= boot
+        svc.health_probes.append((machine_id, ip, answer, starts))
+        return answer
+
+    svc.browser_healthy = AsyncMock(side_effect=healthy)
+    return svc
+
+
 def flow_service(state: str = "stopped") -> MagicMock:
     """A mocked MachineService for the three-phase flows: every call a flow
     can make is a coroutine mock. ``find_machine`` reports ``state`` for a
@@ -169,7 +203,11 @@ def flow_service(state: str = "stopped") -> MagicMock:
 
     async def find(machine_id):
         stopped = last_power_call(svc, machine_id) == "stop_machine"
-        return {"id": machine_id, "state": state if stopped else "started"}
+        return {
+            "id": machine_id,
+            "state": state if stopped else "started",
+            "private_ip": "fdaa::1",
+        }
 
     svc.find_machine = AsyncMock(side_effect=find)
-    return svc
+    return boot_browser(svc)

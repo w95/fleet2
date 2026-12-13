@@ -46,7 +46,18 @@ calls, with the shapes it reads: create (with `skip_launch`), get, list,
 start, stop, wait, update (with `skip_launch`), metadata, cordon, uncordon,
 delete. State changes are asynchronous: a boot takes 0.5 to 2 seconds
 (`created`/`stopped` → `starting` → `started`), a stop 1 to 3 (`stopping` →
-`stopped`), a delete 0.2 to 0.5 (`destroying` → `destroyed`). Every call needs
+`stopped`), a delete 0.2 to 0.5 (`destroying` → `destroyed`).
+
+The browser boots after that, as on real Fly (observed on the first deploy:
+`started` about a second after the start, Steel answering `/v1/health` 25 to
+30 seconds later, the `steel_health` check `critical` meanwhile): a started
+machine's browser answers `FAKEFLY_BROWSER_BOOT_SECONDS` (3 to 5 here) after
+`started`. Until then the fake browser answers neither the control plane's
+direct health probe (`X-Fleet-Machine-Id`, 503) nor any request the proxy
+pins to the machine (502), and the machine's check reads `critical`, for
+`FAKEFLY_CHECK_LAG_SECONDS` (2) more as Fly's check lags its interval.
+`timing` sets one machine's browser boot (`{"browser": [low, high]}`, or
+`"never"`), from its next start. Every call needs
 the token and the browser app's name. It also answers for Fly's proxy: the
 fake browser asks it whether a request pinned to a machine would be delivered
 (started and not cordoned), and closes a WebSocket once its machine stops.
@@ -76,14 +87,22 @@ What it assumes about real Fly where the code's assumptions are not verified
   nothing; start of a stopping machine answers 412.
 - Metadata writes answer 204; cordon and uncordon 200.
 - A machine's stop closes its connections; a cordon does not.
-- `private_ip` is IPv4 (Fly gives 6PN IPv6 addresses).
+- `private_ip` is IPv4 (Fly gives 6PN IPv6 addresses), and is the fake
+  browser's for every machine: the control plane's direct health probe names
+  its machine in `X-Fleet-Machine-Id`, and it bypasses the proxy and the
+  cordon as a 6PN request does.
+
+Observed on real Fly, no longer assumed: the browser's boot after `started`
+and the `critical` check during it (see above).
 
 ## What it covers
 
 Release command on an empty database and again (nothing to do); the
 replenisher filling the pool; sessions through the proxy over HTTP and
 WebSocket to the right machine; extend; authentication of every surface;
-release (bound, already ended, machine reuse, open WebSocket cut, the stop
+the browser's boot (nothing destroyed as unhealthy while a browser boots, a
+cold-start session answering a WebSocket at once, a browser that never
+answers replaced); release (bound, already ended, machine reuse, open WebSocket cut, the stop
 retried when it fails once and until the bound when it keeps failing, with
 `stop_confirmed` saying which, and an open WebSocket cut by the proxy's
 re-check when the stop never takes); concurrent
@@ -111,5 +130,7 @@ with the finding's ID: they fail today, and will turn the run red when the
 behaviour changes, so the mark can be removed.
 
 Timings are those of the product (dead watcher every 15 seconds, in-flight
-deadline 90 seconds, minimum TTL 60 seconds, lease 30 seconds). Every wait
+deadline 150 seconds for `starting` and 90 for the other in-flight states,
+browser health wait 60 seconds, boot grace 75 seconds, minimum TTL 60
+seconds, lease 30 seconds). Every wait
 polls with a deadline derived from them.

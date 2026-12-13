@@ -38,7 +38,14 @@ queues it for destroy past its deadline.
 
 Warming a machine (``warm_up``): ``cold → starting`` under the shared lock,
 committed; then ``machine_flows.start_claimed`` with ``hot`` as the target,
-the helper session cold starts use too.
+the helper session cold starts use too. The machine becomes ``hot`` only once
+Fly reports it started and its browser answers its health check
+(``phases.wait_until_healthy``, up to ``phases.BROWSER_HEALTH_SECONDS``), so
+a hot machine is one a session can use at once. A browser that never answers
+is a failed start: the cycle gives up on it and the machine stays
+``starting``; the dead watcher, past the ``starting`` deadline, queues it for
+destroy if Fly's own health check is critical, or makes it ``hot`` if the
+browser came up meanwhile.
 
 Leadership (``app.workers.leader``): the loop runs a cycle only while this
 process leads, with a check bound to the epoch the cycle began in, so a cycle
@@ -47,7 +54,7 @@ counted may since have been filled by another process. Within a cycle,
 ``is_leader`` is asked before each machine is
 created or claimed for warm-up, and immediately before every Fly call: the
 create, the boot wait, the stop, each poll read, the ``DOMAIN`` update, the
-start and the wait after it. When it answers False the cycle stops with
+start, the wait after it and each health probe of the browser. When it answers False the cycle stops with
 ``NotLeader`` and leaves rows as they are: a machine being set up stays
 ``provisioning``, one being warmed stays ``starting``, for the leader's dead
 watcher past the deadline.
@@ -329,10 +336,12 @@ async def warm_up(
     *,
     is_leader: LeaderCheck | None = None,
 ) -> str:
-    """Claim one cold machine and make it hot. A failed start raises
-    ``FlyCallFailed`` and leaves the machine ``starting``; a database error
-    propagates. ``is_leader`` is asked before the claim, and before the
-    start and the wait; answering False raises ``NotLeader``, with nothing
+    """Claim one cold machine and make it hot once its browser answers its
+    health check. A failed start, or a browser that does not answer in time
+    (``phases.BrowserUnhealthy``), raises ``FlyCallFailed`` and leaves the
+    machine ``starting``; a database error propagates. ``is_leader`` is
+    asked before the claim, before the start and the wait, and before each
+    health probe; answering False raises ``NotLeader``, with nothing
     claimed, or with the claimed machine left ``starting``."""
     require_leader(is_leader)
     async with session_factory() as db:
@@ -345,6 +354,7 @@ async def warm_up(
             await db.rollback()
             return NOTHING
         claim = Claim(claimed.machine.id, states.STARTING, claimed.generation)
+        ip = claimed.machine.ip
         await db.commit()
 
     try:
@@ -354,6 +364,7 @@ async def warm_up(
             claim,
             states.HOT,
             reason="replenisher_warm",
+            ip=ip,
             is_leader=is_leader,
         )
     except PoolPaused:

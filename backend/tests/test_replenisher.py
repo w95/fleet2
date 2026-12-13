@@ -5,6 +5,8 @@ preventing machine creation/start during pool stop.
 """
 
 import pytest
+
+from tests.worker_support import boot_browser
 import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
@@ -252,6 +254,7 @@ async def test_warms_cold_machines(db_session, session_factory):
     svc.create_machine = AsyncMock()
     svc.start_machine = AsyncMock()
     svc.wait_for_state = AsyncMock(return_value=True)
+    boot_browser(svc)
 
     await _run_replenisher_once(session_factory, svc)
 

@@ -131,6 +131,11 @@ services:
       FAKEFLY_APP: fleet-browsers
       FAKEFLY_TOKEN: e2e-fly-token
       FAKEFLY_BROWSER_HOST: fakebrowser
+      # The browser's boot, as real Fly showed it (25 to 30 seconds after the
+      # machine reads started, check critical meanwhile), shortened: a few
+      # seconds, then the check lags for 2 more.
+      FAKEFLY_BROWSER_BOOT_SECONDS: "3,5"
+      FAKEFLY_CHECK_LAG_SECONDS: "2"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4280/_fake/health', timeout=3)"]
       interval: 1s

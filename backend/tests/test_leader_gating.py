@@ -166,7 +166,7 @@ async def test_the_helpers_call_fly_with_no_check_or_while_leading(factory, chec
 
     assert await phases.claimed_call(factory, claim, call, **kwargs)
     assert await phases.fly_phase(factory, "m1", claim.state, claim.generation, call, **kwargs)
-    assert await phases.start_and_wait(factory, svc, claim, **kwargs)
+    assert await phases.start_and_wait(factory, svc, claim, ip="fdaa::1", **kwargs)
     assert (await phases.poll_until_stopped(svc, "m1", 5, **kwargs)).outcome == phases.STOPPED
     assert await phases.confirm(svc, "m1", **kwargs) == {"id": "m1", "state": "stopped"}
 

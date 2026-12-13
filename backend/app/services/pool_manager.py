@@ -161,22 +161,29 @@ class NoMachines(RuntimeError):
 # reports stopped or gone, then another), then one cold start, then the
 # uncordon and metadata writes of a normal registration.
 #
+# A cold start includes the wait for the browser to answer its health check
+# (``phases.BROWSER_HEALTH_SECONDS``): on real Fly the browser answers 25 to
+# 30 seconds after Fly reports the machine started, and a session is never
+# answered before it does. That wait is most of a cold start's budget.
+#
 # Any attempt after the first of its kind (another hot machine, another cold
 # start) begins only while what is left of the deadline still holds its
 # whole budget, and for another hot machine a cold start's after it
 # (``_room_for``): as long as each phase stays within the budget counted
 # for it, a slow attempt never leaves a cold start to be cut off part-way,
 # stranding a started machine in ``starting``. The budgets count lock waits
-# (bounded at 5 seconds) and the Fly calls' bounds; a statement that is slow
-# without waiting for a lock may take up to the 10-second statement timeout,
-# so a database slow in that way can still push a cold start past the
-# deadline, and the dead watcher then recovers the machine. The two hot
-# attempts and the cold start fit with registration's 10 seconds to spare,
-# and so does a cold start that hangs to its 30-second start bound followed
-# by another; only a compound of slow attempts can leave registration to be
-# cut at the deadline, and the session is then ended in the background like
-# any other cut off after its commit. In the normal case attempts take
-# milliseconds, and every one the attempt limits allow fits.
+# (bounded at 5 seconds) and the Fly calls' and the health wait's bounds; a
+# statement that is slow without waiting for a lock may take up to the
+# 10-second statement timeout, so a database slow in that way can still push
+# a cold start past the deadline, and the dead watcher then recovers the
+# machine. The two hot attempts and the cold start fit with registration's
+# 10 seconds to spare. A cold machine that fails fast (its start refused,
+# its claim taken over) is followed by the next one; one that fails slowly
+# (a start that hangs to its 30-second bound, a browser that never answers
+# within its 60 seconds) leaves less than a whole cold start's budget, so
+# the request then answers 503 and that machine stays ``starting`` for the
+# dead watcher, as after any failed start. In the normal case a cold start
+# takes the browser's boot, about 30 seconds on real Fly.
 HOT_ATTEMPT_SECONDS = (
     ops.LOCK_TIMEOUT_SECONDS  # the claim
     + HOT_CHECK_SECONDS  # the read from Fly
@@ -187,12 +194,13 @@ COLD_ATTEMPT_SECONDS = (
     + phases.START_REQUEST_SECONDS
     + phases.START_WAIT_SECONDS
     + phases._WAIT_CLIENT_SLACK_SECONDS  # the wait, as the HTTP client bounds it
+    + phases.BROWSER_HEALTH_SECONDS  # the browser's boot
     + ops.LOCK_TIMEOUT_SECONDS  # the outcome
-)  # 75 seconds
+)  # 135 seconds
 REGISTRATION_SECONDS = 10
 CREATE_DEADLINE_SECONDS = (
     2 * HOT_ATTEMPT_SECONDS + COLD_ATTEMPT_SECONDS + REGISTRATION_SECONDS
-)  # 115 seconds
+)  # 175 seconds
 
 # The database's side of the same bound, on every transaction a creation
 # opens (``ops.bounded_sessions``), besides the lock timeout. The statement
@@ -533,11 +541,16 @@ class PoolManager:
         2. Otherwise the cold path: up to ``COLD_START_ATTEMPTS`` cold
            machines, never the same one twice. Each is claimed (``cold →
            starting``) and committed, started and waited for within the
-           claim's deadline, then one transaction moves it ``starting →
-           assigned`` (guarded on the claim's generation) and inserts the
-           session. Only a failed Fly start or wait, or a claim taken over,
-           moves on to the next machine; that machine stays ``starting``
-           for the dead watcher. A database error aborts the request.
+           claim's deadline, until Fly reports it started and then until
+           its browser answers its health check (``phases.
+           wait_until_healthy``), then one transaction moves it ``starting
+           → assigned`` (guarded on the claim's generation) and inserts the
+           session, so a session is never answered before its browser is
+           listening. Only a failed Fly start or wait, a browser that does
+           not answer in time, or a claim taken over, moves on to the next
+           machine (while the deadline has room for it); that machine stays
+           ``starting`` for the dead watcher. A database error aborts the
+           request.
         3. After the commit: uncordon, retried up to three times, each
            attempt re-checked against the assignment; then the session
            metadata, best effort. If the machine cannot be made routable
@@ -1125,8 +1138,9 @@ class PoolManager:
             f"{result.to_state}, and the next machine is tried"
         )
 
-    async def _claim_cold(self, exclude: list[str]) -> tuple[Claim, str] | None:
-        """Phase 1 of a cold start: ``cold → starting``, committed."""
+    async def _claim_cold(self, exclude: list[str]) -> tuple[Claim, str, str | None] | None:
+        """Phase 1 of a cold start: ``cold → starting``, committed. Returns
+        the claim, the machine's region and its private address."""
         async with self.creation_sessions() as db:
             await ops.set_lock_timeout(db)
             if await ops.allocation_paused(db):
@@ -1140,8 +1154,9 @@ class PoolManager:
                 return None
             claim = Claim(claimed.machine.id, states.STARTING, claimed.generation)
             region = claimed.machine.region
+            ip = claimed.machine.ip
             await db.commit()
-        return claim, region
+        return claim, region, ip
 
     async def _assign_cold(
         self, creation: _Creation, api_key, ttl, urls, *, claimed_before: bool = False
@@ -1167,7 +1182,7 @@ class PoolManager:
             )
             if claimed is None:
                 break
-            claim, region = claimed
+            claim, region, ip = claimed
             tried.append(claim.machine_id)
             start_requested = datetime.utcnow()
             loop = asyncio.get_running_loop()
@@ -1208,6 +1223,7 @@ class PoolManager:
                         reason="session_claim",
                         session_id=session_id,
                         write_with=write,
+                        ip=ip,
                     ),
                     _STARTED_THEN_BUSY,
                 )
@@ -1223,6 +1239,8 @@ class PoolManager:
                 )
                 raise
             except FlyCallFailed as e:
+                # A browser that never answered its health check
+                # (phases.BrowserUnhealthy) is a failed start too.
                 last_error = f"Failed to start cold machine {claim.machine_id}: {e}"
                 logger.error(f"{last_error}; it stays starting for the dead watcher")
                 continue
@@ -1533,9 +1551,12 @@ class PoolManager:
     async def admin_start_machine(self, machine_id: str) -> None:
         """Start a ``cold`` machine and make it ``hot``, with the warm-up
         helper; any other state is refused with ``WrongState`` before any Fly
-        call, and a paused pool with ``PoolPaused``. A failed start raises
-        ``StartFailed`` and leaves the machine ``starting``."""
-        claim = await _rollback_on_lock_timeout(self._claim_start(machine_id))
+        call, and a paused pool with ``PoolPaused``. Like a warm-up, it
+        answers only once the machine's browser answers its health check
+        (up to ``phases.BROWSER_HEALTH_SECONDS``). A failed start, or a
+        browser that never answers, raises ``StartFailed`` and leaves the
+        machine ``starting``."""
+        claim, ip = await _rollback_on_lock_timeout(self._claim_start(machine_id))
         try:
             started = await _rollback_on_lock_timeout(
                 start_claimed(
@@ -1544,6 +1565,7 @@ class PoolManager:
                     claim,
                     states.HOT,
                     reason="admin_start",
+                    ip=ip,
                 ),
                 "Timed out waiting for a database lock after the machine was "
                 "started; it is left starting for the dead watcher to recover",
@@ -1558,7 +1580,7 @@ class PoolManager:
         if not started.result.applied:
             raise WrongState(machine_id, started.result.from_state, ADMIN_START_FROM)
 
-    async def _claim_start(self, machine_id: str) -> Claim:
+    async def _claim_start(self, machine_id: str) -> tuple[Claim, str | None]:
         async with self.session_factory() as db:
             await ops.set_lock_timeout(db)
             if await ops.allocation_paused(db):
@@ -1582,8 +1604,9 @@ class PoolManager:
             if not result.applied:
                 await db.rollback()
                 raise WrongState(machine_id, result.from_state, ADMIN_START_FROM)
+            ip = await ops.read_machine_ip(db, machine_id)
             await db.commit()
-        return Claim(machine_id, states.STARTING, result.generation)
+        return Claim(machine_id, states.STARTING, result.generation), ip
 
     async def admin_destroy_machine(self, machine_id: str) -> None:
         """Queue a machine for the destroy processor, in one transaction and

@@ -80,7 +80,7 @@ class LeadingFly:
     CALLS = (
         "create_machine", "start_machine", "stop_machine", "destroy_machine",
         "wait_for_state", "cordon", "uncordon", "set_metadata", "update_machine",
-        "find_machine", "list_machines",
+        "find_machine", "list_machines", "browser_healthy",
     )
 
     def __init__(self, is_leader) -> None:
@@ -108,7 +108,7 @@ class LeadingFly:
             result = None
             if name == "create_machine":
                 result = {**self.created, "config": {}}
-            elif name == "wait_for_state":
+            elif name in ("wait_for_state", "browser_healthy"):
                 result = True
             elif name == "list_machines":
                 result = list(self.listed)
@@ -117,7 +117,7 @@ class LeadingFly:
                     result = self.entries[args[0]]
                 else:
                     state = self.read_states.pop(0) if self.read_states else "stopped"
-                    result = {"id": args[0], "state": state}
+                    result = {"id": args[0], "state": state, "private_ip": "fdaa::1"}
             hook = self.hooks.get((name, self.names.count(name)))
             if hook is not None:
                 hook()

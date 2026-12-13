@@ -26,6 +26,8 @@ def make_machine(machine_id: str, pool: str = "hot", **overrides: Any) -> Machin
         "region": "iad",
         "size": "shared-cpu-2x",
         "image": "registry.fly.io/fleet/steel-browser:test",
+        # Where a start probes the browser's health.
+        "ip": "fdaa::1",
     }
     fields.update(overrides)
     return Machine(**fields)

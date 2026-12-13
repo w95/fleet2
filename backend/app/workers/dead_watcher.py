@@ -31,9 +31,19 @@ machine with a state skips it for the pass.
 Rules every repair follows:
 
 * **Deadline.** Rows in an in-flight state (``states.IN_FLIGHT``) belong to
-  whoever moved them there until ``state_changed_at`` is
-  ``DEADLINE_SECONDS`` old; a null ``state_changed_at`` counts as old.
-  Stable states are handled at once.
+  whoever moved them there until ``state_changed_at`` is as old as the
+  state's deadline (``phases.deadline_for``: ``STARTING_DEADLINE_SECONDS``
+  for ``starting``, which covers the browser's boot, ``DEADLINE_SECONDS``
+  for the others); a null ``state_changed_at`` counts as old. Stable states
+  are handled at once, with one exception:
+* **Boot grace.** A critical health check on a ``hot`` or ``assigned``
+  machine counts only once the row has been in that state for
+  ``BOOT_GRACE_SECONDS`` (a null ``state_changed_at`` counts as old). Fly
+  reports the check critical while the browser boots, and for up to one
+  evaluation after it answers. Starts already wait for the browser before
+  making a machine ``hot`` or ``assigned``; the grace is the second line of
+  defence, for a machine that reached those states another way (a
+  ``starting`` row this watcher reconciles) or whose check lags.
 * **Confirm before acting.** A repair is decided from a fresh read of the
   machine by ID, never from the list alone. A read that fails skips the
   machine for this pass; a 404 means gone.
@@ -94,15 +104,20 @@ from app.db.operations import (
     unbound_live_session_ids,
     update_session_status,
 )
-from app.services.machine_service import MachineService
+from app.services.machine_service import (
+    STEEL_HEALTH_INTERVAL_SECONDS,
+    STEEL_HEALTH_TIMEOUT_SECONDS,
+    MachineService,
+)
 from app.workers.cycles import DEAD_WATCHER, worker_cycles
 from app.workers.phases import (
-    DEADLINE_SECONDS,
+    BROWSER_HEALTH_SECONDS,
     LeaderCheck,
     Leadership,
     NotLeader,
     SessionFactory,
     confirm,
+    deadline_for,
     fly_phase,
     require_leader,
     run_bounded,
@@ -112,8 +127,17 @@ logger = logging.getLogger(__name__)
 
 INTERVAL_SECONDS = 15
 
-# DEADLINE_SECONDS (imported from phases): how long a row may stay in an
-# in-flight state before the watcher takes it over.
+# ``phases.deadline_for``: how long a row may stay in an in-flight state
+# before the watcher takes it over.
+
+# How long a ``hot`` or ``assigned`` machine is given before a critical health
+# check counts against it: the longest boot a start waits for (60s), plus one
+# evaluation of Fly's check after the browser answers (its 10s interval and
+# 5s timeout). On real Fly the browser answers 25 to 30 seconds after Fly
+# reports the machine started, and the check reads critical until then.
+BOOT_GRACE_SECONDS = (
+    BROWSER_HEALTH_SECONDS + STEEL_HEALTH_INTERVAL_SECONDS + STEEL_HEALTH_TIMEOUT_SECONDS
+)  # 75 seconds
 
 # How long a machine may stay stopping in total, across resent stops, before
 # it is queued for destroy instead.
@@ -168,7 +192,16 @@ def past_deadline(snapshot: MachineSnapshot, now: datetime) -> bool:
     ``now`` and ``state_changed_at`` both come from the database clock."""
     if snapshot.state_changed_at is None:
         return True
-    return (now - snapshot.state_changed_at).total_seconds() >= DEADLINE_SECONDS
+    return (now - snapshot.state_changed_at).total_seconds() >= deadline_for(snapshot.pool)
+
+
+def past_boot_grace(snapshot: MachineSnapshot, now: datetime) -> bool:
+    """Whether a ``hot`` or ``assigned`` row has been in its state for
+    ``BOOT_GRACE_SECONDS``, so that a critical health check counts. A null
+    ``state_changed_at`` counts as old, as for the deadline."""
+    if snapshot.state_changed_at is None:
+        return True
+    return (now - snapshot.state_changed_at).total_seconds() >= BOOT_GRACE_SECONDS
 
 
 def stopping_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
@@ -234,6 +267,17 @@ def decide(
         if gone:
             return lost()
         if fly_state == "started":
+            if _health_critical(fly):
+                # Past the starting deadline the browser has had far longer
+                # than a boot: a start that gave up waiting for it, or one
+                # cut off. Not hot: a hot machine is handed out.
+                return Repair(
+                    MOVE,
+                    "start_unhealthy",
+                    to_state=states.DESTROY_QUEUE,
+                    event="machine_unhealthy",
+                    details="started, health checks critical past the start deadline",
+                )
             return reconciled(states.HOT)
         if fly_state == "stopped":
             return reconciled(states.COLD)
@@ -316,7 +360,7 @@ def decide(
             return reconciled(states.COLD)
         if fly_state == "stopping":
             return reconciled(states.STOPPING)
-        if _health_critical(fly):
+        if _health_critical(fly) and past_boot_grace(snapshot, now):
             return Repair(
                 MOVE,
                 "health_check_failed",
@@ -341,7 +385,7 @@ def decide(
                 event="machine_unexpected_state",
                 details=f"expected=assigned, actual={fly_state}",
             )
-        if _health_critical(fly):
+        if _health_critical(fly) and past_boot_grace(snapshot, now):
             return Repair(
                 MOVE,
                 "health_check_failed",

@@ -9,7 +9,16 @@ caller learns the outcome by reading the machine or waiting for a state.
 It also stands in for Fly's proxy (Flycast) as far as routing goes: the fake
 browser asks ``/_fake/flycast/{id}`` whether a request pinned to a machine
 with ``fly-force-instance-id`` would be delivered (the machine is started and
-not cordoned).
+not cordoned), and whether the machine's browser has finished booting.
+
+The browser's boot is modelled as real Fly showed it: Fly reports a machine
+``started`` about a second after a start, but Steel inside it answers
+``/v1/health`` only 25 to 30 seconds later. Here a started machine's browser
+is ready ``FAKEFLY_BROWSER_BOOT_SECONDS`` after it reached ``started``; until
+then the fake browser answers neither its health check nor any request for
+the machine, and the machine's ``steel_health`` check reads ``critical``
+(and stays so for ``FAKEFLY_CHECK_LAG_SECONDS`` more, as Fly's check is
+evaluated only every 10 seconds).
 
 ``/_fake/*`` is the harness's control API: machines and calls as recorded,
 fault injection, changes behind the control plane's back, reset. It needs no
@@ -51,6 +60,11 @@ def _span(name: str, default: str) -> tuple[float, float]:
 BOOT_SECONDS = _span("FAKEFLY_BOOT_SECONDS", "0.5,2")  # created/stopped -> started
 STOP_SECONDS = _span("FAKEFLY_STOP_SECONDS", "1,3")  # started -> stopped
 DESTROY_SECONDS = _span("FAKEFLY_DESTROY_SECONDS", "0.2,0.5")
+# Seconds from ``started`` until the machine's browser answers (its boot).
+BROWSER_BOOT_SECONDS = _span("FAKEFLY_BROWSER_BOOT_SECONDS", "0,0")
+# Seconds the steel_health check still reads critical once the browser
+# answers: Fly evaluates the check on an interval, not continuously.
+CHECK_LAG_SECONDS = float(os.environ.get("FAKEFLY_CHECK_LAG_SECONDS", "0"))
 # Longest wait Fly accepts (its documented maximum is 60 seconds).
 MAX_WAIT_SECONDS = 60
 
@@ -64,7 +78,9 @@ ASSUMPTIONS = [
     "Metadata writes answer 204 with no body; cordon and uncordon answer 200 {'ok': true}.",
     "A cordoned machine is not routable through the proxy even when pinned by fly-force-instance-id (README: a Fly reply, not verified). Cordon persists across stop and start until uncordon (not verified).",
     "Create answers the machine with state 'created'; without skip_launch it then boots (starting -> started). private_ip is the fake browser's IPv4 address, where Fly gives a 6PN IPv6 one.",
-    "Checks are reported only for started machines, as [{'name', 'status', 'output', 'updated_at'}], status 'passing' unless set otherwise through the control API.",
+    "Checks are reported only for started machines, as [{'name', 'status', 'output', 'updated_at'}] (the shape is not documented by Fly). Status 'passing' unless set otherwise through the control API.",
+    "OBSERVED on real Fly (13 December 2026), not assumed: a machine reads 'started' about 1 second after a start request, but the browser answers /v1/health only 25 to 30 seconds later, and during that boot the steel_health check reads 'critical' (grace_period 30s notwithstanding). The fake boots the browser FAKEFLY_BROWSER_BOOT_SECONDS after 'started' (a few seconds in the harness, not 30) and reports the check critical until then, and for FAKEFLY_CHECK_LAG_SECONDS after.",
+    "A booting browser refuses requests: Fly's proxy delivers a pinned request to the started machine but nothing answers it; the fake browser answers 502 for it.",
     "Every call needs 'Authorization: Bearer <token>' (401 otherwise) and the browser app's name in the path (404 otherwise).",
 ]
 
@@ -113,6 +129,9 @@ class Store:
     def set_state(self, machine: dict, state: str) -> None:
         if machine["state"] == state:
             return
+        # The browser boots from the moment the machine is started, and
+        # stops with it.
+        machine["_ready_at"] = time.time() + boot_seconds(machine) if state == "started" else None
         machine["state"] = state
         machine["updated_at"] = now_iso()
         machine["_history"].append([time.time(), state])
@@ -156,6 +175,40 @@ class Store:
 store = Store()
 
 
+def boot_seconds(machine: dict) -> float:
+    """How long this machine's browser takes to boot once started: its own
+    override (``/_fake/machines/{id}/timing``, ``browser``; ``"never"``
+    for a browser that never answers) or the default."""
+    override = machine["_timing"].get("browser")
+    if override == "never":
+        return float("inf")
+    low, high = override or BROWSER_BOOT_SECONDS
+    return random.uniform(low, high)
+
+
+def browser_ready(machine: dict) -> bool:
+    """Whether the machine's browser has finished booting (and the machine
+    still runs)."""
+    ready_at = machine.get("_ready_at")
+    return machine["state"] == "started" and ready_at is not None and time.time() >= ready_at
+
+
+def browser_healthy(machine: dict) -> bool:
+    """What the browser's own /v1/health answers: booted, and not made
+    unhealthy through the control API."""
+    return browser_ready(machine) and machine["_health"] == "passing"
+
+
+def check_status(machine: dict) -> str:
+    """Fly's steel_health check for a started machine: critical while the
+    browser boots and for CHECK_LAG_SECONDS after, then what the control API
+    set (passing by default)."""
+    ready_at = machine.get("_ready_at")
+    if ready_at is None or time.time() < ready_at + CHECK_LAG_SECONDS:
+        return "critical"
+    return machine["_health"]
+
+
 def public(machine: dict) -> dict:
     """The machine as Fly's API shows it."""
     out = {k: v for k, v in machine.items() if not k.startswith("_")}
@@ -164,7 +217,7 @@ def public(machine: dict) -> dict:
         out["checks"] = [
             {
                 "name": "steel_health",
-                "status": machine["_health"],
+                "status": check_status(machine),
                 "output": "",
                 "updated_at": machine["updated_at"],
             }
@@ -181,6 +234,8 @@ def fake_view(machine: dict) -> dict:
     out["history"] = machine["_history"]
     out["boots"] = machine["_booted"]
     out["vanished"] = machine["_vanished"]
+    out["browser_ready"] = browser_ready(machine)
+    out["ready_at"] = machine.get("_ready_at") if machine.get("_ready_at") != float("inf") else "never"
     return out
 
 
@@ -306,6 +361,7 @@ async def create(request: web.Request) -> web.Response:
         "_booted": 0,
         "_vanished": False,
         "_timing": {},
+        "_ready_at": None,
     }
     config.setdefault("metadata", {})
     store.machines[machine_id] = machine
@@ -515,14 +571,19 @@ async def set_health(request: web.Request) -> web.Response:
 @routes.post("/_fake/machines/{id}/timing")
 async def set_timing(request: web.Request) -> web.Response:
     """Override how long this machine's boots and stops take:
-    ``{"boot": [low, high], "stop": [low, high]}``; an empty list restores
-    the default."""
+    ``{"boot": [low, high], "stop": [low, high], "browser": [low, high]}``
+    (``browser``: from ``started`` until the browser answers, from its next
+    start on; ``"never"`` for a browser that never answers); an empty list
+    restores the default."""
     machine = store.machines.get(request.match_info["id"])
     if machine is None:
         return err(404, "no such machine")
     for kind, value in (await request.json()).items():
-        if kind not in ("boot", "stop"):
-            return err(400, "timing kinds are boot and stop")
+        if kind not in ("boot", "stop", "browser"):
+            return err(400, "timing kinds are boot, stop and browser")
+        if kind == "browser" and value == "never":
+            machine["_timing"][kind] = "never"
+            continue
         machine["_timing"][kind] = [float(x) for x in value] if value else None
     return web.json_response(fake_view(machine))
 
@@ -555,6 +616,8 @@ async def plant(request: web.Request) -> web.Response:
         "_booted": 1 if state == "started" else 0,
         "_vanished": False,
         "_timing": {},
+        # A planted machine has been running for a while: booted.
+        "_ready_at": time.time() if state == "started" else None,
     }
     store.notify()
     return web.json_response(fake_view(store.machines[machine_id]))
@@ -613,15 +676,23 @@ async def reset(request: web.Request) -> web.Response:
 
 @routes.get("/_fake/flycast/{id}")
 async def flycast(request: web.Request) -> web.Response:
-    """Whether Fly's proxy would deliver a request pinned to this machine."""
+    """Whether Fly's proxy would deliver a request pinned to this machine,
+    and whether its browser would answer: ``browser_ready`` (booted) and
+    ``healthy`` (what its /v1/health answers). The fake browser asks this
+    for pinned requests and, ignoring ``routable``, for the control plane's
+    direct health probes (the private address bypasses the proxy and the
+    cordon)."""
     machine = find(request.match_info["id"])
     if machine is None:
-        return web.json_response({"routable": False, "reason": "no such machine"})
+        return web.json_response({"routable": False, "reason": "no such machine",
+                                  "browser_ready": False, "healthy": False})
+    ready, healthy = browser_ready(machine), browser_healthy(machine)
+    state = {"browser_ready": ready, "healthy": healthy, "machine_state": machine["state"]}
     if machine["state"] != "started":
-        return web.json_response({"routable": False, "reason": f"machine is {machine['state']}"})
+        return web.json_response({"routable": False, "reason": f"machine is {machine['state']}", **state})
     if machine["_cordoned"]:
-        return web.json_response({"routable": False, "reason": "machine is cordoned"})
-    return web.json_response({"routable": True, "reason": ""})
+        return web.json_response({"routable": False, "reason": "machine is cordoned", **state})
+    return web.json_response({"routable": True, "reason": "", **state})
 
 
 def make_app() -> web.Application:

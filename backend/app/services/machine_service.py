@@ -11,6 +11,17 @@ logger = logging.getLogger(__name__)
 # Seconds Fly waits after SIGTERM before it kills a stopping machine.
 DEFAULT_STOP_KILL_TIMEOUT = 10
 
+# Fly's ``steel_health`` check on every browser machine (``create_machine``):
+# how often Fly evaluates it, how long one evaluation may take, and how long
+# after a start Fly holds off. During a browser's boot, about 25 to 30 seconds
+# after Fly reports the machine started, real Fly reported this check
+# ``critical``, grace period or not; and once the browser answers, the check
+# can read ``critical`` until its next evaluation. The dead watcher's boot
+# grace (``dead_watcher.BOOT_GRACE_SECONDS``) is built from these.
+STEEL_HEALTH_INTERVAL_SECONDS = 10
+STEEL_HEALTH_TIMEOUT_SECONDS = 5
+STEEL_HEALTH_GRACE_SECONDS = 30
+
 
 class FlyResponseError(Exception):
     """Fly answered with a success status but a body that is not what the
@@ -108,9 +119,9 @@ class MachineService:
                         "port": settings.steel_port,
                         "method": "GET",
                         "path": "/v1/health",
-                        "interval": "10s",
-                        "timeout": "5s",
-                        "grace_period": "30s",
+                        "interval": f"{STEEL_HEALTH_INTERVAL_SECONDS}s",
+                        "timeout": f"{STEEL_HEALTH_TIMEOUT_SECONDS}s",
+                        "grace_period": f"{STEEL_HEALTH_GRACE_SECONDS}s",
                     }
                 },
             },
@@ -272,6 +283,36 @@ class MachineService:
             return True
         except (httpx.TimeoutException, httpx.HTTPStatusError):
             return False
+
+    async def browser_healthy(self, machine_id: str, private_ip: str) -> bool:
+        """Whether the browser (Steel) on a machine answers its health check:
+        ``GET /v1/health`` on ``steel_port`` at the machine's private
+        address, answered 2xx. A read of the browser, not of the Fly API.
+
+        Always sent straight to the private address over Fly's private
+        network, never through the browser proxy: a machine being started is
+        cordoned when it was used before, and Fly's proxy routes nothing to a
+        cordoned machine, whereas the private address reaches it whatever
+        its cordon. This is how the control plane learns that a started
+        machine can serve a session; Fly's own ``steel_health`` check says
+        the same thing, but is evaluated only every 10 seconds, and the
+        shape it is reported in is not documented.
+
+        The ``X-Fleet-Machine-Id`` header names the machine. The browser
+        ignores it; the end-to-end harness's fake browser, which plays every
+        machine at one address, reads it.
+
+        True only for a 2xx answer. Raises on a connection that is refused
+        or fails, which is what a booting browser gives; the caller bounds
+        the call and counts any failure as not healthy.
+        """
+        host = f"[{private_ip}]" if ":" in private_ip and not private_ip.startswith("[") else private_ip
+        resp = await self.client.get(
+            f"http://{host}:{settings.steel_port}/v1/health",
+            headers={"X-Fleet-Machine-Id": machine_id},
+            timeout=5.0,
+        )
+        return resp.is_success
 
     async def set_metadata(
         self, machine_id: str, key: str, value: str
