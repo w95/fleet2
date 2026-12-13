@@ -555,7 +555,10 @@ async def test_an_unusable_answer_never_starts_the_destructive_chain(
             assert await process_one(svc, pg_sessions) is None
             assert await _everything_stored(pg_sessions) == before
 
-    assert requests == [("GET", "machines"), ("GET", "m1"), ("GET", "machines")]
+    # The POST is pass 2's readiness look at the assigned machine, which asks
+    # Fly to change nothing; its answer here ({"ok": true}) is unknown and
+    # changes nothing either.
+    assert requests == [("GET", "machines"), ("GET", "m1"), ("GET", "machines"), ("POST", "exec")]
 
 
 async def test_a_pop_held_past_the_deadline_sends_no_delete(

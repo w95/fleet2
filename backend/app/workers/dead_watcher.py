@@ -21,6 +21,16 @@ One pass:
    with no transaction open, and ``decide`` runs again on that answer. Only
    a repair the fresh answer still calls for is applied, in its own short
    transaction.
+5. Probe assigned browsers (``probe_assigned``), last, once every repair of
+   the pass has finished, so it never delays one: each ``assigned`` row
+   whose machine the list reports ``started`` and that step 4 looked at and
+   left as it was gets one look of the readiness probe. Three not-ready
+   answers in a row for the same assignment, the first and the latest at
+   least ``NOT_READY_SPAN_SECONDS`` apart, end its session as ``lost``
+   (``browser_not_ready``) and queue the machine for destroy
+   (``assigned_not_ready``). The looks are bounded as a whole
+   (``ASSIGNED_PROBE_STEP_SECONDS``); ``ASSIGNED_PROBE_ENABLED`` turns the
+   step off.
 
 Every read by ID is bounded by ``phases.CONFIRM_READ_SECONDS``, and steps 3
 and 4 run at most ``phases.CONFIRM_CONCURRENCY`` machines at a time, so one
@@ -78,15 +88,17 @@ Leadership (``app.workers.leader``): the loop runs a pass only while this
 process leads, with a check bound to the epoch the pass began in. Within a
 pass the check is asked before each step (each unbound session ended, the
 snapshot, each queued job before its first read) and immediately before
-every Fly call (the list, each read by ID, each stop), and before each
-repair and each adoption is written; once it fails, after any lapse, the
-pass sends nothing more and writes no new repair. A stop repair whose claim
+every Fly call (the list, each read by ID, each stop, each readiness look),
+and before each repair and each adoption is written; once it fails, after
+any lapse, the pass sends nothing more and writes no new repair. A stop repair whose claim
 committed just before leadership ended leaves the row ``stopping`` for the
 leader's dead watcher.
 """
 
 import asyncio
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -984,6 +996,241 @@ async def sweep_unbound_sessions(
     return ended
 
 
+# --- Assigned machines whose browser stops answering ---
+
+# A hung Chromium (frozen, not crashed: Steel relaunches a crashed one in
+# about 4 seconds) leaves Steel's /v1/health, and so ``steel_health``,
+# passing. Only the readiness probe sees it: not ready, after the probe
+# script's own 3-second timeout, on every look. A stall can pass, so one
+# look never ends a session:
+
+# Not-ready answers in a row, for one machine under one assignment, that
+# end the session...
+NOT_READY_LOOKS = 3
+# ...once the first and the latest of them are at least this far apart. One
+# look per pass (15 seconds plus the pass's own time) puts the third look
+# past it; three looks closer together wait for the next.
+NOT_READY_SPAN_SECONDS = 30
+# A streak whose latest not-ready answer is older than this is discarded, so
+# blips minutes apart never add up.
+NOT_READY_STALE_SECONDS = 60
+# Looks run at most this many at once, each bounded by
+# ``BROWSER_HEALTH_PROBE_SECONDS``...
+ASSIGNED_PROBE_CONCURRENCY = 5
+# ...and all of a pass's looks by this. Machines not reached are looked at
+# first in the next pass (``NotReadyStreaks.order``).
+ASSIGNED_PROBE_STEP_SECONDS = 20
+
+# What a streak is counted under: machine ID, the generation of its
+# assignment, its session ID. A new assignment of the machine is a new key.
+StreakKey = tuple[str, int, str | None]
+
+
+@dataclass
+class _Streak:
+    first: float  # when the first not-ready answer of the streak came
+    last: float  # when the latest came
+    count: int
+
+
+def _key(snapshot: MachineSnapshot) -> StreakKey:
+    return snapshot.id, snapshot.generation, snapshot.session_id
+
+
+class NotReadyStreaks:
+    """The not-ready answers of assigned machines' readiness looks, counted
+    per assignment (``StreakKey``) across the dead watcher's passes. Kept in
+    the memory of the leader's loop (``dead_watcher_loop``), which drops it
+    whenever the process does not lead or has led with a break. ``clock`` is
+    the monotonic clock the answers are timed on (``time.monotonic``)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._streaks: dict[StreakKey, _Streak] = {}
+        self._looked: dict[StreakKey, float] = {}  # when each was last looked at
+
+    def reset(self) -> None:
+        """No counts: the process does not lead, or leads again after a
+        break."""
+        self._streaks.clear()
+        self._looked.clear()
+
+    def keep(self, keys: set[StreakKey]) -> None:
+        """Forget every assignment not in ``keys`` (the machine released,
+        reassigned or moved on), and every stale streak."""
+        now = self._clock()
+        for key in [k for k in self._looked if k not in keys]:
+            del self._looked[key]
+        for key, streak in list(self._streaks.items()):
+            if key not in keys or now - streak.last > NOT_READY_STALE_SECONDS:
+                del self._streaks[key]
+
+    def order(self, keys: list[StreakKey]) -> list[StreakKey]:
+        """``keys``, the least recently looked at first (never first of
+        all), so a pass cut off by its bound reaches the others next time."""
+        return sorted(keys, key=lambda k: self._looked.get(k, float("-inf")))
+
+    def looking(self, key: StreakKey) -> None:
+        """A look at ``key`` begins (``order`` puts it last next time)."""
+        self._looked[key] = self._clock()
+
+    def record(self, key: StreakKey, ready: bool | None) -> float | None:
+        """One look's answer: ready (True) clears the streak, not ready
+        (False) adds to it, unknown (None) does neither. Returns how long
+        the browser has not answered (seconds from the first not-ready
+        answer of the streak to this one) once the streak has
+        ``NOT_READY_LOOKS`` answers at least ``NOT_READY_SPAN_SECONDS``
+        apart; otherwise None."""
+        now = self._clock()
+        if ready is None:
+            return None
+        if ready:
+            self._streaks.pop(key, None)
+            return None
+        streak = self._streaks.get(key)
+        if streak is None or now - streak.last > NOT_READY_STALE_SECONDS:
+            streak = self._streaks[key] = _Streak(first=now, last=now, count=0)
+        streak.count += 1
+        streak.last = now
+        if streak.count >= NOT_READY_LOOKS and now - streak.first >= NOT_READY_SPAN_SECONDS:
+            return now - streak.first
+        return None
+
+    def count(self, key: StreakKey) -> int:
+        streak = self._streaks.get(key)
+        return streak.count if streak else 0
+
+
+async def end_not_ready(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    snapshot: MachineSnapshot,
+    looks: int,
+    seconds: float,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> bool:
+    """End an assigned machine's session whose browser has answered not
+    ready ``looks`` times over ``seconds``: the watcher's own repair
+    (``apply_repair``), so one transaction, guarded on the snapshot's state
+    (``assigned``) and generation, moves the machine to ``destroy_queue``
+    (``assigned_not_ready``) and ends its session as ``lost``
+    (``browser_not_ready``) only if that session is still live and bound to
+    it. Destroyed, not stopped back to ``cold``: the browser is bad. Returns
+    whether it applied; a machine that moved on since (released,
+    reassigned, taken over) or a lock wait that ran out changes nothing.
+    ``NotLeader`` propagates, with nothing written."""
+    repair = Repair(
+        MOVE,
+        "assigned_not_ready",
+        to_state=states.DESTROY_QUEUE,
+        session_reason="browser_not_ready",
+        event="machine_unhealthy",
+        details=(
+            f"assigned, browser not taking a WebSocket on {looks} looks "
+            f"over {seconds:.0f}s"
+        ),
+    )
+    if not await apply_repair(
+        session_factory, machine_svc, snapshot, repair, is_leader=is_leader
+    ):
+        return False
+    logger.warning(
+        f"Machine {snapshot.id}: browser of session {snapshot.session_id} has not "
+        f"answered for {seconds:.0f}s ({looks} not-ready looks); session ended "
+        f"as lost, machine queued for destroy"
+    )
+    return True
+
+
+async def probe_assigned(
+    session_factory: SessionFactory,
+    machine_svc: MachineService,
+    snapshots: list[MachineSnapshot],
+    eligible: set[str],
+    streaks: NotReadyStreaks,
+    *,
+    is_leader: LeaderCheck | None = None,
+) -> list[str]:
+    """One look of the readiness probe (``_probe_once``) at the browser of
+    each ``assigned`` row in ``snapshots`` whose ID is in ``eligible`` (the
+    list reports it ``started`` and this pass's reconcile left it as it
+    was); then, for each streak that has reached the threshold, the session
+    is ended (``end_not_ready``). Returns the machine IDs whose session it
+    ended.
+
+    Streaks of assignments no longer in ``snapshots`` are dropped first.
+    Looks run ``ASSIGNED_PROBE_CONCURRENCY`` at a time, the least recently
+    looked at first, each bounded by ``BROWSER_HEALTH_PROBE_SECONDS``, all
+    of them by ``ASSIGNED_PROBE_STEP_SECONDS``: a look cut off by that bound
+    is unknown, and a machine not reached waits for the next pass. Unknown
+    (``ReadinessUnknown``, a transport error, a look out of time) neither
+    counts nor clears: it fails open. ``is_leader`` is asked before each
+    look and before each session is ended; ``NotLeader`` propagates once
+    the looks in progress have returned, with nothing more sent or
+    written."""
+    assigned = {_key(s): s for s in snapshots if s.pool == states.ASSIGNED}
+    streaks.keep(set(assigned))
+    due = streaks.order([k for k, s in assigned.items() if s.id in eligible])
+    if not due:
+        return []
+
+    semaphore = asyncio.Semaphore(ASSIGNED_PROBE_CONCURRENCY)
+    reached: dict[StreakKey, float] = {}
+    lost_lead = False
+
+    async def look(key: StreakKey) -> None:
+        nonlocal lost_lead
+        async with semaphore:
+            if lost_lead:
+                return
+            streaks.looking(key)
+            try:
+                ready = await _probe_once(machine_svc, key[0], is_leader)
+            except NotLeader:
+                lost_lead = True
+                return
+            seconds = streaks.record(key, ready)
+            if ready is False:
+                logger.info(
+                    f"Machine {key[0]} (session {key[2]}): browser not ready "
+                    f"({streaks.count(key)} in a row)"
+                )
+            if seconds is not None:
+                reached[key] = seconds
+
+    try:
+        async with asyncio.timeout(ASSIGNED_PROBE_STEP_SECONDS):
+            await asyncio.gather(*(look(key) for key in due))
+    except TimeoutError:
+        logger.warning(
+            f"Readiness looks at assigned machines ran past "
+            f"{ASSIGNED_PROBE_STEP_SECONDS}s; the rest wait for the next pass"
+        )
+    if lost_lead:
+        raise NotLeader()
+
+    ended = []
+    for key, seconds in reached.items():
+        try:
+            applied = await end_not_ready(
+                session_factory,
+                machine_svc,
+                assigned[key],
+                streaks.count(key),
+                seconds,
+                is_leader=is_leader,
+            )
+        except NotLeader:
+            raise
+        except Exception as e:
+            logger.error(f"Ending the session on machine {key[0]} failed: {e!r}")
+            continue
+        if applied:
+            ended.append(key[0])
+    return ended
+
+
 # --- One pass ---
 
 
@@ -1017,14 +1264,20 @@ async def run_once(
     session_factory: SessionFactory | None = None,
     *,
     is_leader: LeaderCheck | None = None,
+    streaks: NotReadyStreaks | None = None,
 ) -> None:
     """One reconciliation pass. No transaction is open during a Fly call, and
     nothing is changed on the strength of the list alone.
 
     With ``is_leader`` given (the loop passes it), ``NotLeader`` is raised
     instead of listing when it answers False, and every later Fly call of
-    the pass is gated on it too."""
+    the pass is gated on it too.
+
+    ``streaks`` (the loop passes its own, kept across passes) counts the
+    assigned machines' not-ready answers; without one the pass starts with
+    no counts, so its looks alone end no session."""
     session_factory = session_factory or async_session_factory
+    streaks = streaks or NotReadyStreaks()
 
     try:
         await sweep_unbound_sessions(session_factory, is_leader=is_leader)
@@ -1074,24 +1327,40 @@ async def run_once(
         )
         for machine_id, m in orphans.items()
     ]
-    jobs += [
-        (
-            snapshot.id,
-            _bind(
-                reconcile,
-                session_factory,
-                machine_svc,
-                snapshot,
-                listed.get(snapshot.id),
-                now,
-                is_leader=is_leader,
-            ),
-        )
+    # The rows reconcile looked at and left as they were.
+    left: set[str] = set()
+
+    async def reconcile_one(snapshot: MachineSnapshot) -> None:
         # reconcile returns at once, with no read, for rows the list does
         # not nominate.
-        for snapshot in snapshots
-    ]
+        if not await reconcile(
+            session_factory,
+            machine_svc,
+            snapshot,
+            listed.get(snapshot.id),
+            now,
+            is_leader=is_leader,
+        ):
+            left.add(snapshot.id)
+
+    jobs += [(snapshot.id, _bind(reconcile_one, snapshot)) for snapshot in snapshots]
     await run_bounded(jobs)
+
+    # Last, so the looks never hold up a repair: an assigned machine Fly
+    # lists started, and that no repair of this pass moved.
+    if settings.assigned_probe_enabled:
+        await probe_assigned(
+            session_factory,
+            machine_svc,
+            snapshots,
+            {
+                s.id
+                for s in snapshots
+                if s.id in left and (listed.get(s.id) or {}).get("state") == "started"
+            },
+            streaks,
+            is_leader=is_leader,
+        )
 
 
 def _bind(fn, *args, **kwargs):
@@ -1112,15 +1381,29 @@ async def dead_watcher_loop(
     ``worker_cycles`` (``/ready``).
 
     ``session_factory`` defaults to the application's
-    ``async_session_factory``, looked up at each pass.
+    ``async_session_factory``, looked up at each pass. The not-ready counts
+    of assigned machines (``NotReadyStreaks``) are the loop's, kept across
+    its passes and dropped whenever the process does not lead, or leads
+    again after a break in its leadership.
     """
+    streaks = NotReadyStreaks()
+    previous: LeaderCheck | None = None  # the last pass's check
     while True:
         is_leader = leadership.begin_cycle()
+        if is_leader is None or (previous is not None and not previous()):
+            # Counts made under an earlier lease say nothing now: another
+            # instance may have led meanwhile. (The last pass's check is
+            # bound to its epoch, so it fails after any break.)
+            streaks.reset()
+        previous = is_leader
         if is_leader is not None:
             try:
-                await run_once(machine_svc, session_factory, is_leader=is_leader)
+                await run_once(
+                    machine_svc, session_factory, is_leader=is_leader, streaks=streaks
+                )
                 worker_cycles.completed(DEAD_WATCHER)
             except NotLeader:
+                streaks.reset()
                 logger.info("Dead watcher pass stopped: not the worker leader")
             except Exception as e:
                 logger.error(f"Dead watcher error: {e}")

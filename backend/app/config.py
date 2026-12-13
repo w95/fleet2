@@ -137,6 +137,12 @@ class Settings(BaseSettings):
     # Browser proxy (routes through Fly proxy app for local dev)
     browser_proxy_domain: str = ""  # e.g., "vibesite.app"
 
+    # Whether the dead watcher probes the browsers of assigned machines and
+    # ends a session whose browser stops answering (``dead_watcher.
+    # probe_assigned``). False: no assigned machine is ever probed, as
+    # before the probe existed.
+    assigned_probe_enabled: bool = True
+
     # App
     api_port: int = 8080
 

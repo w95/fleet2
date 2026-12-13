@@ -131,7 +131,9 @@ replenisher filling the pool; sessions through the proxy over HTTP and
 WebSocket to the right machine; extend; authentication of every surface;
 the browser's boot (nothing destroyed as unhealthy while a browser boots, a
 cold-start session answering a WebSocket at once, a browser that never
-answers replaced); release (bound, already ended, machine reuse, open WebSocket cut, the stop
+answers replaced); a live session whose browser hangs ended as `lost` and
+its machine destroyed, while one not-ready look or looks Fly answers 500
+to end nothing (`test_66_assigned_hang.py`); release (bound, already ended, machine reuse, open WebSocket cut, the stop
 retried when it fails once and until the bound when it keeps failing, with
 `stop_confirmed` saying which, and an open WebSocket cut by the proxy's
 re-check when the stop never takes); concurrent
