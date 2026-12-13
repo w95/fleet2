@@ -81,14 +81,27 @@ async def test_the_deadline_is_built_from_the_phase_budgets():
         + phases.BROWSER_HEALTH_SECONDS  # the browser's boot
         + ops.LOCK_TIMEOUT_SECONDS
     )
+    # The hot probe: two looks of at most 8 seconds (the bound every probe
+    # caller uses) and the 3-second pause. Each look outlasts the exec's own
+    # 5-second timeout, so Fly's 408 ("not ready") arrives before the look
+    # is cut off as "unknown".
+    from app.services import machine_service
+
+    assert pool_manager.HOT_PROBE_SECONDS == phases.BROWSER_HEALTH_PROBE_SECONDS == 8
+    assert pool_manager.HOT_PROBE_SECONDS > machine_service.READY_EXEC_TIMEOUT_SECONDS
+    hot_probe = 2 * pool_manager.HOT_PROBE_SECONDS + pool_manager.HOT_RECHECK_PAUSE_SECONDS
+    assert pool_manager.HOT_PROBE_BUDGET_SECONDS == hot_probe == 19
     one_hot_attempt = (
-        ops.LOCK_TIMEOUT_SECONDS + pool_manager.HOT_CHECK_SECONDS + ops.LOCK_TIMEOUT_SECONDS
+        ops.LOCK_TIMEOUT_SECONDS
+        + pool_manager.HOT_CHECK_SECONDS
+        + hot_probe
+        + ops.LOCK_TIMEOUT_SECONDS
     )
-    assert pool_manager.HOT_ATTEMPT_SECONDS == one_hot_attempt == 15
+    assert pool_manager.HOT_ATTEMPT_SECONDS == one_hot_attempt == 34
     assert pool_manager.COLD_ATTEMPT_SECONDS == one_cold_start == 135
     assert pool_manager.CREATE_DEADLINE_SECONDS == (
         2 * one_hot_attempt + one_cold_start + pool_manager.REGISTRATION_SECONDS
-    ) == 175
+    ) == 213
     # The health wait has real margin over the boot seen on real Fly (25 to
     # 30 seconds), and the whole start fits in the starting deadline.
     assert phases.BROWSER_HEALTH_SECONDS >= 2 * 30

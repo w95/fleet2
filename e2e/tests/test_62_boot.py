@@ -183,3 +183,54 @@ def test_a_probe_that_runs_out_of_time_counts_as_not_ready(settled, control, db,
     assert all(c["body"]["timeout"] == 5 for c in probes)
     with proxy_ws(s["id"], "/devtools/browser/e2e") as ws:
         assert json.loads(ws.recv(timeout=5))["machine_id"] == s["machine_id"]
+
+
+def test_a_hot_machine_whose_chromium_has_hung_is_never_handed_out(settled, control, db, fly):
+    """Steel's API stays up and steel_health passing, but Chromium is hung
+    (as under SIGSTOP on real Fly): the hot claim's readiness probe answers
+    exit 5 TIMEOUT on two looks, so the machine is queued for destroy
+    (hot_not_ready), the session is served by another machine with a
+    working WebSocket, and the hung machine is destroyed and replaced. No
+    session ever points at it."""
+    began = time.time()
+    dead = settled["hot"][0]
+    fly.chromium(dead, "hung")
+    view = fly.machine(dead)
+    assert view["chromium"] == "hung"
+    assert view["checks"][0]["status"] == "passing"
+
+    s = control.create_ok(KEY_A, ttl=300)
+
+    assert s["machine_id"] != dead
+    with proxy_ws(s["id"], "/devtools/browser/e2e") as ws:
+        assert json.loads(ws.recv(timeout=5))["machine_id"] == s["machine_id"]
+    reasons = [t["reason"] for t in db.transitions(dead) if _epoch(t["created_at"]) >= began - 1]
+    assert "hot_not_ready" in reasons, reasons
+    probes = [c for c in fly.calls() if c["endpoint"] == "exec" and c["machine_id"] == dead
+              and c["t"] >= began]
+    assert len(probes) == 2
+    on_dead = [r for r in db.query("SELECT id, created_at FROM sessions WHERE machine_id = %s", dead)
+               if _epoch(r["created_at"]) >= began - 1]
+    assert on_dead == []
+    wait_until(lambda: db.machine(dead)["pool"] == "destroyed", 60,
+               what="the hung machine is destroyed", interval=1.0)
+    assert control.release(s["id"]).status_code == 200
+    wait_until(lambda: len([r for r in db.machines() if r["pool"] != "destroyed"]) == 3,
+               60, what="the pool is back to its size", interval=1.0)
+
+
+def test_a_chromium_relaunched_within_the_second_look_is_handed_out(settled, control, db, fly):
+    """A crashed Chromium that Steel relaunches within seconds: the first
+    look answers not ready, the second ready, and the session gets the
+    machine."""
+    hot = settled["hot"][0]
+    since = fly.seq()
+    fly.chromium(hot, "crashed", seconds=2)
+
+    s = control.create_ok(KEY_A, ttl=300)
+
+    assert s["machine_id"] == hot
+    probes = [c for c in fly.calls(since) if c["endpoint"] == "exec" and c["machine_id"] == hot]
+    assert len(probes) == 2
+    with proxy_ws(s["id"], "/devtools/browser/e2e") as ws:
+        assert json.loads(ws.recv(timeout=5))["machine_id"] == hot

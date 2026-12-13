@@ -118,6 +118,7 @@ from app.workers.cycles import DEAD_WATCHER, worker_cycles
 from app.workers.phases import (
     BOOT_GRACE_SECONDS,
     BROWSER_HEALTH_PROBE_SECONDS,
+    READY_RECHECK_PAUSE_SECONDS,
     LeaderCheck,
     Leadership,
     NotLeader,
@@ -632,10 +633,9 @@ async def reconcile(
     )
 
 
-# Two readiness probes, this far apart, must both answer not ready before a
-# ``starting`` row past its deadline is queued for destroy as not ready: a
-# browser that was just coming up is given a second look.
-READY_RECHECK_PAUSE_SECONDS = 3.0
+# READY_RECHECK_PAUSE_SECONDS (from phases): two readiness probes, this far
+# apart, must both answer not ready before a ``starting`` row past its
+# deadline is queued for destroy as not ready.
 
 # A ``starting`` row the readiness probe cannot judge (exec unavailable) is
 # skipped pass after pass, counted as warm and billed. Once it has been

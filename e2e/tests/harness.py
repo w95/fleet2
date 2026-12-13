@@ -232,6 +232,13 @@ class FakeFly:
         r.raise_for_status()
         return r.json()
 
+    def chromium(self, machine_id: str, mode: str, **extra) -> dict:
+        """Hang (``hung``) or crash (``crashed``, ``seconds=``) the machine's
+        Chromium while Steel stays up, or restore it (``alive``)."""
+        r = self.http.post(f"/_fake/machines/{machine_id}/chromium", json={"mode": mode, **extra})
+        r.raise_for_status()
+        return r.json()
+
     def timing(self, machine_id: str, **spans: list[float]) -> dict:
         r = self.http.post(f"/_fake/machines/{machine_id}/timing", json=spans)
         r.raise_for_status()

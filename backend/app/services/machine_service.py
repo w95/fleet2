@@ -44,6 +44,19 @@ READY_PROBE_SCRIPT = (
 )
 READY_PROBE_COMMAND = ["node", "-e", READY_PROBE_SCRIPT]
 
+# The probe script's own "not ready" exits (above): Steel answered the
+# upgrade with an HTTP response (3), the socket failed: refused or reset (4),
+# the request timed out (5). Only these, and Fly's 408, mean "not ready";
+# any other non-zero exit (126 or 127 if ``node`` is missing or not
+# runnable, say) or an exit by signal says nothing about the browser.
+PROBE_EXIT_HTTP_RESPONSE = 3
+PROBE_EXIT_SOCKET_ERROR = 4
+PROBE_EXIT_TIMEOUT = 5
+PROBE_NOT_READY_EXITS = frozenset(
+    {PROBE_EXIT_HTTP_RESPONSE, PROBE_EXIT_SOCKET_ERROR, PROBE_EXIT_TIMEOUT}
+)
+assert all(f"process.exit({code})" in READY_PROBE_SCRIPT for code in PROBE_NOT_READY_EXITS)
+
 # The exec's own timeout (Fly answers 408 ``deadline_exceeded`` past it), and
 # the HTTP client's around the call.
 READY_EXEC_TIMEOUT_SECONDS = 5
@@ -336,13 +349,16 @@ class MachineService:
 
         * True, ready: 200 with an integer exit code of 0 and ``READY`` on
           stdout.
-        * False, not ready: 200 with an integer non-zero exit code (Steel or
-          Chromium not up: the probe ran and said so), or 408 (the probe ran
-          past its own timeout).
+        * False, not ready: 200 with one of the probe script's own exit codes
+          (``PROBE_NOT_READY_EXITS``: 3, 4, 5; Steel or Chromium not up, the
+          probe ran and said so), or 408 (the probe ran past its own
+          timeout).
         * ``ReadinessUnknown`` raised: anything else (another status such as
-          500, 429, 401 or 412, or a body in another shape, an exit code of 0
-          without ``READY`` included). Fly did not answer the question, so it
-          says nothing about the browser. A transport error raises too.
+          500, 429, 401 or 412; a body in another shape; any other exit
+          code, such as 126 or 127 if ``node`` cannot run; an exit by signal;
+          an exit code of 0 without ``READY``). Fly or the machine did not
+          answer the question, so it says nothing about the browser. A
+          transport error raises too.
         """
         resp = await self.exec_command(
             machine_id, READY_PROBE_COMMAND, READY_EXEC_TIMEOUT_SECONDS
@@ -362,8 +378,18 @@ class MachineService:
             raise ReadinessUnknown(
                 f"exec on machine {machine_id} answered a body without an exit code"
             )
-        if exit_code != 0:
+        exit_signal = body.get("exit_signal", 0)
+        if exit_signal not in (0, None) or isinstance(exit_signal, bool):
+            raise ReadinessUnknown(
+                f"exec on machine {machine_id} ended by signal {exit_signal!r}"
+            )
+        if exit_code in PROBE_NOT_READY_EXITS:
             return False
+        if exit_code != 0:
+            raise ReadinessUnknown(
+                f"exec on machine {machine_id} exited {exit_code}, not one of the "
+                f"probe's own codes"
+            )
         stdout = body.get("stdout")
         if isinstance(stdout, str) and stdout.strip() == "READY":
             return True
