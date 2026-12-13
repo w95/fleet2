@@ -676,3 +676,20 @@ async def test_cancelling_a_cycle_cancels_its_warm_ups(factory, monkeypatch):
         assert stored.pool == "starting"  # never made hot afterwards
     assert all(t.get_coro().__name__ != "_warm_claimed" or t.done()
                for t in asyncio.all_tasks())
+
+
+async def test_the_gate_polls_again_on_an_unknown_answer(factory):
+    """Fly did not answer the question (a 500, a 429, a body in another
+    shape): the gate polls again within its budget, as on not ready."""
+    from app.services.machine_service import ReadinessUnknown
+
+    await commit(factory, machine("m1", "cold"))
+    svc = flow_service()
+    svc.browser_ready = AsyncMock(
+        side_effect=[ReadinessUnknown("exec answered 500"), ReadinessUnknown("exec answered 429"),
+                     False, True]
+    )
+
+    assert await replenisher.warm_up(factory, svc) == replenisher.WARMED
+    assert svc.browser_ready.await_count == 4
+    assert (await row(factory, "m1")).pool == "hot"

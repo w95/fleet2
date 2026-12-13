@@ -316,28 +316,52 @@ async def test_browser_ready_runs_the_probe_through_exec():
         (200, {"stdout": "HTTP 404\n", "stderr": "", "exit_code": 3, "exit_signal": 0}),
         (200, {"stdout": "TIMEOUT\n", "stderr": "", "exit_code": 5, "exit_signal": 0}),
         (200, {"stdout": "READY\n", "stderr": "", "exit_code": 7, "exit_signal": 0}),
+        (408, {"error": "deadline_exceeded: context deadline exceeded"}),
+    ],
+    ids=["refused", "reset", "http-answer", "probe-timeout", "nonzero-exit", "408"],
+)
+@pytest.mark.asyncio
+async def test_browser_ready_is_false_when_the_probe_says_not_ready(status, body):
+    """The probe ran and said not ready: a non-zero integer exit code, or
+    the exec's own timeout (408)."""
+    def handler(request):
+        return Response(status, json=body)
+
+    assert await _exec_svc(handler).browser_ready("m1") is False
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [
         (200, {"stdout": "", "stderr": "", "exit_code": 0, "exit_signal": 0}),
         (200, {"stdout": "READY\n", "exit_code": True}),
         (200, {"stdout": "READY\n", "exit_code": "0"}),
+        (200, {"stdout": "READY\n"}),
         (200, {"stdout": None, "exit_code": 0}),
         (200, ["READY"]),
         (200, "not json"),
-        (408, {"error": "deadline_exceeded: context deadline exceeded"}),
+        (401, {"error": "unauthorized"}),
         (412, {"error": "failed_precondition: machine not started"}),
+        (429, {"error": "rate limited"}),
         (500, {"error": "internal"}),
+        (504, {"error": "gateway timeout"}),
     ],
-    ids=["refused", "reset", "http-answer", "probe-timeout", "nonzero-exit",
-         "no-ready", "exit-bool", "exit-string", "stdout-null", "list-body",
-         "not-json", "408", "not-started", "500"],
+    ids=["exit0-no-ready", "exit-bool", "exit-string", "no-exit-code", "stdout-null",
+         "list-body", "not-json", "401", "not-started-412", "429", "500", "504"],
 )
 @pytest.mark.asyncio
-async def test_browser_ready_is_false_for_every_other_outcome(status, body):
+async def test_browser_ready_raises_when_fly_did_not_answer_the_question(status, body):
+    """Unknown: says nothing about the browser, so it raises rather than
+    answer not ready (the dead watcher must not destroy a machine on it)."""
+    from app.services.machine_service import ReadinessUnknown
+
     def handler(request):
         if body == "not json":
             return Response(status, content=b"<html>")
         return Response(status, json=body)
 
-    assert await _exec_svc(handler).browser_ready("m1") is False
+    with pytest.raises(ReadinessUnknown):
+        await _exec_svc(handler).browser_ready("m1")
 
 
 @pytest.mark.asyncio

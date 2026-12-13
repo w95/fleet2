@@ -43,9 +43,11 @@ Rules every repair follows:
   that long (a null ``state_changed_at`` counts as old). A ``starting`` row
   past its deadline that Fly reports started: ``steel_health`` critical
   past the same grace → ``destroy_queue`` (``start_unhealthy``); critical
-  inside it → left for the next pass; otherwise one readiness probe
-  decides (``_confirm_ready``): ready → ``hot``, not ready →
-  ``destroy_queue`` (``start_not_ready``). Fly
+  inside it → left for the next pass; otherwise readiness probes decide
+  (``_confirm_ready``): ready → ``hot``, not ready on two probes →
+  ``destroy_queue`` (``start_not_ready``), a probe that cannot be judged →
+  skipped for the pass, until ``PROBE_UNAVAILABLE_EXTRA_SECONDS`` past the
+  deadline, when ``steel_health`` alone decides. Fly
   reports the check critical while the browser boots, and for up to one
   evaluation after it answers. Starts already wait for that check to pass
   before making a machine ``hot`` or ``assigned``; the grace is the second line of
@@ -611,7 +613,13 @@ async def reconcile(
         # Fly says started and steel_health is not critical, but Steel
         # answers /v1/health before Chromium is up: hot only if the
         # browser takes a WebSocket now (one probe).
-        repair = await _confirm_ready(machine_svc, snapshot, repair, is_leader)
+        repair = await _confirm_ready(machine_svc, snapshot, repair, now, is_leader)
+        if repair == _SKIPPED:
+            logger.warning(
+                f"Machine {snapshot.id}: starting past its deadline and started on "
+                f"Fly, but its readiness could not be probed; skipped this pass"
+            )
+            return False
     if repair is None:
         logger.info(
             f"Machine {snapshot.id}: the list was stale "
@@ -624,35 +632,91 @@ async def reconcile(
     )
 
 
+# Two readiness probes, this far apart, must both answer not ready before a
+# ``starting`` row past its deadline is queued for destroy as not ready: a
+# browser that was just coming up is given a second look.
+READY_RECHECK_PAUSE_SECONDS = 3.0
+
+# A ``starting`` row the readiness probe cannot judge (exec unavailable) is
+# skipped pass after pass, counted as warm and billed. Once it has been
+# ``starting`` this much longer than its deadline (300s in all), it is
+# decided on ``steel_health`` alone: passing → ``hot`` (``decide`` already
+# sends a critical one past the grace to ``start_unhealthy``).
+PROBE_UNAVAILABLE_EXTRA_SECONDS = 150
+
+# What ``_confirm_ready`` found when it cannot judge the row.
+_SKIPPED = "skipped"
+
+
+def _probe_unavailable_too_long(snapshot: MachineSnapshot, now: datetime) -> bool:
+    """Whether the row has been ``starting`` past its deadline plus
+    ``PROBE_UNAVAILABLE_EXTRA_SECONDS``. A null ``state_changed_at`` counts
+    as old."""
+    if snapshot.state_changed_at is None:
+        return True
+    age = (now - snapshot.state_changed_at).total_seconds()
+    return age >= deadline_for(snapshot.pool) + PROBE_UNAVAILABLE_EXTRA_SECONDS
+
+
+async def _probe_once(
+    machine_svc: MachineService, machine_id: str, is_leader: LeaderCheck | None
+) -> bool | None:
+    """One readiness probe, bounded and gated on leadership: True ready,
+    False not ready, None when it could not be judged (``ReadinessUnknown``,
+    a transport error, running out of time). ``NotLeader`` propagates."""
+    require_leader(is_leader)
+    try:
+        async with asyncio.timeout(BROWSER_HEALTH_PROBE_SECONDS):
+            return await machine_svc.browser_ready(machine_id)
+    except Exception as e:
+        logger.warning(f"Readiness probe of machine {machine_id} could not be judged: {e!r}")
+        return None
+
+
 async def _confirm_ready(
     machine_svc: MachineService,
     snapshot: MachineSnapshot,
     repair: Repair,
+    now: datetime,
     is_leader: LeaderCheck | None,
-) -> Repair | None:
+) -> Repair | str:
     """For a ``starting`` row past its deadline about to be made ``hot``:
-    one readiness probe (``MachineService.browser_ready``), bounded by
-    ``phases.BROWSER_HEALTH_PROBE_SECONDS`` and gated on leadership. Ready:
-    the repair stands. Not ready: ``destroy_queue`` (``start_not_ready``)
-    instead, as no start would make it hot either. A probe that fails or
-    runs out says nothing: the row is skipped for this pass."""
-    require_leader(is_leader)
-    try:
-        async with asyncio.timeout(BROWSER_HEALTH_PROBE_SECONDS):
-            ready = await machine_svc.browser_ready(snapshot.id)
-    except Exception as e:
-        logger.warning(
-            f"Could not probe machine {snapshot.id}'s browser ({e!r}); skipped this pass"
-        )
-        return None
-    if ready:
-        return repair
+    readiness probes (``MachineService.browser_ready``), each bounded by
+    ``phases.BROWSER_HEALTH_PROBE_SECONDS`` and gated on leadership.
+
+    Ready → the repair stands (``hot``). Not ready → probed once more after
+    ``READY_RECHECK_PAUSE_SECONDS``; not ready both times →
+    ``destroy_queue`` (``start_not_ready``), ready the second time →
+    ``hot``. A probe that cannot be judged (Fly did not answer the
+    question) says nothing: ``_SKIPPED``, the row is left for the next pass,
+    unless it has been ``starting`` past its deadline plus
+    ``PROBE_UNAVAILABLE_EXTRA_SECONDS``, when it is decided on
+    ``steel_health`` alone and the repair stands."""
+    for attempt in (1, 2):
+        if attempt == 2:
+            await asyncio.sleep(READY_RECHECK_PAUSE_SECONDS)
+        ready = await _probe_once(machine_svc, snapshot.id, is_leader)
+        if ready is True:
+            return repair
+        if ready is None:
+            if _probe_unavailable_too_long(snapshot, now):
+                logger.warning(
+                    f"Machine {snapshot.id}: the readiness probe is unavailable and "
+                    f"the row has been starting over "
+                    f"{deadline_for(snapshot.pool) + PROBE_UNAVAILABLE_EXTRA_SECONDS}s; "
+                    f"deciding on steel_health alone (not critical): hot"
+                )
+                return repair
+            return _SKIPPED
     return Repair(
         MOVE,
         "start_not_ready",
         to_state=states.DESTROY_QUEUE,
         event="machine_unhealthy",
-        details="started past the start deadline, browser not taking a WebSocket",
+        details=(
+            "started past the start deadline, browser not taking a WebSocket "
+            "on two probes"
+        ),
     )
 
 

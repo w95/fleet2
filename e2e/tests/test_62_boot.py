@@ -166,15 +166,19 @@ def test_a_browser_that_never_answers_is_not_handed_out_and_is_replaced(settled,
 
 def test_a_probe_that_runs_out_of_time_counts_as_not_ready(settled, control, db, fly):
     """The exec answers 408 deadline_exceeded twice (the probe ran past its
-    5-second timeout): not ready, and the next probe decides. The cold start
-    still answers, with a working WebSocket."""
+    5-second timeout: not ready) and 500 once (Fly did not answer: unknown);
+    the next probe decides. The cold start still answers, with a working
+    WebSocket."""
     cold = only_cold_machines(control, db, fly, need=1)
     since = fly.seq()
     fly.fault("exec", mode="hang", seconds=60, count=2)
+    fly.fault("exec", status=500, count=1)
     s = control.create_ok(KEY_A, ttl=300)
     assert s["machine_id"] in cold
     probes = [c for c in fly.calls(since) if c["endpoint"] == "exec"]
-    assert [c["status"] for c in probes[:2]] == [408, 408]
+    # Two probes past their timeout (not ready), one Fly could not answer
+    # (unknown): the gate polls again after each.
+    assert sorted(c["status"] for c in probes[:3]) == [408, 408, 500]
     assert probes[-1]["status"] == 200
     assert all(c["body"]["timeout"] == 5 for c in probes)
     with proxy_ws(s["id"], "/devtools/browser/e2e") as ws:

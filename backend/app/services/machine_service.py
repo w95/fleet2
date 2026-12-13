@@ -50,6 +50,12 @@ READY_EXEC_TIMEOUT_SECONDS = 5
 READY_EXEC_HTTP_SECONDS = READY_EXEC_TIMEOUT_SECONDS + 3
 
 
+class ReadinessUnknown(Exception):
+    """The readiness probe's exec call did not answer the question (another
+    status, a body in another shape): it says nothing about the browser, so
+    no machine may be judged on it."""
+
+
 class FlyResponseError(Exception):
     """Fly answered with a success status but a body that is not what the
     call promises. Callers treat it like any other failed call: it says
@@ -324,32 +330,45 @@ class MachineService:
         )
 
     async def browser_ready(self, machine_id: str) -> bool:
-        """Whether a session's WebSocket would work on this machine now: the
-        readiness probe (``READY_PROBE_COMMAND``), run inside it, answered
-        200 with exit code 0 and ``READY`` on stdout. Every other outcome is
-        False: a non-zero exit (Steel not up, Chromium not up), 408 (the
-        probe ran out of time), any other status (a machine that is not
-        started, say), or a body in another shape. A transport error
-        raises; the caller bounds the call and counts it as not ready."""
+        """Whether a session's WebSocket would work on this machine now, by
+        the readiness probe (``READY_PROBE_COMMAND``) run inside it. Three
+        answers:
+
+        * True, ready: 200 with an integer exit code of 0 and ``READY`` on
+          stdout.
+        * False, not ready: 200 with an integer non-zero exit code (Steel or
+          Chromium not up: the probe ran and said so), or 408 (the probe ran
+          past its own timeout).
+        * ``ReadinessUnknown`` raised: anything else (another status such as
+          500, 429, 401 or 412, or a body in another shape, an exit code of 0
+          without ``READY`` included). Fly did not answer the question, so it
+          says nothing about the browser. A transport error raises too.
+        """
         resp = await self.exec_command(
             machine_id, READY_PROBE_COMMAND, READY_EXEC_TIMEOUT_SECONDS
         )
-        if resp.status_code != 200:
+        if resp.status_code == 408:
             return False
+        if resp.status_code != 200:
+            raise ReadinessUnknown(
+                f"exec on machine {machine_id} answered {resp.status_code}"
+            )
         try:
             body = resp.json()
-        except ValueError:
+        except ValueError as e:
+            raise ReadinessUnknown(f"exec on machine {machine_id} answered no JSON") from e
+        exit_code = body.get("exit_code") if isinstance(body, dict) else None
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+            raise ReadinessUnknown(
+                f"exec on machine {machine_id} answered a body without an exit code"
+            )
+        if exit_code != 0:
             return False
-        if not isinstance(body, dict):
-            return False
-        exit_code = body.get("exit_code")
         stdout = body.get("stdout")
-        return (
-            isinstance(exit_code, int)
-            and not isinstance(exit_code, bool)
-            and exit_code == 0
-            and isinstance(stdout, str)
-            and stdout.strip() == "READY"
+        if isinstance(stdout, str) and stdout.strip() == "READY":
+            return True
+        raise ReadinessUnknown(
+            f"exec on machine {machine_id} exited 0 without READY ({stdout!r})"
         )
 
     async def set_metadata(

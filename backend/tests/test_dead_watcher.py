@@ -18,7 +18,7 @@ from app.config import settings
 from app.db import operations as ops
 from app.db import states
 from app.db.models import Machine, MachineStateTransition
-from app.services.machine_service import FlyResponseError
+from app.services.machine_service import FlyResponseError, ReadinessUnknown
 from app.workers import dead_watcher, phases
 from app.workers.dead_watcher import (
     FINALIZE,
@@ -2258,33 +2258,133 @@ async def test_a_slow_recheck_cannot_stretch_the_claim(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "ready, to_state, reason",
-    [(True, "hot", "dead_watcher_reconcile"), (False, "destroy_queue", "start_not_ready")],
-    ids=["ready", "not-ready"],
-)
-async def test_a_starting_row_is_probed_before_it_is_made_hot(factory, ready, to_state, reason):
-    """steel_health passing says only that Steel answers; the readiness
-    probe decides."""
-    await commit(factory, machine("m1", "starting", state_changed_at=ago(1000)))
-    svc = fly_service([fly("m1", "started", started_ago=600)])
-    svc.browser_ready = AsyncMock(return_value=ready)
+@pytest.fixture
+def no_recheck_pause(monkeypatch):
+    monkeypatch.setattr(dead_watcher, "READY_RECHECK_PAUSE_SECONDS", 0)
+
+
+def _starting(factory, age=200):
+    """Past the 150s starting deadline, inside the 300s fallback."""
+    return commit(factory, machine("m1", "starting", state_changed_at=ago(age)))
+
+
+def _started_svc():
+    return fly_service([fly("m1", "started", started_ago=600)])
+
+
+async def test_a_ready_starting_row_is_made_hot(factory, no_recheck_pause):
+    await _starting(factory)
+    svc = _started_svc()
 
     await run_once(svc, factory)
 
     svc.browser_ready.assert_awaited_once_with("m1")
-    assert (await row(factory, "m1")).pool == to_state
-    assert (await transitions(factory, "m1"))[-1][2] == reason
+    assert (await row(factory, "m1")).pool == "hot"
 
 
-async def test_a_probe_that_fails_skips_the_row_for_the_pass(factory):
-    await commit(factory, machine("m1", "starting", state_changed_at=ago(1000)))
-    svc = fly_service([fly("m1", "started", started_ago=600)])
-    svc.browser_ready = AsyncMock(side_effect=RuntimeError("Fly answered 500"))
+async def test_not_ready_twice_queues_it_for_destroy(factory, no_recheck_pause):
+    await _starting(factory)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(return_value=False)
+
+    await run_once(svc, factory)
+
+    assert svc.browser_ready.await_count == 2
+    assert (await row(factory, "m1")).pool == "destroy_queue"
+    assert (await transitions(factory, "m1"))[-1][2] == "start_not_ready"
+
+
+async def test_not_ready_then_ready_is_made_hot(factory, no_recheck_pause):
+    await _starting(factory)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=[False, True])
+
+    await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "hot"
+
+
+async def test_the_second_probe_waits_the_recheck_pause(factory, monkeypatch):
+    monkeypatch.setattr(dead_watcher, "READY_RECHECK_PAUSE_SECONDS", 0.2)
+    await _starting(factory)
+    svc = _started_svc()
+    times = []
+
+    async def not_ready(machine_id):
+        times.append(asyncio.get_running_loop().time())
+        return False
+
+    svc.browser_ready = AsyncMock(side_effect=not_ready)
+
+    await run_once(svc, factory)
+
+    assert len(times) == 2 and times[1] - times[0] >= 0.2
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [ReadinessUnknown("exec answered 500")],
+        [ReadinessUnknown("exec answered 429")],
+        [ReadinessUnknown("exec answered a body without an exit code")],
+        [RuntimeError("connection reset")],
+        [False, ReadinessUnknown("exec answered 500")],
+    ],
+    ids=["500", "429", "unrecognised-body", "transport", "not-ready-then-500"],
+)
+async def test_a_probe_fly_could_not_answer_never_destroys_the_machine(
+    factory, no_recheck_pause, caplog, answers
+):
+    await _starting(factory)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=answers)
+
+    with caplog.at_level(logging.WARNING):
+        await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "starting"
+    assert await transitions(factory, "m1") == []
+    assert "readiness could not be probed; skipped this pass" in caplog.text
+    assert "the list was stale" not in caplog.text
+
+
+async def test_a_probe_unavailable_for_too_long_falls_back_to_steel_health(
+    factory, no_recheck_pause, caplog
+):
+    """Past the starting deadline plus the extra (300s in all), a row the
+    probe cannot judge is decided on steel_health alone: passing → hot."""
+    limit = phases.STARTING_DEADLINE_SECONDS + dead_watcher.PROBE_UNAVAILABLE_EXTRA_SECONDS
+    assert limit == 300
+    await _starting(factory, age=limit + 5)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=ReadinessUnknown("exec answered 500"))
+
+    with caplog.at_level(logging.WARNING):
+        await run_once(svc, factory)
+
+    assert (await row(factory, "m1")).pool == "hot"
+    assert "readiness probe is unavailable" in caplog.text
+
+
+async def test_just_inside_the_extra_it_is_still_skipped(factory, no_recheck_pause):
+    limit = phases.STARTING_DEADLINE_SECONDS + dead_watcher.PROBE_UNAVAILABLE_EXTRA_SECONDS
+    await _starting(factory, age=limit - 5)
+    svc = _started_svc()
+    svc.browser_ready = AsyncMock(side_effect=ReadinessUnknown("exec answered 500"))
 
     await run_once(svc, factory)
 
     assert (await row(factory, "m1")).pool == "starting"
+
+
+async def test_a_critical_row_past_the_extra_is_still_start_unhealthy(factory):
+    await _starting(factory, age=400)
+    svc = fly_service([fly("m1", "started", critical=True, started_ago=600)])
+
+    await run_once(svc, factory)
+
+    svc.browser_ready.assert_not_called()
+    assert (await transitions(factory, "m1"))[-1][2] == "start_unhealthy"
 
 
 async def test_no_probe_for_a_critical_or_stopped_starting_row(factory):
@@ -2308,8 +2408,8 @@ async def test_no_probe_for_a_critical_or_stopped_starting_row(factory):
 async def test_the_probe_is_gated_on_leadership(factory):
     from tests.leader_support import Switch
 
-    await commit(factory, machine("m1", "starting", state_changed_at=ago(1000)))
-    svc = fly_service([fly("m1", "started", started_ago=600)])
+    await _starting(factory)
+    svc = _started_svc()
     switch = Switch()
     real_find = svc.find_machine.side_effect
 
