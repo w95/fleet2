@@ -184,20 +184,59 @@ jobs:
       - name: Check the proxy image runs as a non-root user
         run: .github/scripts/check-proxy-image.sh fleet-proxy:ci
 
+  # Whether the change touches anything but documentation (every `*.md`
+  # file and `docs/`). The end-to-end tests are skipped when it does not;
+  # the other jobs are short and always run.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The whole history: the comparison needs the base commit.
+          fetch-depth: 0
+
+      - name: Compare with the base
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: .github/scripts/changed-code.sh
+
   # The real control-plane and proxy images, built here from their
   # Dockerfiles, with Postgres, a fake Fly Machines API and a fake browser in
   # Docker Compose (e2e/). The tests run in a container on the compose
   # network: nothing is published on the host, and nothing calls Fly.
+  #
+  # The test files are split over the shards of the matrix (e2e/shard.py),
+  # each on its own runner with its own stack: about 12 minutes instead of
+  # 42 on one. To change the number of shards, change the matrix list only;
+  # the split follows `strategy.job-total`.
   e2e:
-    name: E2E
+    name: E2E (${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      # One shard failing says nothing about the others: let them finish.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
 
-      # Builds, starts the stack, runs the tests, always tears it down.
+      # Every test file in exactly one shard, none empty; prints the split.
+      - name: Check the shards
+        run: python3 e2e/shard.py --check ${{ strategy.job-total }}
+
+      # Builds, starts the stack, runs this shard's files, always tears it
+      # down.
       - name: End-to-end tests
-        run: make e2e
+        run: make e2e E2E_ARGS="$(python3 e2e/shard.py ${{ matrix.shard }} ${{ strategy.job-total }})"
 
       - name: Logs of the stack
         if: failure()
@@ -207,3 +246,29 @@ jobs:
             cat "$f"
             echo "::endgroup::"
           done
+
+  # One result for all the shards, under the name the single job had: green
+  # when every shard passed, or when they were skipped because the change
+  # is documentation only. Anything else fails, a cancelled shard and a
+  # failed `changes` job included.
+  e2e-result:
+    name: E2E
+    needs: [changes, e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Result of the shards
+        env:
+          CODE: ${{ needs.changes.outputs.code }}
+          SHARDS: ${{ needs.e2e.result }}
+        run: |
+          echo "code changed: ${CODE:-unknown}; shards: $SHARDS"
+          if [ "$SHARDS" = success ]; then
+            exit 0
+          fi
+          if [ "$SHARDS" = skipped ] && [ "$CODE" = false ]; then
+            echo "documentation only: the end-to-end tests were skipped"
+            exit 0
+          fi
+          exit 1
