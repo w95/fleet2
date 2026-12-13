@@ -1193,6 +1193,7 @@ These tests create **real Fly machines**, deploy the Steel Browser image, and ex
 
 ### Medium Priority — Production Hardening
 
+- [ ] **Second proxy machine** — `fleet-proxy` runs on one machine, so its deploy, restart or crash closes every open session connection at once. Sessions themselves survive and clients can reconnect. The proxy resolves every session through the control plane, so more machines can run side by side; a connection would then drop only when its own machine restarts. See [Known limits](docs/runbook.md#known-limits) in the runbook.
 - [ ] **Structured logging / observability** — No structured logging or request tracing. Add request ID tracking, structured JSON logs, and consider Fly.io log shipping.
 - [ ] **Graceful degradation** — When no machines are available, the API returns a generic 503. Add queue-based waiting or better error messages with ETA.
 - [ ] **Multi-region routing** — The architecture supports multi-region but session creation doesn't intelligently route to the nearest region. Add geo-aware machine selection.
