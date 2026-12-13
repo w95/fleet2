@@ -226,7 +226,7 @@ def mock_session_svc():
         return_value={
             "id": "steel_sess_1",
             "websocketUrl": "ws://localhost:3000",
-            "viewerUrl": "http://localhost:3000/viewer",
+            "viewerUrl": "http://localhost:3000/v1/sessions/debug",
         }
     )
     svc.delete_steel_session = AsyncMock()

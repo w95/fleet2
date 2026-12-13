@@ -72,6 +72,14 @@ SESSION_ROUTING_NOT_CONFIGURED = (
 )
 
 
+# Steel's live viewer page, on the session's URL. Steel answers it at
+# /v1/sessions/debug (HTML); it has no /viewer route. Verified on a live
+# machine through the proxy against the pinned image
+# ghcr.io/steel-dev/steel-browser-api@sha256:8611271220544ef5c0822dc6da1362e260349cc822a37cb63628333d6aca740e
+# on 13 December 2026.
+VIEWER_PATH = "/v1/sessions/debug"
+
+
 class RoutingNotConfigured(RuntimeError):
     """Session creation is refused: no proxy domain on Fly."""
 
@@ -496,7 +504,7 @@ class PoolManager:
             ws_base = f"wss://{settings.fly_browser_app}.fly.dev"
         return {
             "websocket_url": ws_base,
-            "viewer_url": f"{proxy_url}/viewer",
+            "viewer_url": f"{proxy_url}{VIEWER_PATH}",
             "proxy_url": proxy_url,
         }
 

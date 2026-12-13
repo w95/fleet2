@@ -21,6 +21,9 @@ machine's port, until it has.
 * ``POST /v1/sessions``, ``GET`` and ``DELETE /v1/sessions/{id}``: the Steel
   endpoints ``app/services/session_service.py`` defines (the control plane
   does not call them today).
+* ``GET /v1/sessions/debug``: Steel's live viewer page (HTML), where a
+  session's ``viewer_url`` points. ``/viewer`` answers 404, as the pinned
+  Steel image does (``Route GET:/viewer not found``).
 * Any other path: an HTTP echo of the machine, method, path, query, headers
   and body; or, for a WebSocket upgrade, a WebSocket that first sends a hello
   naming the machine and path, then echoes every message. An open WebSocket
@@ -172,6 +175,20 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 text="Host header is specified and is not an IP address or localhost.",
             )
         return await websocket(request)
+
+    if request.path == "/v1/sessions/debug" and request.method == "GET":
+        record(request, "viewer", True)
+        return web.Response(
+            text=f"<!doctype html><title>Session debug</title><p>live viewer for {machine_id}</p>",
+            content_type="text/html",
+        )
+
+    if request.path == "/viewer":
+        record(request, "http", True)
+        return web.json_response(
+            {"message": "Route GET:/viewer not found", "error": "Not Found", "statusCode": 404},
+            status=404,
+        )
 
     if request.path.startswith("/v1/sessions"):
         return await steel(request)
