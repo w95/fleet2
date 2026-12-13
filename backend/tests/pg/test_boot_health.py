@@ -15,6 +15,7 @@ Fly reports the check critical until then, and the dead watcher runs while
 the machine boots and again once it is assigned.
 """
 
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 from sqlalchemy import select
@@ -162,10 +163,19 @@ async def test_warm_ups_run_together(pg_engine, pg_sessions, pg_seed, monkeypatc
     answer = svc.browser_ready.side_effect
     waiting: set[str] = set()
     most = 0
+    # A browser, once booted, is still held not ready until all three wait
+    # at once. The boot's length alone (three probes, 10 ms apart here)
+    # would leave it to timing whether the first is ready before the last
+    # has been started, each start coming after a claim in the database.
+    # The hold ends after 10 seconds whatever happens, so warm-ups that ran
+    # one after another would fail the last assertion, not hang.
+    hold_until = time.monotonic() + 10
 
     async def ready(machine_id):
         nonlocal most
         result = await answer(machine_id)
+        if result and most < 3 and time.monotonic() < hold_until:
+            result = False
         if result:
             waiting.discard(machine_id)
         else:
