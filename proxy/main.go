@@ -32,6 +32,16 @@ var (
 	internalToken string
 )
 
+// upstreamHost is the Host header sent to browser machines. Steel hands a
+// WebSocket upgrade on to Chromium's DevTools endpoint with the request's
+// Host unchanged, and Chromium refuses any Host that is not an IP address
+// or localhost ("Host header is specified and is not an IP address or
+// localhost", answered as a 500). Flycast routes by the app's private
+// address and the fly-force-instance-id header, not by Host, so any value
+// reaches the machine. Found on real Fly: with "<app>.fly.dev" here, plain
+// HTTP worked and every CDP WebSocket failed its handshake.
+const upstreamHost = "localhost"
+
 // internalTokenHeader carries the shared secret that unlocks the direct
 // machine-ID route. Must match INTERNAL_TOKEN_HEADER in the control plane's
 // session_service.py.
@@ -756,7 +766,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
-		req.Host = browserApp + ".fly.dev"
+		req.Host = upstreamHost
 		req.Header.Set("fly-force-instance-id", machineID)
 		// Never hand the control-plane secret to a browser machine.
 		req.Header.Del(internalTokenHeader)

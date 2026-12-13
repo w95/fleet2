@@ -26,6 +26,7 @@ as a stand-in for Fly's proxy, when it would not.
   pinned to a machine (the harness calls them directly).
 """
 
+import ipaddress
 import asyncio
 import itertools
 import json
@@ -76,6 +77,23 @@ async def routable(app: web.Application, machine_id: str) -> tuple[bool, str]:
         return False, f"fake fly unreachable: {e!r}"
 
 
+def devtools_accepts_host(hostport: str) -> bool:
+    """Whether Chromium's DevTools endpoint accepts this Host header: an IP
+    address or localhost, with or without a port."""
+    host = hostport.strip()
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.rsplit(":", 1)[0]
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
 async def handle(request: web.Request) -> web.StreamResponse:
     machine_id = request.headers.get(PINNED)
     is_ws = request.headers.get("Upgrade", "").lower() == "websocket"
@@ -104,6 +122,16 @@ async def handle(request: web.Request) -> web.StreamResponse:
         return web.json_response({"status": "ok"})
 
     if is_ws:
+        # Steel hands the upgrade to Chromium's DevTools endpoint with the
+        # Host header unchanged, and Chromium refuses any Host that is not an
+        # IP address or localhost. Real Fly showed this; the fake keeps the
+        # rule so a proxy that sends a hostname fails here too.
+        if not devtools_accepts_host(request.headers.get("Host", "")):
+            record(request, "ws", False, "host refused by devtools")
+            return web.Response(
+                status=500,
+                text="Host header is specified and is not an IP address or localhost.",
+            )
         return await websocket(request)
 
     if request.path.startswith("/v1/sessions"):
